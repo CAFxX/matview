@@ -184,12 +184,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_names__employees_bu</code> BEFORE UPDATE OF id, department_id, employee_name, hire_date, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_names</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_names__employees_bu</code> BEFORE UPDATE ON employees FOR EACH ROW (maintains <code>department_names</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_names__employees_bu
-BEFORE UPDATE OF id, department_id, employee_name, hire_date, rowid, _rowid_, oid
-    ON employees
+BEFORE UPDATE ON employees
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_department_names (probe_key)
@@ -244,12 +243,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_names__employees_au</code> AFTER UPDATE OF id, department_id, employee_name, hire_date, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_names</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_names__employees_au</code> AFTER UPDATE OF id, department_id, employee_name, hire_date ON employees FOR EACH ROW (maintains <code>department_names</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_names__employees_au
-AFTER UPDATE OF id, department_id, employee_name, hire_date, rowid, _rowid_, oid
-    ON employees
+AFTER UPDATE OF id, department_id, employee_name, hire_date ON employees
 FOR EACH ROW
 WHEN
     NOT (
@@ -310,7 +308,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -1606,10 +1604,10 @@ CREATE TABLE __matview_store_department_names (
 <summary>reader view: CREATE VIEW <code>department_names</code></summary>
 
 ```sql
-CREATE VIEW department_names AS
+CREATE ALGORITHM = TEMPTABLE VIEW department_names AS
 SELECT department_id, names
-FROM (SELECT * FROM __matview_store_department_names)
-    AS __matview_store_department_names;
+FROM __matview_store_department_names
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

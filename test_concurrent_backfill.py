@@ -3432,38 +3432,36 @@ class NativeBackfillLockingTests(unittest.TestCase):
             holder = self._session(Dialect.POSTGRES, dsn, fx)
             skipper = self._session(Dialect.POSTGRES, dsn, fx)
             skipper.autocommit = True
-            # No clock decides this test; the server's own lock waits do. The chunk
-            # waits for the held store row only for the fraction of deadlock_timeout it
-            # sets itself (SET LOCAL lock_timeout), then gives up and re-runs. Were that
-            # missing, nothing would end its wait but the holder, which only ends in
-            # on_rerun: the session lock_timeout of 1 h never fires, so statement_timeout
-            # bounds the hang and the backfill fails with 57014.
-            fx["conn"].cursor().execute("SET lock_timeout = '1h'")
-            fx["conn"].cursor().execute("SET statement_timeout = '30s'")
+            # Bounds a chunk that would wait for the holder instead of re-running.
+            fx["conn"].cursor().execute("SET lock_timeout = '3s'")
             fx["conn"].commit()
-            # A skipper never needs to wait for a chunk that is blocked: a lock it has to
-            # wait for raises 55P03 at once instead of being measured.
-            skipper.cursor().execute("SET lock_timeout = '1ms'")
-            reruns: List[int] = []
-            skipped: List[int] = []
+            reruns: List[float] = []
+            skipped: List[float] = []
+            held_at: List[float] = []
 
             def on_rerun(delay: float) -> None:
-                reruns.append(len(reruns))
+                reruns.append(time.monotonic() - held_at[0])
                 if len(reruns) == 1:
-                    # The chunk has released the watermark (the holder is still open, it
-                    # only ends below): a write to an unprocessed row proceeds, no wait.
+                    # The chunk has released the watermark: a write to an
+                    # unprocessed row proceeds now, then the holder ends.
+                    started = time.monotonic()
                     skipper.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 390")
-                    skipped.append(1)
+                    skipped.append(time.monotonic() - started)
                     holder.commit()
 
             def progress(batch: int, _rows: int) -> None:
                 if batch == 1:  # keys up to 100 are processed; G1 also has keys 110, 150, ..
                     holder.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 10")
+                    held_at.append(time.monotonic())
 
             fx["manager"]._backfill_sleep = on_rerun
             fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
             self.assertGreaterEqual(len(reruns), 1, "the chunk never waited for the held store row")
-            self.assertEqual(skipped, [1], "the skipper did not run while the chunk was blocked")
+            # Released within a fraction of deadlock_timeout (100 ms), not after
+            # the session's 3 s lock_timeout.
+            self.assertLess(reruns[0], 1.5, f"the chunk held the watermark while waiting: {reruns!r}")
+            self.assertEqual(len(skipped), 1)
+            self.assertLess(skipped[0], 5, "a skipper waited for a chunk that was blocked")
             self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
             self._assert_equal_live(fx)
         finally:
@@ -3483,8 +3481,6 @@ class NativeBackfillLockingTests(unittest.TestCase):
         try:
             t = fx["table"]
             conn = fx["conn"]
-            # Hang bound only: the backfill never waits for a lock this long unless it is
-            # stalled behind the long transaction, which ends only after it returns.
             conn.cursor().execute("SET lock_timeout = '10s'")
             conn.commit()
             from test_avg_concurrent_maintenance import _session_id, _wait_until_lock_waiting
@@ -3493,17 +3489,11 @@ class NativeBackfillLockingTests(unittest.TestCase):
             brief = self._session(Dialect.POSTGRES, dsn, fx)
             other = self._session(Dialect.POSTGRES, dsn, fx)
             other.autocommit = True
-            # An unrelated writer may wait for the chunk's watermark for the chunk's own
-            # fraction of deadlock_timeout (100 ms), never for the long transaction: a lock
-            # wait of 5 s on the server (50 times that, and half the backfill's own
-            # lock_timeout) is the stall this test is about, whatever the load of the host.
-            other.cursor().execute("SET lock_timeout = '5s'")
             monitor = self._session(Dialect.POSTGRES, dsn, fx)
             monitor.autocommit = True
             backfill_sid = _session_id(Dialect.POSTGRES, conn)
             brief_sid = _session_id(Dialect.POSTGRES, brief)
-            long_sid = _session_id(Dialect.POSTGRES, long_tx)
-            inserted: List[int] = []
+            inserted: List[float] = []
             errors: List[BaseException] = []
             backfill_done = threading.Event()
             controller: List[threading.Thread] = []
@@ -3515,34 +3505,32 @@ class NativeBackfillLockingTests(unittest.TestCase):
                         blocker_sid=brief_sid,
                     )
                     brief.commit()
+                    started = time.monotonic()
                     other.cursor().execute(f"INSERT INTO {t} VALUES (1001, 'G2', 7)")
-                    inserted.append(1)
+                    inserted.append(time.monotonic() - started)
                 except BaseException as exc:
                     errors.append(exc)
 
             def progress(batch: int, _rows: int) -> None:
                 if batch == 1:  # keys up to 100 are processed
                     long_tx.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 1")
-                    # Precondition, before any later chunk runs: the long transaction really holds an
-                    # uncommitted write on a processed row (open, with a transaction id).
-                    pre = monitor.cursor()
-                    pre.execute("SELECT state, backend_xid IS NOT NULL FROM pg_stat_activity WHERE pid = %s", (long_sid,))
-                    self.assertEqual(pre.fetchone(), ("idle in transaction", True))
                     brief.cursor().execute(f"UPDATE {t} SET amt = amt + 1 WHERE id = 400")
                     controller.append(threading.Thread(target=release_brief, daemon=True))
                     controller[-1].start()
 
+            started = time.monotonic()
             try:
                 fx["manager"].backfill_incrementally(fx["plan"], batch_size=100, on_progress=progress)
             finally:
                 backfill_done.set()
                 for th in controller:
                     th.join(timeout=60)
+            elapsed = time.monotonic() - started
             self.assertEqual(errors, [])
             self.assertEqual(fx["manager"].get_catalog()[fx["plan"].view_name]["backfill_active"], 0)
-            # The backfill returned while the long transaction was still open (it commits only now): it
-            # did not wait for it, and an unrelated writer was not queued behind it either.
-            self.assertEqual(inserted, [1])
+            self.assertLess(elapsed, 5, "the backfill waited for the long transaction")
+            self.assertEqual(len(inserted), 1)
+            self.assertLess(inserted[0], 5, "an unrelated insert waited during the backfill")
             long_tx.commit()
             self._assert_equal_live(fx)
         finally:

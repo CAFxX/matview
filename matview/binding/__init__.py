@@ -70,7 +70,6 @@ __all__ = [
     "relation_outputs",
     "resolve_relations",
     "restoring_idle_caller",
-    "result_evidence",
     "trigger_relations",
 ]
 
@@ -125,9 +124,8 @@ _REMEDIES = {
     BindFailure.UNSTORABLE_TYPE: "cast the column to a type a table can store",
     BindFailure.CLEANUP_FAILED: "drop the named bind view by hand, then retry",
     BindFailure.UNSUPPORTED_READ: (
-        "read the current rows of tables and views only: drop the FOR SYSTEM_TIME clause (MariaDB history), or "
-        "the PRAGMA table function or catalog table (SQLite); writes to the base tables cannot maintain a view "
-        "over anything else"
+        "read the table's current rows (drop the FOR SYSTEM_TIME clause); a view over its history cannot be "
+        "maintained by writes to the table"
     ),
     BindFailure.ROW_LEVEL_SECURITY: (
         "run the ALTER TABLE ... DISABLE ROW LEVEL SECURITY statements named above, which remove the security "
@@ -497,12 +495,8 @@ def trigger_relations(
     try:
         if engine == "sqlite":
             marks = ", ".join("?" for _ in names)
-            # A trigger records its table as written in CREATE TRIGGER; SQLite names the table whatever the
-            # ASCII case (NOCASE folds ASCII only, like SQLite's own identifier matching).
-            spelled = ("COALESCE((SELECT r.name FROM main.sqlite_schema r WHERE r.type IN ('table', 'view') "
-                       "AND r.name = tr.tbl_name COLLATE NOCASE), tr.tbl_name)")
-            cur.execute(f"SELECT 'main', {spelled} FROM main.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks}) "
-                        f"UNION SELECT 'temp', {spelled} FROM temp.sqlite_schema tr WHERE tr.type = 'trigger' AND tr.name IN ({marks})",
+            cur.execute(f"SELECT 'main', tbl_name FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ({marks}) "
+                        f"UNION SELECT 'temp', tbl_name FROM temp.sqlite_schema WHERE type = 'trigger' AND name IN ({marks})",
                         tuple(names + names))  # a tuple: libSQL rejects any other sequence
         elif engine == "postgres":
             assert function_schema is not None, "PostgreSQL trigger names are unique per table only"
@@ -544,32 +538,6 @@ def relation_outputs(conn: Any, engine: str, relation: str) -> Union[Tuple[Outpu
             cur.execute("SELECT DATABASE()")
             return _mysql.relation_outputs(cur, str(cur.fetchall()[0][0]), relation)
         return CannotBind(BindFailure.UNSUPPORTED_ENGINE, f"no catalog reader for {engine}")
-    finally:
-        cur.close()
-
-
-def result_evidence(
-    conn: Any, engine: str, tables: Sequence[Tuple[str, str]], functions: Sequence[Tuple[str, str]]
-) -> Tuple[str, ...]:
-    """Canonical lines for the catalog state a view's result depends on and
-    that changes without a trigger firing (see ``_pg_evidence``): the labels of
-    the enums the columns of ``tables`` and the followed functions use, the
-    definitions of the user ``functions`` the view calls and the expressions of
-    stored generated columns, read on ``conn`` in its current transaction.
-    Empty on the engines whose triggers or catalogs already cover these."""
-    if engine != "postgres" or not (tables or functions):
-        return ()
-    from matview.binding import _pg_evidence
-    from matview.connectivity import dbapi_connection_layers, dbapi_transaction_state
-
-    # Only an idle autocommit connection has no transaction to hold a local setting.
-    session_level = (
-        any(getattr(layer, "autocommit", None) is True for layer in dbapi_connection_layers(conn))
-        and dbapi_transaction_state(conn) is False
-    )
-    cur = conn.cursor()
-    try:
-        return _pg_evidence.result_evidence(cur, tables, functions, transaction_local=not session_level)
     finally:
         cur.close()
 

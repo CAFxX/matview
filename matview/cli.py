@@ -139,7 +139,7 @@ def _run_drop(args: argparse.Namespace) -> int:
                 print("Cancelled; nothing was changed.")
                 return 0
         try:
-            dropped = mgr.drop_view(mgr.view_reference(resolved), expected_objects=objects)
+            dropped = mgr.drop_view(resolved, expected_objects=objects)
         except UnsafeDropError:
             raise
         except Exception as exc:

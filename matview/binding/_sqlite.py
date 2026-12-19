@@ -387,13 +387,6 @@ def _authorized_reads(conn: Any, name: str) -> Optional[Tuple[List[Tuple[Any, ..
     return reads, calls
 
 
-def _reads_database_state(table: str) -> bool:
-    """Whether ``table``, which is not a table or view of the database, is an eponymous virtual table
-    that reports the state of the database (`pragma_page_count`, `sqlite_master`) rather than rows
-    computed from its arguments."""
-    return table.lower().startswith(("pragma_", "sqlite_"))
-
-
 def _opened_tables(conn: Any, name: str) -> Set[str]:
     roots: Dict[int, str] = {int(r[1]): str(r[0]) for r in _rows(
         conn, "SELECT tbl_name, rootpage FROM main.sqlite_schema WHERE rootpage > 0")}
@@ -421,16 +414,6 @@ def _read_back(
         return CannotBind(
             BindFailure.SESSION_DEPENDENT,
             f"the view reads temporary objects of the registering connection ({', '.join(temporary)})",
-        )
-    state_readers = sorted({
-        str(t) for t, _, _ in raw_reads
-        if t is not None and str(t).lower() not in kinds and _reads_database_state(str(t))
-    })
-    if state_readers:
-        return CannotBind(
-            BindFailure.UNSUPPORTED_READ,
-            f"the view reads {', '.join(state_readers)}: the rows of a PRAGMA table function or of the catalog "
-            "change with the database file or its schema, not with a write to a table, so no trigger sees the change",
         )
     tables_read: Dict[str, Set[Optional[str]]] = {}
     relations: Set[RelationRef] = set()

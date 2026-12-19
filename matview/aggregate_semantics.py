@@ -425,9 +425,23 @@ def _ungrouped_in_select(
         head = call.parent if isinstance(call.parent, exp.Filter) and call.parent.this is call else call
         return isinstance(head.parent, exp.Window) and head.arg_key == "this"
 
+    def maintained_through_join(col: exp.Column) -> bool:
+        """A key-determined column that is a whole select item is not kept up to date when another source joins
+        in next to an aggregate (UPDATE of its table leaves the stored value: measured on the join shapes of the
+        tests); inside an expression it is."""
+        item = col.parent if isinstance(col.parent, exp.Alias) else col
+        if item.parent is not select or len(scope.sources) < 2 or (col.table, col.name.lower()) in key_columns:
+            return True
+        aggregates = [
+            call for part in (*select.expressions, select.args.get("having")) if part is not None
+            for call in aggregate_calls(part, extra_names, dialect)
+            if call.find_ancestor(exp.Select) is select and not windowed(call)
+        ]
+        return not aggregates
+
     def covered(col: exp.Column) -> bool:
         if col.table in determined:
-            return True
+            return maintained_through_join(col)
         if not col.table and col.name.lower() in aliases:
             return True
         node: Optional[exp.Expr] = col

@@ -194,11 +194,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_bu</code> BEFORE UPDATE ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_bu
-BEFORE UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+BEFORE UPDATE ON payments
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_account_totals (probe_key)
@@ -1230,11 +1230,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF id, account, amount ON payments
 FOR EACH ROW
 WHEN
     (
@@ -2265,11 +2265,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF id, account, amount ON payments
 FOR EACH ROW
 WHEN
     (
@@ -2950,7 +2950,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -4559,11 +4559,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_au</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_au
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF id, account, amount ON payments
 FOR EACH ROW
 WHEN
     (
@@ -5777,11 +5777,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_account_totals__payments_aus</code> AFTER UPDATE OF id, account, amount ON payments FOR EACH ROW (maintains <code>account_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_account_totals__payments_aus
-AFTER UPDATE OF id, account, amount, rowid, _rowid_, oid ON payments
+AFTER UPDATE OF id, account, amount ON payments
 FOR EACH ROW
 WHEN
     (
@@ -8325,9 +8325,10 @@ CREATE TABLE __matview_store_account_totals (
 <summary>reader view: CREATE VIEW <code>account_totals</code></summary>
 
 ```sql
-CREATE VIEW account_totals AS
+CREATE ALGORITHM = TEMPTABLE VIEW account_totals AS
 SELECT account, payments, total
-FROM (SELECT * FROM __matview_store_account_totals) AS __matview_store_account_totals;
+FROM __matview_store_account_totals
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

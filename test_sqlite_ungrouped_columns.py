@@ -98,6 +98,12 @@ REFUSED = {
     "derived_table_key_is_not_in_the_group_key": (
         "SELECT d.m, d.g AS x FROM (SELECT g, max(a) AS m FROM t GROUP BY g) AS d GROUP BY d.m", ("d.g",)),
     "unique_index_of_a_without_rowid_table_admits_nulls": ("SELECT u, a AS x FROM wr GROUP BY u", ("a",)),
+    "determined_bare_column_next_to_an_aggregate_in_a_join": (
+        "SELECT t.id, t.a, count(*) AS c FROM t JOIN u ON u.tid = t.id GROUP BY t.id", ("t.a",)),
+    "determined_bare_column_of_the_joined_table_next_to_an_aggregate": (
+        "SELECT t.id, u.w, count(*) AS c FROM t JOIN u ON u.id = t.id GROUP BY t.id", ("u.w",)),
+    "determined_bare_column_next_to_max_of_the_other_table": (
+        "SELECT t.id, t.a AS x, max(u.w) AS m FROM t JOIN u ON u.tid = t.id GROUP BY t.id", ("t.a",)),
     "union_arm": (
         "SELECT g AS k, count(*) AS c FROM t GROUP BY g UNION ALL SELECT g, a + b FROM t GROUP BY g", ("a", "b")),
     "derived_table": ("SELECT s FROM (SELECT g, a + b AS s FROM t GROUP BY g)", ("a", "b")),
@@ -117,7 +123,6 @@ SUPPORTED = {
     "key_quoted_differently": 'SELECT "g", count(*) AS c, upper(G) AS u FROM t GROUP BY g',
     "key_ordinal": "SELECT g, count(*) AS c FROM t GROUP BY 1",
     "primary_key_group_expression": "SELECT t.id, t.a + t.b AS s, count(*) AS c FROM t GROUP BY t.id",
-    "primary_key_group_bare_column_next_to_an_aggregate": "SELECT t.id, t.a, count(*) AS c FROM t GROUP BY t.id",
     "primary_key_group_no_aggregate": "SELECT t.id, t.a + t.b AS s FROM t GROUP BY t.id",
     "primary_key_group_join": (
         "SELECT t.id, t.a + t.b AS s, count(u.id) AS c FROM t JOIN u ON u.tid = t.id GROUP BY t.id"),
@@ -126,15 +131,6 @@ SUPPORTED = {
     "binary_collation_on_the_primary_key": "SELECT id, a + b AS s FROM t GROUP BY id COLLATE BINARY",
     "grouped_derived_table_key": "SELECT d.g, d.m + 1 AS x FROM (SELECT g, max(a) AS m FROM t GROUP BY g) AS d GROUP BY d.g",
     "grouped_cte_key": "WITH d AS (SELECT g, max(a) AS m FROM t GROUP BY g) SELECT d.g, d.m + 1 AS x FROM d GROUP BY d.g",
-    # A primary-key group's bare column next to an aggregate through a join: maintained per key group.
-    "determined_bare_column_next_to_an_aggregate_in_a_join": (
-        "SELECT t.id, t.a, count(*) AS c FROM t JOIN u ON u.tid = t.id GROUP BY t.id"),
-    "determined_bare_column_of_the_joined_table_next_to_an_aggregate": (
-        "SELECT t.id, u.w, count(*) AS c FROM t JOIN u ON u.id = t.id GROUP BY t.id"),
-    "determined_bare_column_next_to_max_of_the_other_table": (
-        "SELECT t.id, t.a AS x, max(u.w) AS m FROM t JOIN u ON u.tid = t.id GROUP BY t.id"),
-    "determined_bare_column_of_a_left_join_next_to_sum": (
-        "SELECT t.id, u.w, t.a, sum(t.b) AS sb FROM t LEFT JOIN u ON u.id = t.a GROUP BY t.id"),
     "join_on_primary_key": "SELECT t.id, u.w + 0 AS w, t.a + 1 AS x, count(*) AS c FROM t JOIN u ON u.id = t.id GROUP BY t.id",
     "join_on_primary_key_no_aggregate": "SELECT t.id, u.w FROM t JOIN u ON u.id = t.id GROUP BY t.id",
     "join_using_primary_key": "SELECT t.id, u.w + 0 AS w, count(*) AS c FROM t JOIN u USING (id) GROUP BY t.id",

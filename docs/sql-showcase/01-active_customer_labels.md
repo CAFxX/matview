@@ -169,11 +169,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_bu</code> BEFORE UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_bu</code> BEFORE UPDATE ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_bu
-BEFORE UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
+BEFORE UPDATE ON customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_active_customer_labels (probe_key)
@@ -220,11 +220,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_au
-AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
+AFTER UPDATE OF id, name, region, active, deleted_at ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -293,7 +293,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -391,11 +391,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_active_customer_labels__customers_au</code> AFTER UPDATE OF id, name, region, active, deleted_at ON customers FOR EACH ROW (maintains <code>active_customer_labels</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_active_customer_labels__customers_au
-AFTER UPDATE OF id, name, region, active, deleted_at, rowid, _rowid_, oid ON customers
+AFTER UPDATE OF id, name, region, active, deleted_at ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -1662,10 +1662,10 @@ CREATE TABLE __matview_store_active_customer_labels (
 <summary>reader view: CREATE VIEW <code>active_customer_labels</code></summary>
 
 ```sql
-CREATE VIEW active_customer_labels AS
+CREATE ALGORITHM = TEMPTABLE VIEW active_customer_labels AS
 SELECT id, display_name, region
-FROM (SELECT * FROM __matview_store_active_customer_labels)
-    AS __matview_store_active_customer_labels;
+FROM __matview_store_active_customer_labels
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

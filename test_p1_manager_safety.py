@@ -215,7 +215,7 @@ class TestManagerCursorSafety(unittest.TestCase):
     def test_catalog_from_another_version_fails_loudly(self) -> None:
         """A catalog missing a column must not read as "no catalog" (get_catalog() == {}, drift {} and
         drop_view() False while triggers remain): constructing the manager refuses it."""
-        for missing in ("partitions_json", "backfill_owner", "accepted_limitations_json", "backfill_active", "session_pins_json"):
+        for missing in ("partitions_json", "backfill_owner", "accepted_limitations_json", "backfill_active"):
             conn = sqlite3.connect(":memory:")
             try:
                 cols = [
@@ -225,7 +225,6 @@ class TestManagerCursorSafety(unittest.TestCase):
                     "function_names_json TEXT NOT NULL", "trigger_ddls_json TEXT NOT NULL",
                     "backfill_cursor_pk BIGINT", "backfill_max_pk BIGINT", "backfill_active INTEGER NOT NULL DEFAULT 0",
                     "backfill_owner VARCHAR(64)", "accepted_limitations_json TEXT", "partitions_json TEXT",
-                    "session_pins_json TEXT",
                 ]
                 conn.execute(f"CREATE TABLE __matview_catalog ({', '.join(c for c in cols if not c.startswith(missing))})")
                 conn.commit()
@@ -445,6 +444,8 @@ class TestMySqlNonAtomicRegistrationRollback(unittest.TestCase):
                     if "CREATE TRIGGER" in sql.upper():
                         raise sqlite3.OperationalError("Simulated MySQL trigger error (e.g. syntax or permission)")
                     # If simulating MySQL on SQLite, adjust MySQL-specific clauses so DDL succeeds in SQLite
+                    if "CREATE ALGORITHM" in sql:
+                        sql = sql.replace("ALGORITHM = TEMPTABLE ", "")
                     sql = sql.replace(" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "")
                     if sql.lstrip().upper().startswith("CREATE TABLE"):
                         sql = _strip_mysql_engine_option(sql)

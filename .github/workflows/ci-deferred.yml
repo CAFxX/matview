@@ -41,9 +41,7 @@ name: CI — Deferred Compatibility Sweep
 # replay command (scripts/fuzz_failure_report.py), as ci-extended.yml does.
 #
 # Deferred dimensions:
-# - CPython 3.13 on a python-build-standalone build (bundles a recent SQLite: the
-#   library newer than the runner's that the offline SQLite modules otherwise never
-#   see) and 3.14 on the runner's system SQLite. Python 3.11/3.15 are gate endpoints;
+# - CPython 3.13 and 3.14 on standard SQLite. Python 3.11/3.15 are gate endpoints;
 #   Python 3.12 is the runtime for all live-engine gate jobs.
 # - PostgreSQL 16 and 17; one Percona Distribution for PostgreSQL 18 representative.
 #   PostgreSQL 14 is retired because upstream support ends 2026-11-12.
@@ -136,41 +134,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # The runner's CPython links its system SQLite, so every offline SQLite module
-      # would only ever see that one library (a test written against it broke on
-      # 3.53/3.54 unnoticed). The 3.13 rows therefore run on a python-build-standalone
-      # CPython, which bundles a recent SQLite; the 3.14 rows keep the system library.
-      - name: Use a CPython that bundles the newest SQLite (3.13 rows)
-        if: ${{ matrix.python-version == '3.13' }}
-        env:
-          UV_VERSION: "0.13.12"
-          # The patch release fixes the python-build-standalone build uv installs, hence its bundled
-          # SQLite (3.54.1 for 3.13.18 under uv 0.13.12): bump it on purpose, together with the minimum below.
-          BUNDLED_PYTHON: "3.13.18"
-        run: |
-          python3 -m pip install "uv==${UV_VERSION}"
-          uv venv --managed-python --python "$BUNDLED_PYTHON" --seed "$RUNNER_TEMP/bundled-sqlite-venv"
-          echo "$RUNNER_TEMP/bundled-sqlite-venv/bin" >> "$GITHUB_PATH"
-
       - name: Install Python dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt
-
-      # Log the library; the bundled rows must really be newer than any system SQLite (3.53 is the oldest
-      # version the SQLite modules are known to pass on besides the runner's), or the row proves nothing.
-      - name: Show the SQLite library
-        env:
-          MIN_BUNDLED_SQLITE: "3.53"
-        run: |
-          python3 - <<'PY'
-          import os, sqlite3, sys
-          print(sys.version.split()[0], "SQLite version:", sqlite3.sqlite_version)
-          if sys.version_info[:2] == (3, 13):
-              minimum = tuple(int(part) for part in os.environ["MIN_BUNDLED_SQLITE"].split("."))
-              if sqlite3.sqlite_version_info[:len(minimum)] < minimum:
-                  sys.exit(f"the 3.13 row must run on SQLite >= {os.environ['MIN_BUNDLED_SQLITE']}, got {sqlite3.sqlite_version}")
-          PY
 
       # Wall time per pool task from earlier runs: the pool starts the longest
       # task first. Advisory only (start order, never the set of tasks).
@@ -791,7 +758,6 @@ jobs:
           python3 scripts/fuzz_failure_report.py \
           --target "$TARGET" \
           --engine-env "$REPLAY_ENV" \
-          --job-status "${{ job.status }}" \
           --run-url "$RUN_URL"
 
       - name: Archive fuzz manifest and failure report

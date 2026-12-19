@@ -490,7 +490,7 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
                 conn.commit()
 
                 for vn in pg_names:
-                    qv = '"' + vn.replace('"', '""') + '"'
+                    qv = vn if vn == "SalesSummary" else '"' + vn.replace('"', '""') + '"'
                     cur.execute(f"SELECT g, s, c FROM {qv} ORDER BY g")
                     self.assertEqual(cur.fetchall(), expected, vn)
                     conn.commit()

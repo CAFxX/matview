@@ -140,10 +140,11 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   tests run the original `SELECT` natively against the same database state and
   compare it with the materialized view: row multisets, values and NULLs, and
   the native result metadata. The oracle does not use the compiler's output.
-  The contract is exact equality with no tolerances (AGENTS.md): the
-  comparator has no error budget, and only the best-effort columns of a view
-  installed under an explicit float opt-in skip a float's value
-  (`ValueNotCompared`). Open oracle gaps are in
+  The contract is exact equality with no tolerances (AGENTS.md); a legacy
+  numeric tolerance class (`NumericTolerance`) is still present in
+  `test_matview_sync.py` and its removal is tracked in
+  [Strengthen Numeric and Result-Metadata Oracle Against False Equivalence](TODO.md).
+  Other open oracle gaps are in
   [Complete the Differential Oracle's Semantic and Fault-Detection Contract](TODO.md).
 - Generators: `SchemaCoverageTracker` records the schema topologies, constraint
   kinds and column type families that the scenario generator produced; a
@@ -249,7 +250,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - Splits that must stay exact, all checked by
   `test_p2_ci_matrix_verification.py`: `test_matview_sync.py` shards
   (`--suites`, Suite 12 with `--seed-shard`) run every suite once; the
-  one `mutation_testing.py --jobs N` task runs every mutant once; a pytest module
+  `mutation_testing.py --shard i/n` tasks run every mutant once; a pytest module
   split between the phases uses `-k EXPR` and `-k 'not (EXPR)'`; and every gate
   job's set of test programs is pinned (`GATE_JOB_PROGRAMS`; the `sqlite` job
   runs every `test_*.py` except the PostgreSQL-only ones), so dropping a module
@@ -261,7 +262,7 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
 - When adding a test module, add it to the `sqlite` pool and, if it uses a live
   engine, to those jobs' pools and `GATE_JOB_PROGRAMS`; add it to the Makefile.
 - M4 census ([`m4_census.py`](m4_census.py), slice S0 of the compile-from-the-bound-form
-  restructure): the pool step of the `sqlite` job (Python 3.11
+  restructure): the pool steps of the `sqlite` and `sqlite-mutation` jobs (Python 3.11
   cell), and of the `postgres` (15 and 18 matrix: version 18), `mysql` (8.4) and
   `mysql-compat` (MariaDB 11.8) jobs, record for every compile the corpus modules
   perform the maintenance strategy, the stored column types, the trigger tables and the

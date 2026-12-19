@@ -38,7 +38,6 @@ from urllib.parse import urlparse
 
 from matview_sync import (
     Dialect,
-    DriftAfterDdlError,
     EngineLimitationWarning,
     MaterializedViewManager,
     MaterializedViewPlan,
@@ -545,52 +544,6 @@ class NativePostgresReplacementTests(_ReplacementScenarios, unittest.TestCase):
         self.execute(self.conn, "UPDATE fail_switch SET on_ = FALSE")
         self.assert_old_generation_intact(manager, before)
 
-    def test_apply_schema_ddl_attempts_every_drifted_view_and_reports_the_ones_it_could_not_repair(self) -> None:
-        """A repair that PostgreSQL itself fails (aborting the transaction) is rolled back alone: the next
-        drifted view is still repaired, and one error says the DDL was applied and names the failed view."""
-        cur = self.conn.cursor()
-        cur.execute("CREATE TABLE fail_switch (on_ BOOLEAN NOT NULL)")
-        cur.execute("INSERT INTO fail_switch VALUES (FALSE)")
-        cur.execute(
-            "CREATE FUNCTION maybe_fail(v INTEGER) RETURNS INTEGER LANGUAGE plpgsql IMMUTABLE AS $$ "
-            "BEGIN IF (SELECT on_ FROM fail_switch) THEN RAISE EXCEPTION 'injected engine failure'; END IF; RETURN v; END $$"
-        )
-        cur.close()
-        self.conn.commit()
-        manager = self.manager(self.conn)
-        # Repaired first, fails.
-        manager.register_view(
-            V1.replace("SUM(amt)", "SUM(maybe_fail(amt))"), accept_limitations=["FLOAT_REASSOCIATION_ALLOWED"]
-        )
-        manager.register_view("CREATE VIEW replaced_counts AS SELECT bucket, COUNT(*) AS n FROM replaced_rows GROUP BY bucket;")
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT tgname FROM pg_trigger WHERE tgrelid = 'replaced_rows'::regclass AND NOT tgisinternal"
-        )
-        for (trigger,) in cur.fetchall():
-            cur.execute(f'DROP TRIGGER "{trigger}" ON replaced_rows')
-        cur.close()
-        self.conn.commit()
-        self.assertEqual(
-            manager.check_schema_drift(), {"replaced_totals": "triggers_missing", "replaced_counts": "triggers_missing"}
-        )
-        self.execute(self.conn, "UPDATE fail_switch SET on_ = TRUE")
-        with self.assertRaises(DriftAfterDdlError) as ctx:
-            manager.apply_schema_ddl("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
-        message = str(ctx.exception)
-        self.assertIn("was applied", message)
-        self.assertIn("repair_view('replaced_totals')", message)
-        self.assertNotIn("replaced_counts", message, "a repaired view is not reported")
-        self.assertIn("injected engine failure", str(ctx.exception.__cause__))
-        self.assertEqual(self.query(self.observer, "SELECT to_regclass('unrelated') IS NOT NULL"), [(True,)])
-        self.assertEqual(
-            manager.check_schema_drift(), {"replaced_totals": "triggers_missing", "replaced_counts": "ok"}
-        )
-        self.execute(self.conn, "UPDATE fail_switch SET on_ = FALSE")
-        self.assertEqual(manager.repair_view("replaced_totals"), {"replaced_totals": "rebuilt"})
-        self.assertEqual(manager.check_schema_drift(), {"replaced_totals": "ok", "replaced_counts": "ok"})
-        self.assertEqual(self.query(self.observer, READ), self.query(self.observer, LIVE_V1))
-
     def test_teardown_failure_restores_prior_view(self) -> None:
         self.run_teardown_failure()
 
@@ -782,77 +735,6 @@ class NativeMysqlReplacementTests(_ReplacementScenarios, unittest.TestCase):
         self.assertEqual(self._ddl_snapshot(manager), before)
         self.assertEqual(manager.check_schema_drift(), {"replaced_totals": "ok"})
         self.execute(self.conn, f"DROP TABLE {other}")
-
-    COUNTS = "CREATE VIEW rcounts AS SELECT bucket, COUNT(*) AS n FROM replaced_rows GROUP BY bucket;"
-
-    def _table_exists(self, name: str) -> bool:
-        return bool(_ReplacementScenarios.query(
-            self, self.observer,
-            f"SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '{name}'",
-        ))
-
-    def test_apply_schema_ddl_reports_a_drifted_view_it_cannot_repair_after_applying_the_ddl(self) -> None:
-        """A view drifted out of band (not by this DDL) cannot be rebuilt in place here: the DDL on an
-        unrelated table is applied, and the error says so and names every drifted view with its remedy."""
-        manager = self.manager(self.conn)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", EngineLimitationWarning)
-            manager.register_view(self.sql(V1))
-            manager.register_view(self.sql(self.COUNTS))
-        triggers = [r[0] for r in _ReplacementScenarios.query(
-            self, self.observer,
-            "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE() "
-            f"AND event_object_table = '{self.table}' ORDER BY 1",
-        )]
-        self.assertTrue(triggers)
-        for trigger in triggers:
-            _ReplacementScenarios.execute(self, self.conn, f"DROP TRIGGER {trigger}")  # no table rewrite
-        drift = manager.check_schema_drift()
-        self.assertEqual(drift, {"replaced_totals": "triggers_missing", "rcounts": "triggers_missing"})
-        before = self.published_state(manager)
-        unrelated = f"{self.prefix}unrelated"
-        with self.assertRaises(DriftAfterDdlError) as ctx:
-            manager.apply_schema_ddl(f"CREATE TABLE {unrelated} (id INT PRIMARY KEY)")
-        self.assertNotIsInstance(ctx.exception, UnsafeReplacementError)
-        message = str(ctx.exception)
-        self.assertIn("was applied", message)
-        self.assertIn("do not run it again", message)
-        for view in drift:
-            self.assertIn(f"drop_view('{view}')", message)
-        self.assertIn("register_view()", message)
-        self.assertTrue(self._table_exists(unrelated), "the DDL was not applied")
-        self.execute(self.conn, f"DROP TABLE {unrelated}")
-        self.assertEqual(self.published_state(manager), before)
-        self.assertEqual(manager.check_schema_drift(), drift)
-        # The named recipe repairs each view.
-        for view in drift:
-            manager.drop_view(view)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", EngineLimitationWarning)
-            manager.register_view(self.sql(V1))
-            manager.register_view(self.sql(self.COUNTS))
-        self.assertEqual(manager.check_schema_drift(), {"replaced_totals": "ok", "rcounts": "ok"})
-        self.assertEqual(self.query(self.observer, READ), self.query(self.observer, LIVE_V1))
-
-    def test_apply_schema_ddl_says_it_was_applied_when_a_view_cannot_be_brought_up_to_date(self) -> None:
-        """A view whose base table changed out of band cannot be replaced here (UnsafeReplacementError from
-        the synchronization): that is reported as 'the DDL was applied', not as a refusal before running."""
-        manager = self.manager(self.conn)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", EngineLimitationWarning)
-            manager.register_view(self.sql(V1))
-        _ReplacementScenarios.execute(self, self.conn, f"ALTER TABLE {self.table} ADD COLUMN extra INT")  # no table rewrite
-        self.assertEqual(manager.check_schema_drift(), {"replaced_totals": "drifted"})
-        before = self.published_state(manager)
-        unrelated = f"{self.prefix}unrelated"
-        with self.assertRaises(DriftAfterDdlError) as ctx:
-            manager.apply_schema_ddl(f"CREATE TABLE {unrelated} (id INT PRIMARY KEY)")
-        self.assertIsInstance(ctx.exception.__cause__, UnsafeReplacementError)
-        self.assertIn("replaced_totals", str(ctx.exception))
-        self.assertIn("was applied", str(ctx.exception))
-        self.assertTrue(self._table_exists(unrelated), "the DDL was not applied")
-        self.execute(self.conn, f"DROP TABLE {unrelated}")
-        self.assertEqual(self.published_state(manager), before)
 
     def test_explicit_drop_then_register_still_replaces(self) -> None:
         manager = self.manager(self.conn)

@@ -184,11 +184,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_bu</code> BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_bu</code> BEFORE UPDATE ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__customers_bu
-BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers
+BEFORE UPDATE ON customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_totals (probe_key)
@@ -241,11 +241,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_au</code> AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_au</code> AFTER UPDATE OF id, name ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__customers_au
-AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers
+AFTER UPDATE OF id, name ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -292,11 +292,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__orders_bu</code> BEFORE UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__orders_bu</code> BEFORE UPDATE ON orders FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__orders_bu
-BEFORE UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders
+BEFORE UPDATE ON orders
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_totals (probe_key)
@@ -497,11 +497,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__orders_au</code> AFTER UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__orders_au</code> AFTER UPDATE OF id, customer_id, amount ON orders FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__orders_au
-AFTER UPDATE OF id, customer_id, amount, rowid, _rowid_, oid ON orders
+AFTER UPDATE OF id, customer_id, amount ON orders
 FOR EACH ROW
 WHEN
     NOT (
@@ -686,7 +686,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -2529,9 +2529,10 @@ CREATE INDEX __matview_idx_customer_totals__grp ON __matview_store_customer_tota
 <summary>reader view: CREATE VIEW <code>customer_totals</code></summary>
 
 ```sql
-CREATE VIEW customer_totals AS
+CREATE ALGORITHM = TEMPTABLE VIEW customer_totals AS
 SELECT customer_id, order_count, total
-FROM (SELECT * FROM __matview_store_customer_totals) AS __matview_store_customer_totals;
+FROM __matview_store_customer_totals
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

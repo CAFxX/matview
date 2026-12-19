@@ -172,11 +172,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_bu
-BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
+BEFORE UPDATE ON web_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -249,11 +249,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF id, event_day ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_au
-AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
+AFTER UPDATE OF id, event_day ON web_events
 FOR EACH ROW
 WHEN
     NOT (
@@ -326,11 +326,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_bu
-BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
+BEFORE UPDATE ON mobile_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -403,11 +403,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF id, event_day ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_au
-AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
+AFTER UPDATE OF id, event_day ON mobile_events
 FOR EACH ROW
 WHEN
     NOT (
@@ -479,7 +479,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -2107,10 +2107,10 @@ CREATE TABLE __matview_store_daily_event_counts (
 <summary>reader view: CREATE VIEW <code>daily_event_counts</code></summary>
 
 ```sql
-CREATE VIEW daily_event_counts AS
+CREATE ALGORITHM = TEMPTABLE VIEW daily_event_counts AS
 SELECT event_day, event_count
-FROM (SELECT * FROM __matview_store_daily_event_counts)
-    AS __matview_store_daily_event_counts;
+FROM __matview_store_daily_event_counts
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

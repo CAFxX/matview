@@ -96,15 +96,8 @@ class WriterInitializerTests(unittest.TestCase):
             ("unique_tag", (2, "code-2", "tag-1", "new")),
         ):
             with self.subTest(conflict=target):
-                with self.assertRaises(sqlite3.IntegrityError) as raised:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "configure_sqlite_connection"):
                     self._replace_through_writer(replacement, initialized=False)
-                # The message names the pragma to run and why, not the library's internal API
-                # (configure_sqlite_connection()); it is a literal of the generated trigger, which the
-                # 100-column layout of the formatted SQL cannot break.
-                message = str(raised.exception)
-                self.assertIn("PRAGMA recursive_triggers = ON", message)
-                self.assertIn("REPLACE", message)
-                self.assertNotIn("configure_sqlite_connection", message)
 
     def test_uninitialized_writer_delete_is_maintained_exactly(self) -> None:
         # DELETE never uses the REPLACE conflict algorithm, and
@@ -323,9 +316,7 @@ class WriterInitializerTests(unittest.TestCase):
                     conn.execute(f"PRAGMA recursive_triggers = {'ON' if configured else 'OFF'}")
                     conn.executescript(self._NORMALIZE_SCHEMA + self._NORMALIZE_TRIGGER.format(guard=""))
                     if configured:
-                        # SQLite 3.54 words the same SQLITE_MAX_TRIGGER_DEPTH error "triggers nested too deep".
-                        depth_error = "too many levels of trigger recursion|triggers nested too deep"
-                        with self.assertRaisesRegex(sqlite3.OperationalError, depth_error):
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "too many levels of trigger recursion"):
                             conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")
                     else:
                         conn.execute("UPDATE norm_rows SET value = '  n  ' WHERE id = 1")
@@ -472,7 +463,7 @@ class WriterGuardTrustedSchemaTests(unittest.TestCase):
                 for stmt in REFUSED_WRITES:
                     with self.assertRaises(sqlite3.IntegrityError) as ctx:
                         conn.execute(stmt)
-                    self.assertIn("PRAGMA recursive_triggers = ON", str(ctx.exception), stmt)
+                    self.assertIn("configure_sqlite_connection", str(ctx.exception), stmt)
                     self.assertNotIn("unsafe use of virtual table", str(ctx.exception), stmt)
                 conn.rollback()
                 self.assertEqual(conn.execute("SELECT * FROM source_rows ORDER BY id;").fetchall(), before)
@@ -549,7 +540,7 @@ class WriterGuardTrustedSchemaTests(unittest.TestCase):
             "INSERT OR REPLACE INTO source_rows VALUES (3, 'code-9', 'tag-9', 'bad');\n"
         )
         self.assertNotEqual(unconfigured.returncode, 0)
-        self.assertIn("PRAGMA recursive_triggers = ON", unconfigured.stderr)
+        self.assertIn("configure_sqlite_connection", unconfigured.stderr)
         self.assertNotIn("unsafe use of virtual table", unconfigured.stderr)
         self._assert_views_match_live(conn)
 

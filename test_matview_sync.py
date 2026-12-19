@@ -37,7 +37,7 @@ import struct
 from fractions import Fraction
 import tempfile
 import time
-from typing import AbstractSet, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
 import warnings
 
 from matview_sync import (
@@ -234,18 +234,12 @@ def _numeric_sort_key(value: Any) -> Tuple[Any, ...]:
     return (1, Decimal(value))
 
 
-def _row_sort_key(row: Sequence[Any], not_compared: AbstractSet[int] = frozenset()) -> Tuple[Any, ...]:
-    """Key rows without rounding or converting exact numeric values to float.
-
-    Rows that ``_rows_equal`` deems equal have equal keys (the converse need not hold: True == 1 and
-    1 == 1.0 but True != 1.0, so rows with equal keys are matched pairwise). A float in a
-    ``not_compared`` column is keyed by its class only, since its value is not compared."""
+def _row_sort_key(row: Sequence[Any]) -> Tuple[Any, ...]:
+    """Sort rows without rounding or converting exact numeric values to float."""
     keys = []
-    for index, value in enumerate(row):
+    for value in row:
         if value is None:
             keys.append((0,))
-        elif index in not_compared and isinstance(value, float):
-            keys.append((2, 3, _float_class(value)))
         elif isinstance(value, (bool, int, float, Decimal)):
             # Boolean results from PostgreSQL may be compared with SQLite's
             # integer 0/1 representation, so keep equivalent values adjacent.
@@ -262,14 +256,61 @@ def _row_sort_key(row: Sequence[Any], not_compared: AbstractSet[int] = frozenset
 
 
 @dataclass(frozen=True)
-class ValueNotCompared:
+class NumericTolerance:
+    """Explicit error budget for approximate floating-point result comparison.
+
+    Absolute and relative bounds are combined; an optional ULP bound provides
+    a scale-aware alternative for operations whose expected rounding error is
+    naturally measured in representable floating-point steps.
+    """
+
+    absolute: float = 0.0
+    relative: float = 0.0
+    max_ulps: int = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.absolute) or self.absolute < 0:
+            raise ValueError("absolute tolerance must be finite and non-negative")
+        if not math.isfinite(self.relative) or self.relative < 0:
+            raise ValueError("relative tolerance must be finite and non-negative")
+        if type(self.max_ulps) is not int or self.max_ulps < 0:
+            raise ValueError("max_ulps must be a non-negative integer")
+
+    @classmethod
+    def absolute_only(cls, value: float) -> "NumericTolerance":
+        # Compatibility for existing call sites using the historical tol arg.
+        return cls(absolute=value)
+
+    def allows_float_pair(self, a: float, b: float) -> bool:
+        difference = abs(a - b)
+        scale = max(abs(a), abs(b))
+        if difference <= self.absolute + self.relative * scale:
+            return True
+        if self.max_ulps:
+            return _float_ulp_distance(a, b) <= self.max_ulps
+        return False
+
+    def allows_float_decimal(self, floating: float, exact: Decimal) -> bool:
+        difference = abs(Decimal.from_float(floating) - exact)
+        scale = max(abs(Decimal.from_float(floating)), abs(exact))
+        bound = Decimal(str(self.absolute)) + Decimal(str(self.relative)) * scale
+        if difference <= bound:
+            return True
+        if self.max_ulps:
+            ulp = Decimal.from_float(math.ulp(floating))
+            return difference <= self.max_ulps * ulp
+        return False
+
+
+@dataclass(frozen=True)
+class ValueNotCompared(NumericTolerance):
     """Column policy for best-effort columns of views installed under an
     explicit per-code opt-in (FLOAT_REASSOCIATION_ALLOWED):
     the library does not claim their float values equal the original view,
-    so when both values are floats only NULL-ness and the float class
-    (finite, NaN, +inf, -inf) are compared. Non-float values in such columns
-    (integer/DECIMAL results), row multiplicity and every other column are
-    still compared exactly. Every other comparison is exact, with no budget."""
+    so when both values are floats only NULL-ness and the float type are
+    compared -- never the value under some error budget. Non-float values in
+    such columns (integer/DECIMAL results), row multiplicity and every other
+    column are still compared exactly."""
 
 
 VALUE_NOT_COMPARED = ValueNotCompared()
@@ -283,8 +324,29 @@ def _float_class(value: float) -> str:
     return "finite"
 
 
-def _numeric_values_equal(a: Any, b: Any) -> bool:
-    """Compare numerics exactly: no error budget, floats included."""
+def _float_ulp_distance(a: float, b: float) -> int:
+    """Return the exact distance between finite IEEE-754 binary64 values."""
+    sign = 1 << 63
+    mask = (1 << 64) - 1
+
+    def ordered(value: float) -> int:
+        bits = struct.unpack(">Q", struct.pack(">d", value))[0]
+        return (~bits & mask) if bits & sign else (bits | sign)
+
+    return abs(ordered(a) - ordered(b))
+
+
+def _coerce_numeric_tolerance(tol: float | NumericTolerance) -> NumericTolerance:
+    if isinstance(tol, NumericTolerance):
+        return tol
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError("tol must be finite and non-negative")
+    return NumericTolerance.absolute_only(tol)
+
+
+def _numeric_values_equal(a: Any, b: Any, tol: float | NumericTolerance) -> bool:
+    """Compare exact numerics exactly and floats under an explicit error budget."""
+    tolerance = _coerce_numeric_tolerance(tol)
     if isinstance(a, bool) or isinstance(b, bool):
         if isinstance(a, bool) and isinstance(b, bool):
             return a is b
@@ -303,7 +365,9 @@ def _numeric_values_equal(a: Any, b: Any) -> bool:
     if isinstance(a, float) and isinstance(b, float):
         if math.isnan(a) or math.isnan(b):
             return math.isnan(a) and math.isnan(b)
-        return a == b
+        if math.isinf(a) or math.isinf(b):
+            return a == b
+        return tolerance.allows_float_pair(a, b)
 
     floating = a if isinstance(a, float) else b
     exact = b if isinstance(a, float) else a
@@ -316,21 +380,29 @@ def _numeric_values_equal(a: Any, b: Any) -> bool:
             and Decimal.from_float(floating) == Decimal(exact)
         )
 
-    # A float equals a Decimal only when it is that exact value: Decimal
-    # comparison never rounds, whatever the process-wide precision.
+    # A float can only approximate a Decimal result. Decimal subtraction
+    # must not inherit the process-wide precision (normally 28 digits), or a
+    # small but meaningful difference at a large offset can round to zero.
     if math.isnan(floating):
         return exact.is_nan()
     if math.isinf(floating):
         return exact.is_infinite() and exact.is_signed() == (floating < 0)
     if exact.is_nan() or exact.is_infinite():
         return False
-    return Decimal.from_float(floating) == exact
+    with localcontext() as context:
+        float_decimal = Decimal.from_float(floating)
+        context.prec = max(
+            1200,
+            len(exact.as_tuple().digits) + 120,
+            len(float_decimal.as_tuple().digits) + 120,
+        )
+        return tolerance.allows_float_decimal(floating, exact)
 
 
-def _values_equal(a: Any, b: Any, policy: Optional[ValueNotCompared] = None) -> bool:
+def _values_equal(a: Any, b: Any, tol: float | NumericTolerance) -> bool:
     if a is None or b is None:
         return a is b
-    if policy is not None:
+    if isinstance(tol, ValueNotCompared):
         if isinstance(a, float) and isinstance(b, float):
             # Only the finite value is not compared: NaN, +inf and -inf must
             # match exactly (a best-effort sum cannot legitimately turn into
@@ -338,9 +410,10 @@ def _values_equal(a: Any, b: Any, policy: Optional[ValueNotCompared] = None) -> 
             return _float_class(a) == _float_class(b)
         # Exact results (integers, DECIMAL/NUMERIC) of such columns are
         # still compared exactly.
+        tol = NumericTolerance()
 
     if isinstance(a, (bool, int, float, Decimal)) and isinstance(b, (bool, int, float, Decimal)):
-        return _numeric_values_equal(a, b)
+        return _numeric_values_equal(a, b, tol)
 
     if isinstance(a, (bytes, bytearray, memoryview)) and isinstance(b, (bytes, bytearray, memoryview)):
         return bytes(a) == bytes(b)
@@ -350,13 +423,21 @@ def _values_equal(a: Any, b: Any, policy: Optional[ValueNotCompared] = None) -> 
     return type(a) is type(b) and a == b
 
 
-# Comparison contract: exact equality with the original view (AGENTS.md), on
-# every engine and aggregate, with no error budget. On PostgreSQL/MySQL/
+# Comparison budgets. The contract is exact equality with the original view
+# (AGENTS.md): SUM/TOTAL/AVG and scalar arithmetic over the materialized
+# columns have no budget on any engine (SQLite folds only provably exact
+# integer sums and recomputes everything else natively). On PostgreSQL/MySQL/
 # MariaDB floating-point SUM/AVG/VAR/STDDEV are refused by default
-# (FLOAT_REASSOCIATION_ALLOWED: the original view's value depends on its plan);
-# views the battery installs under the explicit per-code opt-in have exactly
-# those columns excluded from value comparison (ValueNotCompared: NULL-ness
-# and float class only).
+# (FLOAT_REASSOCIATION_ALLOWED: the original view's value
+# depends on its plan); views the battery installs under the explicit per-code
+# opt-in have exactly those columns excluded from value comparison
+# (ValueNotCompared: NULL-ness and type only), never compared under a budget.
+#
+# Every engine and aggregate (including SQLite VAR_*/STDDEV_*, which now compute
+# exact multi-limb rational variance and single-rounded binary64 / integer-isqrt
+# results matching the exact rational reference UDF bit-for-bit) is compared
+# with zero numerical tolerance.
+_SQLITE_STATISTICAL_TOLERANCE = NumericTolerance()
 # Views installed only under the per-code opt-in for
 # FLOAT_REASSOCIATION_ALLOWED: their order-sensitive aggregate
 # columns are excluded from value comparison by name (VALUE_NOT_COMPARED).
@@ -500,13 +581,6 @@ def _order_sensitive_projection_indices_memo(
     select = tree if isinstance(tree, sqlglot_exp.Select) else tree.find(sqlglot_exp.Select)
     if select is None or not select.expressions:
         return None
-    # A top-level star expands to an unknown number of result columns. COUNT(*)
-    # is an aggregate expression, not a top-level star, and remains supported.
-    for projection in select.expressions:
-        if isinstance(projection, sqlglot_exp.Star) or (
-            isinstance(projection, sqlglot_exp.Column) and isinstance(projection.this, sqlglot_exp.Star)
-        ):
-            return None
     types: Dict[str, List[str]] = {name: list(declared) for name, declared in frozen_types}
 
     def exact(node: Any) -> bool:
@@ -550,56 +624,200 @@ def _order_sensitive_projection_indices_memo(
     return frozenset(out)
 
 
-def _rows_equal(
-    rows_a: Sequence[Sequence[Any]],
-    rows_b: Sequence[Sequence[Any]],
-    *,
-    not_compared: AbstractSet[int] = frozenset(),
-) -> bool:
-    """Compare unordered row multisets exactly, preserving duplicates.
+_AGGREGATE_NUMERIC_TOLERANCES = {
+    name: _SQLITE_STATISTICAL_TOLERANCE
+    for name in ("VAR_POP", "VAR_SAMP", "VARIANCE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP")
+}
 
-    Integers, Decimals and floats are compared by exact value (never rounded
-    through binary64); text, bytes and every other type by type and value.
-    The columns in ``not_compared`` follow ``VALUE_NOT_COMPARED`` (a column
-    holds one type on each side: result types are compared separately).
 
-    Value equality is not transitive (True == 1 and 1 == 1.0, but True != 1.0),
-    so rows are first bucketed by ``_row_sort_key``, which equal rows share, and
-    each bucket is then matched pairwise: in order when that works (the usual
-    case), by augmenting paths otherwise.
+def _cursor_is_native_server(cur: Any) -> bool:
+    """True for PostgreSQL/MySQL/MariaDB DB-API cursors (native aggregates);
+    False for SQLite and the SQLite-backed transpiling emulation."""
+    module = type(cur).__module__.split(".")[0]
+    return module in ("psycopg2", "psycopg", "pymysql", "MySQLdb", "mysql", "mariadb")
+
+
+@functools.lru_cache(maxsize=8192)
+def _query_column_tolerances(select_sql: str, *, native_statistics: bool = False) -> Optional[Tuple[NumericTolerance, ...]]:
+    """Infer conservative per-output comparison budgets from top-level SELECT expressions.
+
+    The inference is deliberately whitelist-based: only known arithmetic
+    aggregates receive a floating-point budget. COUNT, MIN/MAX, grouping keys,
+    text/binary values, and unknown expressions remain exact. Callers with
+    stronger input-type/scale information can supply explicit overrides.
     """
+    try:
+        tree = sqlglot.parse_one(select_sql)
+    except sqlglot.errors.ParseError:
+        return None
+
+    select = tree if isinstance(tree, sqlglot_exp.Select) else tree.find(sqlglot_exp.Select)
+    if select is None or not select.expressions:
+        return None
+
+    # A top-level star expands to an unknown number of result columns. COUNT(*)
+    # is an aggregate expression, not a top-level star, and remains supported.
+    for projection in select.expressions:
+        if isinstance(projection, sqlglot_exp.Star):
+            return None
+        if (
+            isinstance(projection, sqlglot_exp.Column)
+            and isinstance(projection.this, sqlglot_exp.Star)
+        ):
+            return None
+
+    policies: List[NumericTolerance] = []
+    for projection in select.expressions:
+        if native_statistics:
+            policies.append(NumericTolerance())
+            continue
+        matching = []
+        for node in projection.walk():
+            if not isinstance(node, sqlglot_exp.Func):
+                continue
+            function_names = {node.sql_name().upper()}
+            # Some supported aggregate dialect spellings are parsed as
+            # Anonymous/AnonymousAggFunc nodes. sql_name() then reports the
+            # generic class name, while .name retains the SQL function name.
+            if type(node).__name__ in ("Anonymous", "AnonymousAggFunc"):
+                raw_name = getattr(node, "name", "")
+                if raw_name:
+                    function_names.add(str(raw_name).upper())
+            for function_name in function_names:
+                normalized_name = {
+                    "VARIANCE_POP": "VAR_POP",
+                    "VARIANCE_SAMP": "VAR_SAMP",
+                }.get(function_name, function_name)
+                policy = _AGGREGATE_NUMERIC_TOLERANCES.get(normalized_name)
+                if policy is not None:
+                    matching.append(policy)
+                    break
+        if matching:
+            policies.append(
+                NumericTolerance(
+                    absolute=max(policy.absolute for policy in matching),
+                    relative=max(policy.relative for policy in matching),
+                    max_ulps=max(policy.max_ulps for policy in matching),
+                )
+            )
+        else:
+            policies.append(NumericTolerance())
+    return tuple(policies)
+
+
+def _rows_equal(rows_a: Sequence[Sequence[Any]], rows_b: Sequence[Sequence[Any]], tol: float | NumericTolerance = NumericTolerance(), *, column_tolerances: Optional[Sequence[NumericTolerance]] = None) -> bool:
+    """Compare unordered row multisets, preserving duplicates and exact numerics.
+
+    Integers and Decimal values are compared exactly against each other. A
+    NumericTolerance applies only when at least one compared value is a float.
+    A sorted comparison is the fast path; ambiguous approximate matches use a
+    one-to-one bipartite match so row order cannot create false negatives.
+    """
+    tolerance = _coerce_numeric_tolerance(tol)
     if len(rows_a) != len(rows_b):
         return False
 
-    def row_equal(row_a: Sequence[Any], row_b: Sequence[Any]) -> bool:
-        return len(row_a) == len(row_b) and all(
-            _values_equal(a, b, VALUE_NOT_COMPARED if i in not_compared else None)
-            for i, (a, b) in enumerate(zip(row_a, row_b))
+    if column_tolerances is not None:
+        policies = tuple(column_tolerances)
+        if any(not isinstance(policy, NumericTolerance) for policy in policies):
+            raise TypeError("column_tolerances must contain NumericTolerance values")
+        if any(len(row) != len(policies) for rows in (rows_a, rows_b) for row in rows):
+            return False
+    else:
+        policies = None
+
+    def row_matches(row_a: Sequence[Any], row_b: Sequence[Any]) -> bool:
+        if len(row_a) != len(row_b):
+            return False
+        return all(
+            _values_equal(a, b, policies[index] if policies is not None else tolerance)
+            for index, (a, b) in enumerate(zip(row_a, row_b))
         )
 
-    buckets: Dict[Tuple[Any, ...], Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]] = {}
-    for side, rows in enumerate((rows_a, rows_b)):
-        for row in rows:
-            buckets.setdefault(_row_sort_key(row, not_compared), ([], []))[side].append(tuple(row))
-    for bucket_a, bucket_b in buckets.values():
-        if len(bucket_a) != len(bucket_b):
-            return False
-        if all(row_equal(a, b) for a, b in zip(bucket_a, bucket_b)):
-            continue
-        matched_to: Dict[int, int] = {}  # index in bucket_b -> index in bucket_a
+    sorted_a = sorted((tuple(row) for row in rows_a), key=_row_sort_key)
+    sorted_b = sorted((tuple(row) for row in rows_b), key=_row_sort_key)
+    if all(row_matches(row_a, row_b) for row_a, row_b in zip(sorted_a, sorted_b)):
+        return True
 
-        def augment(i: int, seen: Set[int]) -> bool:
-            for j, row_b in enumerate(bucket_b):
-                if j not in seen and row_equal(bucket_a[i], row_b):
-                    seen.add(j)
-                    if j not in matched_to or augment(matched_to[j], seen):
-                        matched_to[j] = i
-                        return True
-            return False
+    # Without floats, the comparison is an equivalence relation and the
+    # canonical sort order is sufficient. Float tolerance is not transitive:
+    # two valid pairings can cross in lexicographic row order.
+    if not any(
+        isinstance(value, float)
+        for rows in (sorted_a, sorted_b)
+        for row in rows
+        for value in row
+    ):
+        return False
 
-        if not all(augment(i, set()) for i in range(len(bucket_a))):
+    adjacency: List[List[int]] = []
+    for row_a in sorted_a:
+        candidates = [
+            index
+            for index, row_b in enumerate(sorted_b)
+            if row_matches(row_a, row_b)
+        ]
+        if not candidates:
             return False
-    return True
+        adjacency.append(candidates)
+
+    # Find a maximum bipartite matching. Each row on the right can satisfy
+    # exactly one row on the left, preserving duplicate multiplicity.
+    count = len(sorted_a)
+    infinity = count + 1
+    pair_left = [-1] * count
+    pair_right = [-1] * count
+    distance = [infinity] * count
+
+    def breadth_first_search() -> int:
+        queue: List[int] = []
+        for left in range(count):
+            if pair_left[left] == -1:
+                distance[left] = 0
+                queue.append(left)
+            else:
+                distance[left] = infinity
+
+        shortest = infinity
+        cursor = 0
+        while cursor < len(queue):
+            left = queue[cursor]
+            cursor += 1
+            if distance[left] >= shortest:
+                continue
+            for right in adjacency[left]:
+                mate = pair_right[right]
+                if mate == -1:
+                    shortest = distance[left] + 1
+                elif distance[mate] == infinity:
+                    distance[mate] = distance[left] + 1
+                    queue.append(mate)
+        return shortest
+
+    def depth_first_search(left: int, shortest: int) -> bool:
+        for right in adjacency[left]:
+            mate = pair_right[right]
+            if mate == -1:
+                if distance[left] + 1 == shortest:
+                    pair_left[left] = right
+                    pair_right[right] = left
+                    return True
+            elif distance[mate] == distance[left] + 1 and depth_first_search(mate, shortest):
+                pair_left[left] = right
+                pair_right[right] = left
+                return True
+        distance[left] = infinity
+        return False
+
+    matched = 0
+    while True:
+        shortest = breadth_first_search()
+        if shortest == infinity:
+            break
+        for left in range(count):
+            if pair_left[left] == -1 and depth_first_search(left, shortest):
+                matched += 1
+    return matched == count
 
 
 def _rewrite_pg_any_array_subqueries(sql: str) -> str:
@@ -1194,9 +1412,12 @@ def _verify_external_db_mv(
     cur.execute(select_sql)
     live_rows = [tuple(row) for row in cur.fetchall()]
     live_description = getattr(cur, "description", None)
-    # Every output is compared exactly; the best-effort columns of a view the
-    # per-code float opt-in installed are the only exception (see _rows_equal).
-    not_compared: frozenset[int] = frozenset()
+    # Every output is compared exactly, except VAR/STDDEV on SQLite (see
+    # _AGGREGATE_NUMERIC_TOLERANCES); _values_equal applies that budget only
+    # when at least one returned value is a float.
+    column_policies = _query_column_tolerances(
+        select_sql, native_statistics=_cursor_is_native_server(cur)
+    )
     if mv_name.lower() in _ORDER_SENSITIVE_OPT_IN_VIEWS:
         tables = _referenced_table_names(select_sql)
         if column_types_cache is None:
@@ -1206,15 +1427,20 @@ def _verify_external_db_mv(
                 column_types_cache[tables] = _column_types(cur, tables)
             declared_types = column_types_cache[tables]
         excluded = _order_sensitive_projection_indices(select_sql, declared_types, _cursor_flavor(cur))
-        if excluded is None:
+        if excluded is None or column_policies is None:
             raise AssertionError(
                 f"[{context}] opted-in order-sensitive view {mv_name} needs a statically known "
                 f"projection list to exclude its best-effort columns by name"
             )
         # A view the library refused although the oracle finds every
         # aggregate exact keeps every column compared exactly.
-        not_compared = frozenset(excluded)
-    if not _rows_equal(mv_rows, live_rows, not_compared=not_compared):
+        column_policies = tuple(
+            VALUE_NOT_COMPARED if index in excluded else policy
+            for index, policy in enumerate(column_policies)
+        )
+    if not _rows_equal(
+        mv_rows, live_rows, column_tolerances=column_policies
+    ):
         raise AssertionError(
             f"[{context}] External DB MV mismatch on {mv_name}!\n"
             f"  Query: {select_sql}\n"
@@ -3099,6 +3325,20 @@ class TranspiledConnectionAdapter:
             # answer as a database without user-defined functions would (no
             # shadowing, no STABLE/VOLATILE user calls). The native postgres
             # job covers the real catalog reads, including an unreadable one.
+            return [], 0
+
+        if self.dialect == Dialect.MYSQL and re.match(
+            r"^CREATE\s+ALGORITHM\s*=\s*TEMPTABLE\s+VIEW\s+([A-Za-z0-9_]+)", s, flags=re.I
+        ):
+            m_v = re.match(r"^CREATE\s+ALGORITHM\s*=\s*TEMPTABLE\s+VIEW\s+([A-Za-z0-9_]+)", s, flags=re.I)
+            assert m_v is not None
+            v_name = m_v.group(1)
+            s_v = self._convert_mysql_dml_to_sqlite(s)
+            self._sq_conn.execute(s_v)
+            for op, suf in (("INSERT", "ins"), ("UPDATE", "upd"), ("DELETE", "del")):
+                self._sq_conn.execute(
+                    f"CREATE TRIGGER __ro_my_{v_name}_{suf} INSTEAD OF {op} ON {v_name} BEGIN SELECT RAISE(ABORT, 'read-only'); END;"
+                )
             return [], 0
 
         if s_up.startswith("CREATE TABLE"):
@@ -5646,18 +5886,7 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
             plan = generate_materialized_view(schema, view, dialect="mysql", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN)
             self.assertGreaterEqual(len(plan.limitations), 1)
             self.assertGreaterEqual(len(w_rec), 1)
-            # MySQL reads the store through a derived table (merged, so the store's indexes
-            # stay usable; a view over a derived table refuses writes); MariaDB keeps TEMPTABLE.
-            self.assertIn("CREATE VIEW", plan.reader_view_ddl)
-            self.assertIn("FROM (SELECT * FROM __matview_store_", plan.reader_view_ddl)
-            self.assertNotIn("TEMPTABLE", plan.reader_view_ddl)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", EngineLimitationWarning)
-            maria_plan = generate_materialized_view(
-                schema, view, dialect="mariadb", ignore_limitations=True, accept_limitations=FLOAT_OPT_IN
-            )
-        self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", maria_plan.reader_view_ddl)
-        self.assertNotIn("(SELECT * FROM", maria_plan.reader_view_ddl)
+            self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", plan.reader_view_ddl)
 
     def test_05_non_deterministic_functions_and_right_full_join_lowering(self) -> None:
         schema = """
@@ -6881,11 +7110,14 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertTrue(_rows_equal([(Decimal("1.25"),)], [(Decimal("1.25"),)]))
 
     def test_15_differential_oracle_handles_float_and_special_values(self) -> None:
+        self.assertTrue(
+            _rows_equal([(1.0,)], [(1.001,)], tol=NumericTolerance(absolute=1.5e-3))
+        )
         self.assertFalse(_rows_equal([(1.0,)], [(1.001,)]))
         self.assertFalse(_rows_equal([(1,)], [(1.001,)]))
-        # A float equals a Decimal only when it is exactly that value.
-        self.assertFalse(_rows_equal([(Decimal("0.1"),)], [(0.1,)]))
-        self.assertTrue(_rows_equal([(Decimal("0.5"),)], [(0.5,)]))
+        self.assertTrue(
+            _rows_equal([(Decimal("0.1"),)], [(0.1,)], tol=NumericTolerance(absolute=1e-16))
+        )
         self.assertFalse(_rows_equal([(float("nan"),)], [(1.0,)]))
         self.assertTrue(_rows_equal([(float("nan"),)], [(float("nan"),)]))
         self.assertTrue(_rows_equal([(float("inf"),)], [(float("inf"),)]))
@@ -6894,30 +7126,197 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertTrue(_rows_equal([(Decimal("NaN"),)], [(Decimal("NaN"),)]))
         self.assertFalse(_rows_equal([(Decimal("1.0"),)], [(Decimal("1.01"),)]))
 
-    def test_18_differential_oracle_not_compared_columns_are_limited_to_float_values(self) -> None:
-        """Only the columns named in ``not_compared`` (the best-effort columns of a
-        per-code float opt-in) skip the value of a float; nothing else is relaxed."""
-        rows_a = [(3, 12.5, 0.125, "Group-A"), (7, 1e9, 1e-300, "Group-B")]
-        drifted = [(3, 12.500000001, 0.125, "Group-A"), (7, 1e9 + 0.25, 1e-300, "Group-B")]
-        self.assertFalse(_rows_equal(rows_a, drifted))
-        self.assertTrue(_rows_equal(rows_a, drifted, not_compared={1}))
-        # Other columns, an integer where a float is expected, NULL-ness and the float class stay exact.
-        self.assertFalse(_rows_equal(rows_a, drifted, not_compared={2}))
-        self.assertFalse(_rows_equal(rows_a, [(3.5, 12.5, 0.125, "Group-A"), (7, 1e9, 1e-300, "Group-B")], not_compared={1}))
-        self.assertFalse(_rows_equal(rows_a, [(3, 12.5, 0.125, "group-a"), (7, 1e9, 1e-300, "Group-B")], not_compared={1}))
-        self.assertFalse(_rows_equal([(1.5,)], [(None,)], not_compared={0}))
-        self.assertFalse(_rows_equal([(1.5,)], [(float("inf"),)], not_compared={0}))
-        self.assertFalse(_rows_equal([(1.5,)], [(2,)], not_compared={0}))
-        self.assertTrue(_rows_equal([(float("nan"),)], [(float("nan"),)], not_compared={0}))
+        # Approximate equality is not transitive across rows. A valid matching
+        # can cross lexicographic order when different columns trade off.
+        self.assertTrue(
+            _rows_equal(
+                [(0.0, 0.0), (0.0, 0.5)],
+                [(0.0, 1.5), (0.5, 0.0)],
+                tol=1.0,
+            )
+        )
 
-    def test_20_differential_oracle_one_ulp_is_a_mismatch_in_every_aggregate_column(self) -> None:
-        base = ("A", 10, 12.5, 1.25, 0.125, 2.0)  # key, COUNT, SUM, AVG, VAR_POP, MIN
-        self.assertTrue(_rows_equal([base], [base]))
-        for column, drifted in ((2, 12.500000000000002), (3, 1.2500000000000002), (4, math.nextafter(0.125, math.inf)),
-                                (2, 12.5001)):
-            with self.subTest(column=column, value=drifted):
-                row = base[:column] + (drifted,) + base[column + 1:]
-                self.assertFalse(_rows_equal([base], [row]))
+    def test_17_differential_oracle_supports_explicit_numeric_error_budgets(self) -> None:
+        absolute = NumericTolerance(absolute=1e-3)
+        self.assertTrue(_rows_equal([(1.0,)], [(1.0009,)], tol=absolute))
+        self.assertFalse(_rows_equal([(1.0,)], [(1.0011,)], tol=absolute))
+
+        relative = NumericTolerance(relative=1e-9)
+        self.assertTrue(_rows_equal([(1e9,)], [(1e9 + 0.5,)], tol=relative))
+        self.assertFalse(_rows_equal([(1e9,)], [(1e9 + 2.0,)], tol=relative))
+        self.assertFalse(_rows_equal([(1.0,)], [(1.0001,)], tol=relative))
+
+        one_ulp = NumericTolerance(max_ulps=1)
+        adjacent = math.nextafter(1.0, math.inf)
+        two_steps = math.nextafter(adjacent, math.inf)
+        self.assertTrue(_rows_equal([(1.0,)], [(adjacent,)], tol=one_ulp))
+        self.assertFalse(_rows_equal([(1.0,)], [(two_steps,)], tol=one_ulp))
+
+        # The approximate policy must never weaken exact integer comparison.
+        self.assertFalse(
+            _rows_equal([(2**53 + 1,)], [(float(2**53 + 1),)], tol=NumericTolerance(relative=1.0))
+        )
+        self.assertTrue(
+            _rows_equal(
+                [(Decimal("1000000000.05"),)],
+                [(1e9,)],
+                tol=NumericTolerance(relative=1e-10),
+            )
+        )
+
+        with self.assertRaises(ValueError):
+            NumericTolerance(absolute=float("inf"))
+        with self.assertRaises(ValueError):
+            NumericTolerance(relative=-1.0)
+        with self.assertRaises(ValueError):
+            NumericTolerance(max_ulps=-1)
+
+    def test_18_differential_oracle_uses_independent_column_error_budgets(self) -> None:
+        rows_a = [
+            (3, 12.5, 0.125, "Group-A"),
+            (7, 1e9, 1e-300, "Group-B"),
+        ]
+        tiny = 1e-300
+        tiny_two_ulps = math.nextafter(math.nextafter(tiny, math.inf), math.inf)
+        rows_b = [
+            (3, 12.500000001, 0.12500000000000003, "Group-A"),
+            (7, 1e9 + 0.25, tiny_two_ulps, "Group-B"),
+        ]
+        policies = (
+            NumericTolerance(),  # COUNT-like exact integer output
+            NumericTolerance(relative=1e-9),  # SUM-like approximate output
+            NumericTolerance(max_ulps=2),  # small-magnitude arithmetic output
+            NumericTolerance(),  # grouping text remains exact
+        )
+        self.assertTrue(_rows_equal(rows_a, rows_b, column_tolerances=policies))
+        self.assertFalse(
+            _rows_equal(
+                rows_a,
+                [(3.5, 12.500000001, 0.12500000000000003, "Group-A"),
+                 (7, 1e9 + 0.25, tiny_two_ulps, "Group-B")],
+                column_tolerances=policies,
+            )
+        )
+        self.assertFalse(
+            _rows_equal(
+                rows_a,
+                [(3, 12.500000001, 0.12500000000000003, "group-a"),
+                 (7, 1e9 + 0.25, tiny_two_ulps, "Group-B")],
+                column_tolerances=policies,
+            )
+        )
+        with self.assertRaises(TypeError):
+            _rows_equal([(1,)], [(1,)], column_tolerances=(1e-3,))  # type: ignore[arg-type]
+
+    def test_query_oracle_tolerance_inference_handles_stars_and_scalar_ops(self) -> None:
+        self.assertIsNone(_query_column_tolerances("SELECT * FROM items"))
+        self.assertIsNone(_query_column_tolerances("SELECT i.* FROM items AS i"))
+        count_policy = _query_column_tolerances("SELECT COUNT(*) FROM items")
+        self.assertEqual(count_policy, (NumericTolerance(),))
+        # No budget for scalar arithmetic or SUM/TOTAL/AVG on any engine.
+        arithmetic = _query_column_tolerances("SELECT amount * 1.25 AS scaled FROM items")
+        self.assertEqual(arithmetic, (NumericTolerance(),))
+        arithmetic_aggregate = _query_column_tolerances(
+            "SELECT SUM(amount * 1.25), TOTAL(amount), AVG(amount) / 3 FROM items"
+        )
+        self.assertEqual(arithmetic_aggregate, (NumericTolerance(),) * 3)
+        # Window SUM/AVG have no budget either (floating-point window
+        # aggregates are refused by default on PostgreSQL/MySQL/MariaDB and
+        # excluded by name under the opt-in).
+        for native in (False, True):
+            self.assertEqual(
+                _query_column_tolerances(
+                    "SELECT id, AVG(score) OVER (PARTITION BY team ORDER BY id) AS r, SUM(score) AS s FROM nodes",
+                    native_statistics=native,
+                ),
+                (NumericTolerance(),) * 3,
+            )
+
+    def test_query_tolerance_recognizes_native_variance_and_stddev_functions(self) -> None:
+        for function_name, expected in (
+            ("VAR_POP", "VAR_POP"),
+            ("VAR_SAMP", "VAR_SAMP"),
+            ("VARIANCE", "VARIANCE"),
+            ("STDDEV", "STDDEV"),
+            ("STDDEV_POP", "STDDEV_POP"),
+            ("STDDEV_SAMP", "STDDEV_SAMP"),
+        ):
+            with self.subTest(function=function_name):
+                policies = _query_column_tolerances(
+                    f"SELECT {function_name}(amount) AS value FROM orders"
+                )
+                self.assertEqual(
+                    policies,
+                    (_AGGREGATE_NUMERIC_TOLERANCES[expected],),
+                )
+
+        policies = _query_column_tolerances(
+            "SELECT COUNT(*) AS n, VAR_POP(amount) AS vp, "
+            "STDDEV_SAMP(amount) AS sd FROM orders"
+        )
+        self.assertEqual(
+            policies,
+            (
+                NumericTolerance(),
+                _AGGREGATE_NUMERIC_TOLERANCES["VAR_POP"],
+                _AGGREGATE_NUMERIC_TOLERANCES["STDDEV_SAMP"],
+            ),
+        )
+        # PostgreSQL/MySQL/MariaDB evaluate VAR/STDDEV natively on both sides.
+        self.assertEqual(
+            _query_column_tolerances(
+                "SELECT COUNT(*) AS n, VAR_POP(amount) AS vp FROM orders", native_statistics=True
+            ),
+            (NumericTolerance(), NumericTolerance()),
+        )
+
+    def test_20_differential_oracle_derives_tolerances_from_select_operations(self) -> None:
+        policies = _query_column_tolerances(
+            "SELECT region, COUNT(*) AS n, SUM(amount) AS total, "
+            "AVG(amount) AS average, VAR_POP(amount) AS variance, MIN(amount) AS minimum "
+            "FROM orders GROUP BY region"
+        )
+        self.assertIsNotNone(policies)
+        assert policies is not None
+        self.assertEqual(len(policies), 6)
+        self.assertEqual(policies[0], NumericTolerance())
+        self.assertEqual(policies[1], NumericTolerance())  # COUNT stays exact.
+        self.assertEqual(policies[2], NumericTolerance())  # SUM: exact on every engine.
+        self.assertEqual(policies[3], NumericTolerance())  # AVG: exact on every engine.
+        self.assertEqual(policies[4], NumericTolerance())  # SQLite VAR/STDDEV is exact too.
+        self.assertEqual(policies[5], NumericTolerance())  # MIN is a selection, not arithmetic.
+
+        # Even a 1-ULP difference on VAR_POP is now a mismatch.
+        self.assertFalse(
+            _rows_equal(
+                [("A", 10, 12.5, 1.25, 0.125, 2.0)],
+                [("A", 10, 12.5, 1.25, math.nextafter(0.125, math.inf), 2.0)],
+                column_tolerances=policies,
+            )
+        )
+        # One ULP on SUM or AVG is a mismatch.
+        self.assertFalse(
+            _rows_equal(
+                [("A", 10, 12.5, 1.25, 0.125, 2.0)],
+                [("A", 10, 12.500000000000002, 1.25, 0.125, 2.0)],
+                column_tolerances=policies,
+            )
+        )
+        self.assertFalse(
+            _rows_equal(
+                [("A", 10, 12.5, 1.25, 0.125, 2.0)],
+                [("A", 10, 12.5, 1.2500000000000002, 0.125, 2.0)],
+                column_tolerances=policies,
+            )
+        )
+        self.assertFalse(
+            _rows_equal(
+                [("A", 10, 12.5, 1.25, 0.125, 2.0)],
+                [("A", 10, 12.5001, 1.25, 0.125, 2.0)],
+                column_tolerances=policies,
+            )
+        )
+        self.assertIsNone(_query_column_tolerances("SELECT ("))
 
     def test_21b_differential_oracle_compares_native_result_metadata(self) -> None:
         """The native oracle rejects metadata-only and representation-only differences.
@@ -7012,35 +7411,53 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         with localcontext() as context:
             context.prec = 220
             exact = Decimal.from_float(1e100) + Decimal("1e50")
-        self.assertFalse(_rows_equal([(exact,)], [(1e100,)]))
-        self.assertTrue(_rows_equal([(Decimal.from_float(1e100),)], [(1e100,)]))
+        self.assertFalse(
+            _rows_equal(
+                [(exact,)],
+                [(1e100,)],
+                tol=NumericTolerance(absolute=1e40),
+            )
+        )
 
     def test_19_differential_oracle_numeric_adversarial_boundaries(self) -> None:
+        exact = NumericTolerance()
         # Signed/unsigned integer extremes and adjacent large Decimal values.
-        self.assertTrue(_rows_equal([(-(2**63),), (2**64 - 1,)], [(2**64 - 1,), (-(2**63),)]))
-        self.assertFalse(_rows_equal([(Decimal("1" + ("0" * 100) + "1"),)], [(Decimal("1" + ("0" * 100)),)]))
-        self.assertFalse(_rows_equal([(Decimal("1.00000000000000000001"),)], [(Decimal("1.00000000000000000002"),)]))
+        self.assertTrue(_rows_equal([(-(2**63),), (2**64 - 1,)], [(2**64 - 1,), (-(2**63),)], tol=exact))
+        self.assertFalse(_rows_equal([(Decimal("1" + ("0" * 100) + "1"),)], [(Decimal("1" + ("0" * 100)),)], tol=exact))
+        self.assertFalse(_rows_equal([(Decimal("1.00000000000000000001"),)], [(Decimal("1.00000000000000000002"),)], tol=exact))
 
         # The exact comparator must distinguish finite extrema, subnormals,
         # overflow to infinity, and adjacent representable values.
         smallest = float.fromhex("0x0.0000000000001p-1022")
         largest = float.fromhex("0x1.fffffffffffffp+1023")
-        self.assertFalse(_rows_equal([(smallest,)], [(0.0,)]))
-        self.assertFalse(_rows_equal([(largest,)], [(float("inf"),)]))
-        adjacent = math.nextafter(1.0, math.inf)
-        self.assertFalse(_rows_equal([(1.0,)], [(adjacent,)]))
-        self.assertFalse(_rows_equal([(adjacent,)], [(math.nextafter(adjacent, math.inf),)]))
-        self.assertTrue(_rows_equal([(-0.0,)], [(0.0,)]))
-        self.assertTrue(_rows_equal([(float("nan"),)], [(float("nan"),)]))
+        self.assertFalse(_rows_equal([(smallest,)], [(0.0,)], tol=exact))
+        self.assertFalse(_rows_equal([(largest,)], [(float("inf"),)], tol=exact))
+        one_ulp_apart = (
+            math.nextafter(1.0, math.inf),
+            math.nextafter(math.nextafter(1.0, math.inf), math.inf),
+        )
+        two_ulps_apart = (
+            one_ulp_apart[0],
+            math.nextafter(one_ulp_apart[1], math.inf),
+        )
+        one_ulp_budget = NumericTolerance(max_ulps=1)
+        self.assertTrue(_rows_equal([(one_ulp_apart[0],)], [(one_ulp_apart[1],)], tol=one_ulp_budget))
+        self.assertFalse(_rows_equal([(two_ulps_apart[0],)], [(two_ulps_apart[1],)], tol=one_ulp_budget))
+        self.assertTrue(_rows_equal([(-0.0,)], [(0.0,)], tol=exact))
+        self.assertTrue(_rows_equal([(float("nan"),)], [(float("nan"),)], tol=exact))
 
-        # Cancellation noise and a small increment at a large offset are differences, not rounding.
-        self.assertFalse(_rows_equal([(1e-13,)], [(-1e-13,)]))
-        self.assertFalse(_rows_equal([(1e-13,)], [(1e-9,)]))
-        self.assertFalse(_rows_equal([(1e12,)], [(1e12 + 0.5,)]))
+        # Cancellation and high-offset cases require a caller-selected absolute
+        # budget; a relative-only tolerance cannot hide a near-zero discrepancy.
+        cancellation = NumericTolerance(absolute=1e-12)
+        self.assertTrue(_rows_equal([(1e-13,)], [(-1e-13,)], tol=cancellation))
+        self.assertFalse(_rows_equal([(1e-13,)], [(1e-9,)], tol=cancellation))
+        high_offset = NumericTolerance(relative=1e-12)
+        self.assertTrue(_rows_equal([(1e12,)], [(1e12 + 0.5,)], tol=high_offset))
+        self.assertFalse(_rows_equal([(1e12,)], [(1e12 + 2.0,)], tol=high_offset))
 
         # Collation-equivalent strings are not silently collapsed by the oracle.
-        self.assertFalse(_rows_equal([("Résumé",)], [("résumé",)]))
-        self.assertFalse(_rows_equal([("é",)], [("e\\u0301",)]))
+        self.assertFalse(_rows_equal([("Résumé",)], [("résumé",)], tol=exact))
+        self.assertFalse(_rows_equal([("é",)], [("e\\u0301",)], tol=exact))
 
     def test_16_differential_oracle_preserves_types_and_row_multiplicity(self) -> None:
         self.assertFalse(_rows_equal([("1",)], [(1,)]))
@@ -7054,6 +7471,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertFalse(_rows_equal([("a",), ("a",)], [("a",)]))
         # Text identity is exact; case folding must not collapse distinct values.
         self.assertFalse(_rows_equal([("A",)], [("a",)]))
+        with self.assertRaises(ValueError):
+            _rows_equal([(1.0,)], [(1.0,)], tol=-1.0)
 
     def test_22_avg_backing_types_preserve_native_engine_result_families(self) -> None:
         schema = """

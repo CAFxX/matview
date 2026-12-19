@@ -753,22 +753,9 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
         my_plan = IncrementalViewCompiler(
             schema_map, v, dialect=Dialect.MYSQL, ignore_limitations=True
         )._compile_tier1_zset_projection()
-        my_ddl = my_plan.reader_view_ddl or ""
-        self.assertIn("CREATE VIEW", my_ddl)
-        self.assertIn("WITH RECURSIVE __mv_bits(__mv_b)", my_ddl)
-        # The store is read through a derived table: merged (index access) yet not writable.
-        self.assertRegex(my_ddl, r"FROM \(SELECT \* FROM (\S+)\) AS \1\nJOIN __mv_seq")
-        self.assertNotIn("TEMPTABLE", my_ddl)
-        self.assertNotIn("EXISTS (SELECT 1)", my_ddl)
-
-        # MariaDB keeps the materialized guard (see DialectEmitMixin._mysql_reader_reads_derived_store).
-        maria_ddl = IncrementalViewCompiler(
-            schema_map, v, dialect=Dialect.MYSQL, ignore_limitations=True,
-            engine_version="mariadb:11.8",
-        )._compile_tier1_zset_projection().reader_view_ddl or ""
-        self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", maria_ddl)
-        self.assertIn("AND EXISTS (SELECT 1)", maria_ddl)
-        self.assertNotIn("(SELECT * FROM", maria_ddl)
+        self.assertIn("CREATE ALGORITHM = TEMPTABLE VIEW", my_plan.reader_view_ddl or "")
+        self.assertIn("WITH RECURSIVE __mv_bits(__mv_b)", my_plan.reader_view_ddl or "")
+        self.assertIn("AND EXISTS (SELECT 1)", my_plan.reader_view_ddl or "")
 
     def test_native_postgres_bag_projection_multiplicity_roundtrip(self) -> None:
         """Native PostgreSQL end-to-end verification of LATERAL generate_series

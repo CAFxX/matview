@@ -188,11 +188,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__sales_bu</code> BEFORE UPDATE OF id, product_id, quantity, rowid, _rowid_, oid ON sales FOR EACH ROW (maintains <code>category_sales</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__sales_bu</code> BEFORE UPDATE ON sales FOR EACH ROW (maintains <code>category_sales</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_category_sales__sales_bu
-BEFORE UPDATE OF id, product_id, quantity, rowid, _rowid_, oid ON sales
+BEFORE UPDATE ON sales
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_category_sales (probe_key)
@@ -584,11 +584,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__sales_au</code> AFTER UPDATE OF id, product_id, quantity, rowid, _rowid_, oid ON sales FOR EACH ROW (maintains <code>category_sales</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__sales_au</code> AFTER UPDATE OF id, product_id, quantity ON sales FOR EACH ROW (maintains <code>category_sales</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_category_sales__sales_au
-AFTER UPDATE OF id, product_id, quantity, rowid, _rowid_, oid ON sales
+AFTER UPDATE OF id, product_id, quantity ON sales
 FOR EACH ROW
 WHEN
     NOT (
@@ -985,11 +985,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__products_bu</code> BEFORE UPDATE OF id, category, rowid, _rowid_, oid ON products FOR EACH ROW (maintains <code>category_sales</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__products_bu</code> BEFORE UPDATE ON products FOR EACH ROW (maintains <code>category_sales</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_category_sales__products_bu
-BEFORE UPDATE OF id, category, rowid, _rowid_, oid ON products
+BEFORE UPDATE ON products
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_category_sales (probe_key)
@@ -1463,11 +1463,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__products_au</code> AFTER UPDATE OF id, category, rowid, _rowid_, oid ON products FOR EACH ROW (maintains <code>category_sales</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_category_sales__products_au</code> AFTER UPDATE OF id, category ON products FOR EACH ROW (maintains <code>category_sales</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_category_sales__products_au
-AFTER UPDATE OF id, category, rowid, _rowid_, oid ON products
+AFTER UPDATE OF id, category ON products
 FOR EACH ROW
 WHEN
     NOT (
@@ -1940,7 +1940,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -3736,9 +3736,10 @@ CREATE TABLE __matview_store_category_sales (
 <summary>reader view: CREATE VIEW <code>category_sales</code></summary>
 
 ```sql
-CREATE VIEW category_sales AS
+CREATE ALGORITHM = TEMPTABLE VIEW category_sales AS
 SELECT category, sale_count, units
-FROM (SELECT * FROM __matview_store_category_sales) AS __matview_store_category_sales;
+FROM __matview_store_category_sales
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>

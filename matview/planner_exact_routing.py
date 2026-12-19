@@ -54,7 +54,6 @@ from .sql_type_text import parse_type_text, strip_type_collation
 # Diagnostic codes (matview.diagnostics registry is open).
 UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE = "UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE"
 DISTINCT_AGGREGATE_GROUP_RECOMPUTE = "DISTINCT_AGGREGATE_GROUP_RECOMPUTE"
-QUOTIENT_AGGREGATE_GROUP_RECOMPUTE = "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"
 UNRECOGNIZED_AGGREGATE_FULL_REFRESH = "UNRECOGNIZED_AGGREGATE_FULL_REFRESH"
 ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH = "ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH"
 OPAQUE_AGGREGATE_FULL_REFRESH = "OPAQUE_AGGREGATE_FULL_REFRESH"
@@ -928,31 +927,6 @@ class ExactAggregateRoutingMixin(MixinHost):
             tuple(calls),
         )
 
-    def _quotient_aggregate_group_fallback(self) -> Optional[ExactRoutingFallback]:
-        """MySQL/MariaDB: announcement for the aggregates of a quotient (``SUM(v / 3)``), which stay out of the
-        algebraic delta: the engine keeps digits of a quotient that a stored, rounded term does not, so the
-        group's aggregate is recomputed from the base rows by the engine itself after the group row is locked."""
-        if self.dialect != Dialect.MYSQL:
-            return None
-        calls = [
-            it.raw_expr for it in self._pgmy_native_recompute_items() if self._aggregates_a_quotient(it)
-        ]
-        if not calls:
-            return None
-        return ExactRoutingFallback(
-            QUOTIENT_AGGREGATE_GROUP_RECOMPUTE,
-            Strategy.GROUP_SCOPED_RECOMPUTE,
-            "aggregate(s) " + ", ".join(calls) + " read a quotient: the engine keeps the digits of a quotient "
-            "beyond its scale inside an aggregate or an expression (MySQL 8.4, MariaDB 11.8), which a stored, "
-            "rounded term cannot reproduce, so each affected group is recomputed with the view's original "
-            "aggregate (the view's other aggregates stay algebraic).",
-            GROUP_RECOMPUTE_COST,
-            "create the indexes listed in recommended_base_indexes to keep the recompute O(rows in the group), "
-            "or, where it is what is meant, divide the aggregate instead of aggregating the quotient "
-            "(SUM(v) / 3 rather than SUM(v / 3)), which stays algebraic.",
-            tuple(calls),
-        )
-
     def _unrecognized_aggregate_full_refresh_fallback(self) -> Optional[ExactRoutingFallback]:
         """Announcement for an ungrouped view (or a shape outside the group
         recompute) with aggregates that have no algebraic delta rule."""
@@ -995,8 +969,6 @@ class ExactAggregateRoutingMixin(MixinHost):
             if fb is None and self._routes_unrecognized_to_full_refresh():
                 fb = self._unrecognized_aggregate_full_refresh_fallback()
             return fb
-        if strategy == MaintenanceStrategy.ALGEBRAIC_DELTA and self._alg_mode == "single":
-            return self._quotient_aggregate_group_fallback()
         if strategy == MaintenanceStrategy.GROUP_SCOPED_DELTA:
             if self._alg_mode == "window_partition":
                 return self._relaxed_order_announcement()

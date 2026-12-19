@@ -252,9 +252,8 @@ class TestJinja2ProceduralTemplates(unittest.TestCase):
             )
             upd_trig = [d for d in t_plan.trigger_ddls if "AFTER UPDATE" in d][0]
             # The columns the engine reports read, plus the rowid alias (SUM
-            # depends on the scan order) and the rowid names that alias answers
-            # to in `SET rowid = ...`; `note` is not watched.
-            self.assertIn("AFTER UPDATE OF cat, val, id, rowid, _rowid_, oid ON items", upd_trig)
+            # depends on the scan order); `note` is not watched.
+            self.assertIn("AFTER UPDATE OF cat, val, id ON items", upd_trig)
             conn.execute("INSERT INTO items VALUES (1, 'a', 10, 'n1'), (2, 'a', -5, 'n2')")
             conn.execute("UPDATE items SET id = 3, note = 'n3' WHERE id = 1")
             conn.execute("UPDATE items SET val = 20 WHERE id = 2")

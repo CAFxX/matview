@@ -202,12 +202,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_bu</code> BEFORE UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_bu</code> BEFORE UPDATE ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_stats__orders_bu
-BEFORE UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid
-    ON orders
+BEFORE UPDATE ON orders
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_order_stats (probe_key)
@@ -371,12 +370,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_au</code> AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_au</code> AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_stats__orders_au
-AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid
-    ON orders
+AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at ON orders
 FOR EACH ROW
 WHEN
     NOT (
@@ -558,7 +556,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -2031,11 +2029,10 @@ CREATE INDEX __matview_idx_customer_order_stats__dist_currencies__val
 <summary>reader view: CREATE VIEW <code>customer_order_stats</code></summary>
 
 ```sql
-CREATE VIEW customer_order_stats AS
+CREATE ALGORITHM = TEMPTABLE VIEW customer_order_stats AS
 SELECT customer_id, order_count, paid_orders, currencies
-FROM (SELECT * FROM __matview_store_customer_order_stats)
-    AS __matview_store_customer_order_stats
-WHERE order_count >= 2;
+FROM __matview_store_customer_order_stats
+WHERE (order_count >= 2) AND EXISTS(SELECT 1);
 ```
 
 </details>

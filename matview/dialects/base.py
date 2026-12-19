@@ -26,7 +26,6 @@ from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, Sco
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
-    _is_plain_ascii_identifier,
     _is_simple_column_expr,
     _is_untyped_null_expr,
     _is_word_or_ident_token,
@@ -258,13 +257,7 @@ class DialectBaseMixin(MixinHost):
         return name.upper() in cls._PG_PSEUDOTYPE_BASE_NAMES
 
     def _bounded_ident(self, prefix: str, stem: str, suffix: str = "", max_len: int = 62) -> str:
-        # PostgreSQL folds an unquoted name, so a generated object name never
-        # carries an upper-case letter (the hash keeps "UP" and "up" apart).
-        needs_sanitize = (
-            not stem
-            or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
-            or (self.dialect == Dialect.POSTGRES and any("A" <= ch <= "Z" for ch in stem))
-        )
+        needs_sanitize = not stem or any(ch not in _ASCII_IDENT_CHARS for ch in stem)
         safe_stem = _ascii_ident_runs(stem).strip("_").lower() if needs_sanitize else stem
         if needs_sanitize and not safe_stem:
             safe_stem = "v"
@@ -1824,8 +1817,10 @@ class DialectBaseMixin(MixinHost):
         tok_sel = _find_top_level_token(sql, (SQLGlotTokenType.SELECT,), dialect=self.dialect)
         if tok_sel is None:
             return sql
-        after_select = tok_sel.end + 1  # a token's ``end`` is its last character
-        return f"{sql[:after_select]} SQL_BIG_RESULT{sql[after_select:]}"
+        tail = sql[tok_sel.end:]
+        if re.match(r"^\s*SQL_BIG_RESULT\b", tail, flags=re.IGNORECASE):
+            return sql
+        return f"{sql[:tok_sel.end]} SQL_BIG_RESULT{tail}"
 
     def _mysql_apply_locking_read(self, sql: str) -> str:
         """Append ``LOCK IN SHARE MODE`` to every table-reading ``SELECT`` scope
@@ -2779,8 +2774,7 @@ class DialectBaseMixin(MixinHost):
                 if ident.lower() in hdr_cols:
                     col_pos = hdr_cols.index(ident.lower())
             if col_pos is None:
-                first_branch: sqlglot_exp.Select = branches[0]
-                for p_i, proj in enumerate(first_branch.expressions):
+                for p_i, proj in enumerate(branches[0].expressions):
                     c_name = proj.alias or (proj.this.name if isinstance(proj, sqlglot_exp.Alias) else proj.name)
                     if c_name.lower() == ident.lower():
                         col_pos = p_i
@@ -7237,7 +7231,18 @@ class DialectBaseMixin(MixinHost):
         the view-output types of the keys, used to give equal non-character values
         one text across all the expressions that feed a key (see
         ``_mysql_typed_key_value``)."""
-        cleaned_exprs = [self._quote_column_operand(e, quote_table=False) for e in group_exprs]
+        def _clean_pk_arg(e: str) -> str:
+            s = e.strip()
+            if not s:
+                return s
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
+                return self._q(s)
+            m_dot = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", s)
+            if m_dot:
+                return f"{m_dot.group(1)}.{self._q(m_dot.group(2))}"
+            return s
+
+        cleaned_exprs = [_clean_pk_arg(e) for e in group_exprs]
         if self.dialect == Dialect.SQLITE:
             return " || '|' || ".join(
                 self._sqlite_canonical_pk_term(self._sqlite_collation_folded(e) if collation_aware else e)
@@ -7288,36 +7293,6 @@ class DialectBaseMixin(MixinHost):
             return f"CONCAT_WS('|', {', '.join(parts)}) COLLATE utf8mb4_bin"
         return " || '|' || ".join(self._sqlite_canonical_pk_term(e) for e in cleaned_exprs)
 
-    def _quote_column_operand(self, expr: str, *, quote_table: bool) -> str:
-        """``expr`` with its column name (and, when ``quote_table``, its table qualifier) quoted if it is a bare,
-        optionally table-qualified column reference; any other expression stays as written.
-
-        NULL and TRUE/FALSE read as bare words but are keyword values, and CURRENT_DATE is a niladic function: quoting
-        them would name a column that does not exist.
-        """
-        text = expr.strip()
-        try:
-            node = parse_sql_ast(text, dialect=self.dialect) if text else None
-        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
-            node = None
-        if isinstance(node, sqlglot_exp.Column):
-            name, table = node.this, node.args.get("table")
-            if not (isinstance(name, sqlglot_exp.Identifier) and not name.quoted and _is_plain_ascii_identifier(name.name)):
-                return text
-            if table is None:
-                return self._q(name.name)
-            if (
-                isinstance(table, sqlglot_exp.Identifier) and not table.quoted and _is_plain_ascii_identifier(table.name)
-                and not node.args.get("db")
-            ):
-                return f"{self._q(table.name) if quote_table else table.name}.{self._q(name.name)}"
-            return text
-        # A word the parser does not read as a column (``set``, ``end``) is still one, except a keyword value or a
-        # niladic function.
-        if _is_plain_ascii_identifier(text) and not isinstance(node, (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func)):
-            return self._q(text)
-        return text
-
     def _group_by_exprs_for_query(
         self,
         group_exprs: Sequence[str],
@@ -7325,7 +7300,16 @@ class DialectBaseMixin(MixinHost):
         *,
         key_types: Optional[Sequence[Optional[str]]] = None,
     ) -> List[str]:
-        cleaned = [self._quote_column_operand(g, quote_table=True) for g in group_exprs]
+        def _clean_grp(g: str) -> str:
+            s = g.strip()
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
+                return self._q(s)
+            m_dot = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$", s)
+            if m_dot:
+                return f"{self._q(m_dot.group(1))}.{self._q(m_dot.group(2))}"
+            return s
+
+        cleaned = [_clean_grp(g) for g in group_exprs]
         if (
             include_canonical_pk
             and self.dialect == Dialect.MYSQL
@@ -7447,11 +7431,6 @@ class DialectBaseMixin(MixinHost):
         return list(dict.fromkeys(self._group_col_alias(g) for g in grp_exprs))
 
     def _rewrite_expr_for_record(self, expr: str, record_prefix: Optional[str]) -> str:
-        """Qualify the base table's column names in ``expr`` with ``record_prefix``.
-
-        A token rewrite, valid only for an expression of the view's own row: it cannot tell a subquery's
-        columns from the base table's. The planner never routes an expression holding a subquery to an
-        incremental strategy that gets here (``_has_subquery_ast``)."""
         base_t = self.view.base_table
         base_alias = self.view.joins[0].alias if self.view.joins else base_t
         quals_lower = {q.lower() for q in (base_t, base_alias) if q}
@@ -7472,17 +7451,22 @@ class DialectBaseMixin(MixinHost):
         # Stack of (cast_paren_depth, in_type_region) so type names inside
         # CAST(... AS <type>) are never rewritten as table columns.
         cast_stack: List[List[Any]] = []
+        subquery_depth: Optional[int] = None  # paren depth of the outermost subquery being passed through
         while i < n:
             tk = toks[i]
             if tk.token_type == SQLGlotTokenType.L_PAREN:
                 paren_depth += 1
                 if i > 0 and toks[i - 1].text.upper() == "CAST":
                     cast_stack.append([paren_depth, False])
+                if subquery_depth is None and i + 1 < n and toks[i + 1].token_type == SQLGlotTokenType.SELECT:
+                    subquery_depth = paren_depth
                 i += 1
                 continue
             if tk.token_type == SQLGlotTokenType.R_PAREN:
                 if cast_stack and cast_stack[-1][0] == paren_depth:
                     cast_stack.pop()
+                if subquery_depth == paren_depth:
+                    subquery_depth = None
                 if paren_depth > 0:
                     paren_depth -= 1
                 i += 1
@@ -7584,8 +7568,9 @@ class DialectBaseMixin(MixinHost):
                 )
                 if not is_after_dot and not is_before_dot and not is_fn_call:
                     w_low = tk.text.lower()
-                    # SQLite's rowid is a column of the maintained source although no schema lists it.
-                    if w_low in col_names_lower or self._is_implicit_sqlite_rowid(w_low):
+                    # SQLite's rowid is a column of the maintained source although no schema lists it; inside
+                    # a subquery the name belongs to the subquery's own table.
+                    if w_low in col_names_lower or (subquery_depth is None and self._is_implicit_sqlite_rowid(w_low)):
                         actual_c = col_names_lower[w_low] if w_low in col_names_lower else w_low
                         q_actual = (
                             '"' + actual_c.replace('"', '""') + '"'

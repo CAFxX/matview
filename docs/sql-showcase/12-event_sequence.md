@@ -169,11 +169,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_bu</code> BEFORE UPDATE OF id, happened_at, rowid, _rowid_, oid ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_bu</code> BEFORE UPDATE ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_event_sequence__events_bu
-BEFORE UPDATE OF id, happened_at, rowid, _rowid_, oid ON events
+BEFORE UPDATE ON events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_event_sequence (probe_key)
@@ -218,11 +218,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_au</code> AFTER UPDATE OF id, happened_at, rowid, _rowid_, oid ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_event_sequence__events_au</code> AFTER UPDATE OF id, happened_at ON events FOR EACH ROW (maintains <code>event_sequence</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_event_sequence__events_au
-AFTER UPDATE OF id, happened_at, rowid, _rowid_, oid ON events
+AFTER UPDATE OF id, happened_at ON events
 FOR EACH ROW
 WHEN
     NOT (
@@ -262,7 +262,7 @@ BEGIN
     SELECT
         RAISE(
             ABORT,
-            'matview: write refused: PRAGMA recursive_triggers = ON is required (REPLACE conflicts)'
+            'matview: configure every SQLite writer connection with configure_sqlite_connection()'
         )
     WHERE
         NEW.probe_key = 0
@@ -1054,9 +1054,10 @@ CREATE TABLE __matview_store_event_sequence (
 <summary>reader view: CREATE VIEW <code>event_sequence</code></summary>
 
 ```sql
-CREATE VIEW event_sequence AS
+CREATE ALGORITHM = TEMPTABLE VIEW event_sequence AS
 SELECT id, happened_at, position
-FROM (SELECT * FROM __matview_store_event_sequence) AS __matview_store_event_sequence;
+FROM __matview_store_event_sequence
+WHERE EXISTS(SELECT 1);
 ```
 
 </details>
