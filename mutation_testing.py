@@ -4720,7 +4720,7 @@ MUTANTS = (
     Mutant(
         name="pg-long-avg-cnt-helper-unbounded",
         source_path="matview/maintenance/single.py",
-        original='                        cnt_col = self._bounded_ident("__mv_cnt_", safe_id, f"_{aux_idx}")',
+        original='                        cnt_col = self._bound_helper_col("__mv_cnt_", safe_id, f"_{aux_idx}")',
         replacement='                        cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"',
         target_test=(
             "test_generated_code_environment.TestLongAggregateHelperColumnNames."
@@ -4730,7 +4730,7 @@ MUTANTS = (
     Mutant(
         name="pg-long-avg-sum-helper-unbounded",
         source_path="matview/maintenance/single.py",
-        original='                    sum_col = self._bounded_ident("__mv_sum_", safe_id, f"_{aux_idx}")',
+        original='                    sum_col = self._bound_helper_col("__mv_sum_", safe_id, f"_{aux_idx}")',
         replacement='                    sum_col = f"__mv_sum_{safe_id}_{aux_idx}"',
         target_test=(
             "test_generated_code_environment.TestLongAggregateHelperColumnNames."

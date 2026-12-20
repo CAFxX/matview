@@ -283,6 +283,15 @@ class DialectBaseMixin(MixinHost):
         p_avail = max(1, max_len - len(suffix) - 9)
         return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
 
+    def _bound_helper_col(self, prefix: str, safe_id: str, suffix: str = "", max_len: int = 62) -> str:
+        """Keep a sanitized helper column name verbatim when it fits in ``max_len``
+        UTF-8 bytes; hash the tail via ``_bounded_ident`` only when it would
+        overflow PostgreSQL/MySQL identifier limits."""
+        full = f"{prefix}{safe_id}{suffix}"
+        if len(full.encode("utf-8")) <= max_len:
+            return full
+        return self._bounded_ident(prefix, safe_id, suffix, max_len=max_len)
+
     def _backing_table_name(self) -> str:
         p = self.object_prefix if self.object_prefix else "__matview_"
         return self._bounded_ident(f"{p}store_", self.logical_view_name)
