@@ -1983,7 +1983,7 @@ class Tier1SingleMixin(MixinHost):
                         col_nonnull_count_map[ekey] = row_count_col
                     else:
                         aux_idx += 1
-                        cnt_col = self._bounded_ident("__mv_cnt_", safe_id, f"_{aux_idx}")
+                        cnt_col = self._bound_helper_col("__mv_cnt_", safe_id, f"_{aux_idx}")
                         col_nonnull_count_map[ekey] = cnt_col
                         col_defs_sql.append(f"{cnt_col} {self._int_type()} NOT NULL DEFAULT 0")
 
@@ -2000,7 +2000,7 @@ class Tier1SingleMixin(MixinHost):
             ):
                 if ekey not in col_sum_map:
                     aux_idx += 1
-                    sum_col = self._bounded_ident("__mv_sum_", safe_id, f"_{aux_idx}")
+                    sum_col = self._bound_helper_col("__mv_sum_", safe_id, f"_{aux_idx}")
                     col_sum_map[ekey] = sum_col
                     col_defs_sql.append(f"{sum_col} {self._var_accum_type(item)}")
 
@@ -2013,14 +2013,14 @@ class Tier1SingleMixin(MixinHost):
                 if ekey not in col_sum2_map:
                     aux_idx += 1
                     s2_prefix = "__mv_m2_" if self.dialect == Dialect.SQLITE else "__mv_sum2_"
-                    sum2_col = self._bounded_ident(s2_prefix, safe_id, f"_{aux_idx}")
+                    sum2_col = self._bound_helper_col(s2_prefix, safe_id, f"_{aux_idx}")
                     col_sum2_map[ekey] = sum2_col
                     col_defs_sql.append(f"{sum2_col} {self._var_accum_type(item, squared=True)}")
 
             if item.agg_func in (AggFunc.BOOL_AND, AggFunc.BOOL_OR):
                 if ekey not in col_true_cnt_map:
                     aux_idx += 1
-                    tcnt_col = self._bounded_ident("__mv_tcnt_", safe_id, f"_{aux_idx}")
+                    tcnt_col = self._bound_helper_col("__mv_tcnt_", safe_id, f"_{aux_idx}")
                     col_true_cnt_map[ekey] = tcnt_col
                     col_defs_sql.append(f"{tcnt_col} {self._int_type()} NOT NULL DEFAULT 0")
 
