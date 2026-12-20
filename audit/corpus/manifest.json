@@ -800,6 +800,34 @@
       "status": "planned",
       "schema_sql": "CREATE TABLE m3_input (g INT); CREATE TABLE m3_secret (g INT); CREATE FUNCTION hidden_lookup(p INT) RETURNS INT CONTAINS SQL RETURN (SELECT COUNT(*) FROM m3_secret WHERE g = p);",
       "notes": "Existing M3 TODO: MySQL/MariaDB SQL-data-access declarations are not enforced against function bodies; confirm DDL acceptance on each server/version."
+    },
+    {
+      "id": "grouped_count_sum_extrema",
+      "view_sql": "SELECT o.customer_id,COUNT(*) AS n,SUM(oi.quantity) AS units,MIN(oi.quantity) AS min_units,MAX(oi.quantity) AS max_units FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
+      "features": [
+        "join",
+        "group_by",
+        "count",
+        "sum",
+        "min",
+        "max",
+        "group_move"
+      ],
+      "engines": [
+        "sqlite",
+        "postgresql",
+        "mysql",
+        "mariadb"
+      ],
+      "mutation_profile": "join-group-move-and-contributor-update-delete",
+      "required_checks": [
+        "initial_population",
+        "exact_live_view_oracle_after_each_mutation",
+        "update_group_key",
+        "update_contributor",
+        "delete_contributor"
+      ],
+      "status": "planned"
     }
   ]
 }
