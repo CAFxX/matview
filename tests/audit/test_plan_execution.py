@@ -55,6 +55,27 @@ WORKLOADS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "multiway_join_aggregate",
+        "SELECT c.region,p.category,SUM(oi.quantity*oi.unit_price) AS gross FROM customers c JOIN orders o ON o.customer_id=c.customer_id JOIN order_items oi ON oi.order_id=o.order_id JOIN products p ON p.product_id=oi.product_id WHERE o.status='paid' GROUP BY c.region,p.category",
+        (
+            "INSERT INTO order_items VALUES (100,99,12,2,20.00,NULL,'audit')",
+            "UPDATE orders SET status='open' WHERE order_id=100",
+            "UPDATE customers SET region='audit' WHERE customer_id=1",
+            "DELETE FROM order_items WHERE order_id=100 AND line_no=99",
+            "UPDATE orders SET status='paid' WHERE order_id=100",
+        ),
+    ),
+    (
+        "grouped_aggregates",
+        "SELECT o.customer_id,COUNT(*) AS n,SUM(oi.quantity) AS units,AVG(oi.unit_price) AS avg_price FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
+        (
+            "UPDATE orders SET customer_id=2 WHERE order_id=100",
+            "UPDATE order_items SET quantity=7 WHERE order_id=100 AND line_no=1",
+            "DELETE FROM order_items WHERE order_id=101 AND line_no=1",
+            "UPDATE orders SET customer_id=1 WHERE order_id=100",
+        ),
+    ),
+    (
         "self_join",
         "SELECT e.region,COUNT(*) AS reports FROM employees e JOIN employees m ON m.employee_id=e.manager_id GROUP BY e.region",
         (
