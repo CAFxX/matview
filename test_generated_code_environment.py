@@ -3113,3 +3113,70 @@ class TestMysqlValuesFunctionFullRefresh(unittest.TestCase):
             check("rollback")
         finally:
             my.close()
+
+
+class TestLongAggregateHelperColumnNames(unittest.TestCase):
+    """Two ~61-character aggregate aliases sharing a prefix must produce distinct,
+    <=62-byte backing helper columns (__mv_cnt_, __mv_sum_, __mv_sum2_, __mv_tcnt_)
+    so PostgreSQL/MySQL identifier truncation never raises DuplicateColumn."""
+
+    def test_offline_long_avg_aliases_produce_distinct_bounded_helper_columns(self) -> None:
+        a1 = "a_" + "x" * 57 + "_1"
+        a2 = "a_" + "x" * 57 + "_2"
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, v1 INT, v2 INT);"
+        view = f"CREATE VIEW mv_avg61 AS SELECT g, AVG(v1) AS {a1}, AVG(v2) AS {a2} FROM t GROUP BY g;"
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect.value):
+                plan = generate_materialized_view(schema, view, dialect=dialect, ignore_limitations=True)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                ddl_ast = sqlglot.parse_one(plan.backing_table_ddl, read=dialect.value)
+                cols = [cd.name for cd in ddl_ast.find_all(sqlglot.exp.ColumnDef)]
+                helpers = [c for c in cols if c.startswith(("__mv_cnt_", "__mv_sum_"))]
+                self.assertGreaterEqual(len(helpers), 4)
+                for col in helpers:
+                    self.assertLessEqual(len(col.encode("utf-8")), 62, f"{col!r} exceeds 62 bytes")
+                self.assertEqual(len({c[:63] for c in helpers}), len(helpers))
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_long_avg_aliases_register_and_maintain_exact(self) -> None:
+        pg = _Pg()
+        a1 = "a_" + "x" * 57 + "_1"
+        a2 = "a_" + "x" * 57 + "_2"
+        try:
+            conn = pg.connect(path="mv_env")
+            _run(conn, "CREATE TABLE t_avg (id INT PRIMARY KEY, g INT, v1 INT, v2 INT)")
+            _run(conn, "CREATE TABLE d_avg (id INT PRIMARY KEY, g INT, k INT)")
+            _run(conn, "INSERT INTO t_avg VALUES (1, 1, 10, 20), (2, 1, 30, 40), (3, 2, 5, 15)")
+            _run(conn, "INSERT INTO d_avg VALUES (1, 1, 100), (2, 2, 200)")
+            conn.commit()
+
+            views = {
+                "single": f"SELECT g, AVG(v1) AS {a1}, AVG(v2) AS {a2} FROM t_avg GROUP BY g",
+                "join": f"SELECT d_avg.k, AVG(t_avg.v1) AS {a1}, AVG(t_avg.v2) AS {a2} FROM t_avg JOIN d_avg ON d_avg.g = t_avg.g GROUP BY d_avg.k",
+            }
+            for name, body in views.items():
+                _run(conn, f"CREATE VIEW live_{name} AS {body}")
+                conn.commit()
+                pg.register(conn, f"mv_{name}", body)
+
+            def check(step: str) -> None:
+                for name in views:
+                    got = _run(conn, f"SELECT * FROM mv_{name}")
+                    want = _run(conn, f"SELECT * FROM live_{name}")
+                    self.assertEqual(_bag(got), _bag(want), f"{name} after {step}")
+
+            check("populate")
+            _run(conn, "INSERT INTO t_avg VALUES (4, 1, 50, NULL), (5, 2, 25, 35)")
+            conn.commit()
+            check("insert")
+            _run(conn, "UPDATE t_avg SET v1 = 100, v2 = 200 WHERE id = 1")
+            conn.commit()
+            check("update")
+            _run(conn, "DELETE FROM t_avg WHERE id = 2")
+            conn.commit()
+            check("delete")
+            _run(conn, "INSERT INTO t_avg VALUES (6, 2, 999, 999)")
+            conn.rollback()
+            check("rollback")
+        finally:
+            pg.close()

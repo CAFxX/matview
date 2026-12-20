@@ -1287,7 +1287,7 @@ class Tier1ZSetMixin(MixinHost):
             if matched_alias is not None:
                 mv_pk_cols.append(matched_alias)
             else:
-                hid_col = f"__mv_pk_{_sanitize_ident(c_def.name)}"
+                hid_col = self._bounded_ident("__mv_pk_", _sanitize_ident(c_def.name))
                 dt = self._normalize_dialect_type(c_def.data_type)
                 if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
                     dt = "VARCHAR(255)"
