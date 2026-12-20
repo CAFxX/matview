@@ -343,7 +343,7 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/connectivity.py', 'introspect_sqlite_schemas', 'str'): (1, SQL, ''),
     ('matview/connectivity.py', 'normalize_sqlalchemy_url', 'str'): (2, NON_SQL, 'inspects a SQLAlchemy connection URL and its query map, not SQL'),
     # matview/dialects/base.py
-    ('matview/dialects/base.py', 'DialectBaseMixin', 're'): (4, SQL, ''),
+    ('matview/dialects/base.py', 'DialectBaseMixin', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type', 're'): (8, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._attach_coll', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._fsp', 're'): (1, SQL, ''),
@@ -353,12 +353,8 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._pg_base_token', 're'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._pg_norm_branch_type', 're'): (3, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._common_storage_type._pg_norm_coll_key', 're'): (2, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._create_table_ddl', 're'): (9, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._exact_numeric_precision_scale.infer', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._exact_numeric_precision_scale.infer', 'str'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._group_by_exprs_for_query', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._group_col_alias', 'str'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._group_key_collation', 're'): (1, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type.infer', 're'): (10, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_ast_expr_storage_type.infer', 'str'): (2, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_cte_or_subquery_col_type', 'str'): (2, SQL, ''),
@@ -366,13 +362,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_expr_storage_type_or_none_base', 're'): (14, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._infer_expr_storage_type_or_none_base', 'str'): (10, SQL, ''),
     ('matview/dialects/base.py', 'DialectBaseMixin._is_case_over_int_literals.small_int', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._key_col_collate_suffix', 'str'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._reads_recursive_cte', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._reads_setop_cte_or_derived', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_canonical_pk_term', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_parse_col_defs', 're'): (4, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_row_width_estimate', 're'): (1, SQL, ''),
-    ('matview/dialects/base.py', 'DialectBaseMixin._sqlite_strict_columns', 're'): (2, SQL, ''),
     # matview/dialects/emitters.py
     ('matview/dialects/emitters.py', 'DialectEmitMixin._emit_dialect_triggers_for_table._to_sqlite_values_upsert', 're'): (1, SQL, ''),
     # matview/dialects/mysql.py
@@ -706,7 +695,7 @@ class ScanWorkTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 285
+SQL_CEILING = 235
 NON_SQL_CEILING = 20
 
 

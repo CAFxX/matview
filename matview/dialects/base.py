@@ -352,23 +352,118 @@ class DialectBaseMixin(MixinHost):
     )
     # Columns whose value type is fixed by construction (counters maintained by +/-1
     # arithmetic): the only INTEGER columns that may be STRICT without provenance.
-    _SQLITE_STRICT_COUNTER_RE = re.compile(
-        r"^__mv_(row_count|cnt_.*|acnt_.*|tcnt_.*|fold_dirty|ref_cnt|global_id|branch_id)$|^__ref_cnt$", re.IGNORECASE
-    )
+    _SQLITE_STRICT_COUNTER_NAMES = frozenset({
+        "__mv_row_count", "__mv_fold_dirty", "__mv_ref_cnt",
+        "__mv_global_id", "__mv_branch_id", "__ref_cnt",
+    })
+    _SQLITE_STRICT_COUNTER_PREFIXES = ("__mv_cnt_", "__mv_acnt_", "__mv_tcnt_")
+    _SQLITE_TABLE_CONSTRAINT_TOKENS = frozenset({
+        SQLGlotTokenType.PRIMARY_KEY,
+        SQLGlotTokenType.CONSTRAINT,
+        SQLGlotTokenType.UNIQUE,
+        SQLGlotTokenType.FOREIGN_KEY,
+    })
+    _SQLITE_TABLE_CONSTRAINT_WORDS = frozenset({
+        "PRIMARY", "CONSTRAINT", "UNIQUE", "CHECK", "FOREIGN",
+    })
 
-    # A column definition: name (double-quoted, backquoted -- doubled quotes escape -- or
-    # bare), base type, optional (n[, m]) and the rest of the definition.
-    _SQLITE_COL_DEF_RE = re.compile(
-        r'^("((?:""|[^"])+)"|`((?:``|[^`])+)`|([A-Za-z0-9_]+))\s+([A-Za-z]+)(\s*\([^)]*\))?(.*)$', re.DOTALL
-    )
+    @classmethod
+    def _is_sqlite_strict_counter_col(cls, name: str) -> bool:
+        low = name.lower()
+        return low in cls._SQLITE_STRICT_COUNTER_NAMES or any(
+            low.startswith(pref) for pref in cls._SQLITE_STRICT_COUNTER_PREFIXES
+        )
+
+    @classmethod
+    def _sqlite_parse_col_def_line(
+        cls, line_s: str
+    ) -> Optional[Tuple[str, str, str, bool, str, List[Any]]]:
+        """Parse one SQLite column definition into
+        ``(raw_ident_sql, name, base_type, has_type_args, rest_sql, tail_tokens)``."""
+        toks = _tokenize_sql(line_s, read="sqlite")
+        if len(toks) < 2:
+            return None
+        first = toks[0]
+        if first.token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
+            first.token_type != SQLGlotTokenType.IDENTIFIER
+            and first.text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
+        ):
+            return None
+        type_tok = toks[1]
+        if not (type_tok.text.isascii() and type_tok.text.isalpha()):
+            return None
+        raw_ident_sql = line_s[first.start : first.end + 1]
+        name = first.text
+        base = type_tok.text.upper()
+        rest = line_s[type_tok.end + 1 :]
+        has_type_args = False
+        tail_idx = 2
+        if len(toks) > 2 and toks[2].token_type == SQLGlotTokenType.L_PAREN:
+            depth = 0
+            for i in range(2, len(toks)):
+                if toks[i].token_type == SQLGlotTokenType.L_PAREN:
+                    depth += 1
+                elif toks[i].token_type == SQLGlotTokenType.R_PAREN:
+                    depth -= 1
+                    if depth == 0:
+                        has_type_args = True
+                        tail_idx = i + 1
+                        break
+        return raw_ident_sql, name, base, has_type_args, rest, toks[tail_idx:]
 
     @staticmethod
-    def _sqlite_col_def_name(cm: "re.Match[str]") -> str:
-        if cm.group(2) is not None:
-            return cm.group(2).replace('""', '"')
-        if cm.group(3) is not None:
-            return cm.group(3).replace("``", "`")
-        return cm.group(4)
+    def _extract_table_pk_cols(line_s: str, *, dialect: Dialect) -> Optional[List[str]]:
+        """If ``line_s`` is a table-level ``PRIMARY KEY (...)`` constraint, return its column names."""
+        toks = _tokenize_sql(line_s, read=_sqlglot_dialect(dialect))
+        if not toks:
+            return None
+        lp_idx: Optional[int] = None
+        if toks[0].token_type == SQLGlotTokenType.PRIMARY_KEY and len(toks) > 1 and toks[1].token_type == SQLGlotTokenType.L_PAREN:
+            lp_idx = 1
+        elif (
+            len(toks) >= 3
+            and toks[0].token_type != SQLGlotTokenType.IDENTIFIER
+            and toks[0].text.upper() == "PRIMARY"
+            and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
+            and toks[1].text.upper() == "KEY"
+            and toks[2].token_type == SQLGlotTokenType.L_PAREN
+        ):
+            lp_idx = 2
+        if lp_idx is None:
+            return None
+        depth = 0
+        rp_idx: Optional[int] = None
+        for i in range(lp_idx, len(toks)):
+            if toks[i].token_type == SQLGlotTokenType.L_PAREN:
+                depth += 1
+            elif toks[i].token_type == SQLGlotTokenType.R_PAREN:
+                depth -= 1
+                if depth == 0:
+                    rp_idx = i
+                    break
+        if rp_idx is None:
+            return None
+        inner = line_s[toks[lp_idx].end + 1 : toks[rp_idx].start]
+        return [
+            _strip_outer_ident_quotes(c.strip())
+            for c in _split_top_level(inner, ",", dialect=dialect)
+            if c.strip()
+        ]
+
+    @staticmethod
+    def _tokens_contain_primary_key(toks: Sequence[Any]) -> bool:
+        for i, tok in enumerate(toks):
+            if tok.token_type == SQLGlotTokenType.PRIMARY_KEY:
+                return True
+            if (
+                i + 1 < len(toks)
+                and tok.token_type != SQLGlotTokenType.IDENTIFIER
+                and tok.text.upper() == "PRIMARY"
+                and toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER
+                and toks[i + 1].text.upper() == "KEY"
+            ):
+                return True
+        return False
 
     @classmethod
     def _sqlite_parse_col_defs(
@@ -380,24 +475,30 @@ class DialectBaseMixin(MixinHost):
         autoinc = False
         for line in col_defs_sql:
             line_s = line.strip()
-            m = re.match(r"^PRIMARY\s+KEY\s*\(([^)]+)\)", line_s, flags=re.IGNORECASE)
-            if m:
-                pks = [
-                    _strip_outer_ident_quotes(c.strip())
-                    for c in _split_top_level(m.group(1), ",", dialect=Dialect.SQLITE)
-                    if c.strip()
-                ]
+            pk_cols = cls._extract_table_pk_cols(line_s, dialect=Dialect.SQLITE)
+            if pk_cols is not None:
+                pks = pk_cols
                 continue
-            if re.match(r"^(CONSTRAINT|UNIQUE|CHECK|FOREIGN)\b", line_s, flags=re.IGNORECASE):
+            toks = _tokenize_sql(line_s, read="sqlite")
+            if not toks:
                 continue
-            if "AUTOINCREMENT" in line_s.upper():
+            if toks[0].token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
+                toks[0].token_type != SQLGlotTokenType.IDENTIFIER
+                and toks[0].text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
+            ):
+                continue
+            if any(
+                t.token_type == SQLGlotTokenType.AUTO_INCREMENT
+                or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "AUTOINCREMENT")
+                for t in toks
+            ):
                 autoinc = True
-            cm = cls._SQLITE_COL_DEF_RE.match(line_s)
-            if not cm:
+            parsed = cls._sqlite_parse_col_def_line(line_s)
+            if parsed is None:
                 continue
-            name = cls._sqlite_col_def_name(cm)
-            cols.append((name, cm.group(5).upper(), (cm.group(6) or "") + cm.group(7)))
-            if not pks and re.search(r"\bPRIMARY\s+KEY\b", cm.group(7), flags=re.IGNORECASE):
+            _raw_ident, name, base, _has_args, rest, tail_toks = parsed
+            cols.append((name, base, rest))
+            if not pks and cls._tokens_contain_primary_key(tail_toks):
                 pks = [name]
         return cols, pks, autoinc
 
@@ -407,9 +508,15 @@ class DialectBaseMixin(MixinHost):
             if base in self._SQLITE_FIXED_TYPES:
                 width += 8
                 continue
-            n = re.match(r"\s*\(\s*(\d+)", rest)
-            if n and base in ("VARCHAR", "CHAR"):
-                width += min(int(n.group(1)), 4 * self._SQLITE_UNBOUNDED_BYTES)
+            rtoks = _tokenize_sql(rest, read="sqlite")
+            if (
+                base in ("VARCHAR", "CHAR")
+                and len(rtoks) >= 2
+                and rtoks[0].token_type == SQLGlotTokenType.L_PAREN
+                and rtoks[1].token_type == SQLGlotTokenType.NUMBER
+                and rtoks[1].text.isdigit()
+            ):
+                width += min(int(rtoks[1].text), 4 * self._SQLITE_UNBOUNDED_BYTES)
             else:
                 width += self._SQLITE_UNBOUNDED_BYTES
         return width
@@ -465,19 +572,17 @@ class DialectBaseMixin(MixinHost):
         reasons: List[str] = []
         for line in col_defs_sql:
             line_s = line.strip()
-            cm = self._SQLITE_COL_DEF_RE.match(line_s)
-            name = self._sqlite_col_def_name(cm) if cm else ""
-            if not cm or name not in by_name:
+            parsed = self._sqlite_parse_col_def_line(line_s)
+            if parsed is None or parsed[1] not in by_name:
                 out.append(line)  # PRIMARY KEY (...) and other table constraints
                 continue
-            base = cm.group(5).upper()
-            rest = (cm.group(6) or "") + cm.group(7)
+            raw_ident_sql, name, base, has_type_args, rest, _tail_toks = parsed
             low = name.lower()
             new_t = None
-            if base == "BLOB" and not cm.group(6):
+            if base == "BLOB" and not has_type_args:
                 new_t = "ANY"
             elif base in ("INT", "INTEGER", "BIGINT") and (
-                self._SQLITE_STRICT_COUNTER_RE.match(name) or low in provable_ints
+                self._is_sqlite_strict_counter_col(name) or low in provable_ints
             ):
                 new_t = "INTEGER"
             elif base == "TEXT" and low == "__mv_pk":
@@ -486,7 +591,7 @@ class DialectBaseMixin(MixinHost):
                 reasons.append(f"{name} {base}")
                 out.append(line)
                 continue
-            out.append(f"{cm.group(1)} {new_t}{rest}")
+            out.append(f"{raw_ident_sql} {new_t}{rest}")
         return (None, reasons) if reasons else (out, [])
 
     def _create_table_ddl(
@@ -552,52 +657,87 @@ class DialectBaseMixin(MixinHost):
                 for c in (pk_cols or ())
             }
             for line in col_defs_sql:
-                m_pk = re.match(r"^\s*PRIMARY\s+KEY\s*\(([^)]+)\)", line, flags=re.IGNORECASE)
-                if m_pk:
-                    for part in m_pk.group(1).split(","):
-                        pk_cols_lower.add(_unquote_ident(part.strip(), dialect=self.dialect).lower())
+                table_pks = self._extract_table_pk_cols(line.strip(), dialect=Dialect.MYSQL)
+                if table_pks is not None:
+                    for part in table_pks:
+                        pk_cols_lower.add(_unquote_ident(part, dialect=self.dialect).lower())
             normalized_defs: List[str] = []
             for line in col_defs_sql:
-                m_ts = re.match(
-                    r"^(\s*(`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)\s+TIMESTAMP(?:\s*\(\s*(\d+)\s*\))?)(?=\s|$)(.*)$",
-                    line,
-                    flags=re.IGNORECASE,
-                )
-                if m_ts:
-                    head, col_raw, fsp_s, tail = (
-                        m_ts.group(1),
-                        m_ts.group(2),
-                        m_ts.group(3),
-                        m_ts.group(4),
+                toks = _tokenize_sql(line, read="mysql")
+                if (
+                    len(toks) >= 2
+                    and toks[0].token_type not in self._SQLITE_TABLE_CONSTRAINT_TOKENS
+                    and (
+                        toks[0].token_type == SQLGlotTokenType.IDENTIFIER
+                        or toks[0].text.upper() not in self._SQLITE_TABLE_CONSTRAINT_WORDS
                     )
-                    tail_up = tail.upper()
-                    is_generated = bool(re.search(r"\bGENERATED\b|\bAS\s*\(", tail_up))
+                    and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
+                    and toks[1].text.upper() == "TIMESTAMP"
+                ):
+                    fsp_s: Optional[str] = None
+                    head_end = toks[1].end + 1
+                    tail_toks = toks[2:]
                     if (
-                        not is_generated
-                        and not re.search(r"\bDEFAULT\b", tail_up)
-                        and not re.search(r"\bON\s+UPDATE\b", tail_up)
+                        len(toks) >= 5
+                        and toks[2].token_type == SQLGlotTokenType.L_PAREN
+                        and toks[3].token_type == SQLGlotTokenType.NUMBER
+                        and toks[3].text.isdigit()
+                        and toks[4].token_type == SQLGlotTokenType.R_PAREN
                     ):
-                        col_low = _unquote_ident(col_raw, dialect=self.dialect).lower()
-                        is_pk_col = col_low in pk_cols_lower or bool(
-                            re.search(r"\bPRIMARY\s+KEY\b", tail_up)
+                        fsp_s = toks[3].text
+                        head_end = toks[4].end + 1
+                        tail_toks = toks[5:]
+                    head = line[:head_end]
+                    tail = line[head_end:]
+                    is_generated = any(
+                        (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "GENERATED")
+                        or (
+                            i + 1 < len(tail_toks)
+                            and t.token_type != SQLGlotTokenType.IDENTIFIER
+                            and t.text.upper() == "AS"
+                            and tail_toks[i + 1].token_type == SQLGlotTokenType.L_PAREN
                         )
+                        for i, t in enumerate(tail_toks)
+                    )
+                    has_default = any(
+                        t.token_type == SQLGlotTokenType.DEFAULT
+                        or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "DEFAULT")
+                        for t in tail_toks
+                    )
+                    has_on_update = any(
+                        i + 1 < len(tail_toks)
+                        and t.token_type != SQLGlotTokenType.IDENTIFIER
+                        and t.text.upper() == "ON"
+                        and tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER
+                        and tail_toks[i + 1].text.upper() == "UPDATE"
+                        for i, t in enumerate(tail_toks)
+                    )
+                    if not is_generated and not has_default and not has_on_update:
+                        col_low = toks[0].text.lower()
+                        is_pk_col = col_low in pk_cols_lower or self._tokens_contain_primary_key(tail_toks)
                         cur_ts = (
                             f"CURRENT_TIMESTAMP({fsp_s})"
                             if fsp_s and int(fsp_s) > 0
                             else "CURRENT_TIMESTAMP"
                         )
-                        if re.search(r"\bNOT\s+NULL\b", tail_up):
-                            tail_fixed = re.sub(
-                                r"\bNOT\s+NULL\b",
-                                f"NOT NULL DEFAULT {cur_ts}",
-                                tail,
-                                count=1,
-                                flags=re.IGNORECASE,
-                            )
-                            line = f"{head}{tail_fixed}"
+                        not_null_pair: Optional[Tuple[Any, Any]] = None
+                        for i in range(len(tail_toks) - 1):
+                            if (
+                                (tail_toks[i].token_type == SQLGlotTokenType.NOT or (tail_toks[i].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i].text.upper() == "NOT"))
+                                and (tail_toks[i + 1].token_type == SQLGlotTokenType.NULL or (tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i + 1].text.upper() == "NULL"))
+                            ):
+                                not_null_pair = (tail_toks[i], tail_toks[i + 1])
+                                break
+                        if not_null_pair is not None:
+                            t_not, t_null = not_null_pair
+                            line = f"{line[:t_not.start]}NOT NULL DEFAULT {cur_ts}{line[t_null.end + 1:]}"
                         elif is_pk_col:
                             line = f"{head} NOT NULL DEFAULT {cur_ts}{tail}"
-                        elif not re.search(r"\bNULL\b", tail_up):
+                        elif not any(
+                            t.token_type == SQLGlotTokenType.NULL
+                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")
+                            for t in tail_toks
+                        ):
                             line = f"{head} NULL DEFAULT NULL{tail}"
                 normalized_defs.append(line)
             col_defs_sql = normalized_defs
@@ -1844,7 +1984,15 @@ class DialectBaseMixin(MixinHost):
         if tok_sel is None:
             return sql
         after_select = tok_sel.end + 1  # a token's ``end`` is its last character
-        return f"{sql[:after_select]} SQL_BIG_RESULT{sql[after_select:]}"
+        tail = sql[after_select:]
+        tail_toks = _tokenize_sql(tail, read=_sqlglot_dialect(self.dialect))
+        if (
+            tail_toks
+            and tail_toks[0].token_type != SQLGlotTokenType.IDENTIFIER
+            and tail_toks[0].text.upper() == "SQL_BIG_RESULT"
+        ):
+            return sql
+        return f"{sql[:after_select]} SQL_BIG_RESULT{tail}"
 
     def _mysql_apply_locking_read(self, sql: str) -> str:
         """Append ``LOCK IN SHARE MODE`` to every table-reading ``SELECT`` scope
@@ -5720,7 +5868,8 @@ class DialectBaseMixin(MixinHost):
     @staticmethod
     def _sqlite_canonical_pk_term(expr: str) -> str:
         s = expr.strip()
-        if re.fullmatch(r"'(?:''|[^'])*'", s):
+        toks = _tokenize_sql(s, read="sqlite")
+        if len(toks) == 1 and toks[0].token_type == SQLGlotTokenType.STRING:
             return f"quote({s})"
         # SQLite GROUP BY / DISTINCT equate INTEGER and REAL when numerically
         # equal (e.g. 1 and 1.0, 0 and -0.0, 2^53 and 2^53.0, -2^63 and -2^63.0),
@@ -5732,11 +5881,6 @@ class DialectBaseMixin(MixinHost):
             f"AND {e} >= -9223372036854775808.0 AND {e} < 9223372036854775808.0 "
             f"AND CAST({e} AS INTEGER) = {e} THEN CAST({e} AS INTEGER) ELSE {e} END)"
         )
-
-    _EXPLICIT_COLLATE_RE = re.compile(
-        r"^(?P<inner>.*\S)\s+COLLATE\s+(?P<coll>\"[^\"]+\"|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\s*$",
-        re.IGNORECASE | re.DOTALL,
-    )
 
     # --- group-key collation (see matview/key_collation.py) -------------------
 
@@ -5869,14 +6013,15 @@ class DialectBaseMixin(MixinHost):
                 return expr, None
         coll = cls.collation if cls.kind == key_collation.KeyKind.TEXT else None
         inner = expr
-        m = self._EXPLICIT_COLLATE_RE.match(expr.strip())
-        if m:
+        expr_s = expr.strip()
+        toks = _tokenize_sql(expr_s, read=_sqlglot_dialect(self.dialect))
+        if len(toks) >= 3 and toks[-2].token_type == SQLGlotTokenType.COLLATE:
             try:
-                root = parse_sql_ast(expr.strip(), dialect=self.dialect)
+                root = parse_sql_ast(expr_s, dialect=self.dialect)
             except sqlglot.errors.SqlglotError:
                 root = None
             if isinstance(root, sqlglot_exp.Collate):
-                inner = m.group("inner")
+                inner = expr_s[:toks[-2].start].rstrip()
         return inner, coll
 
     def _spelled_group_aliases(self, grp_exprs: Sequence[str]) -> Set[str]:
@@ -5944,11 +6089,27 @@ class DialectBaseMixin(MixinHost):
         ``_sqlite_key_collate_suffix``."""
         if self.dialect == Dialect.SQLITE:
             return self._sqlite_key_collate_suffix(expr)
-        if self.dialect != Dialect.MYSQL or "COLLATE" in data_type.upper():
+        if self.dialect != Dialect.MYSQL:
+            return ""
+        tt = parse_type_text(data_type, Dialect.MYSQL)
+        if tt is None or tt.collation is not None:
             return ""
         _, coll = self._group_key_collation(expr)
-        dt = data_type.upper()
-        if not coll or coll == "BINARY" or not ("CHAR" in dt or "TEXT" in dt) or "CHARACTER SET" in dt:
+        if not coll or coll == "BINARY":
+            return ""
+        words = tt.words
+        has_charset = "CHARSET" in words or any(
+            words[i] == "CHARACTER" and words[i + 1] == "SET"
+            for i in range(len(words) - 1)
+        )
+        is_char_type = any(
+            w in {
+                "CHAR", "VARCHAR", "NCHAR", "NVARCHAR", "CHARACTER",
+                "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT",
+            }
+            for w in tt.head_words
+        )
+        if not is_char_type or has_charset:
             return ""
         charset = coll.lower().split("_", 1)[0]
         return f" CHARACTER SET {charset} COLLATE {coll.lower()}"
@@ -6364,9 +6525,13 @@ class DialectBaseMixin(MixinHost):
         """
         if not arg_expr:
             return False
-        m = re.fullmatch(r"\s*(?:`?(\w+)`?\.)?`?(\w+)`?\s*", arg_expr)
-        if m is None:
+        try:
+            col_node = parse_sql_ast(arg_expr, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
             return False
+        if not isinstance(col_node, sqlglot_exp.Column) or not col_node.name or col_node.db:
+            return False
+        qual = col_node.table.lower() if col_node.table else ""
         try:
             q = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
@@ -6388,8 +6553,8 @@ class DialectBaseMixin(MixinHost):
         for t in tables:
             if isinstance(t, sqlglot_exp.Table):
                 sources[(t.alias_or_name or t.name).lower()] = t.name.lower()
-        if m.group(1):
-            src = sources.get(m.group(1).lower())
+        if qual:
+            src = sources.get(qual)
         elif len(sources) == 1:
             src = next(iter(sources.values()))
         else:
@@ -6408,9 +6573,13 @@ class DialectBaseMixin(MixinHost):
         """
         if not arg_expr:
             return False
-        m = re.fullmatch(r"\s*(?:`?(\w+)`?\.)?`?(\w+)`?\s*", arg_expr)
-        if m is None:
+        try:
+            col_node = parse_sql_ast(arg_expr, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
             return False
+        if not isinstance(col_node, sqlglot_exp.Column) or not col_node.name or col_node.db:
+            return False
+        qual = col_node.table.lower() if col_node.table else ""
         try:
             q = parse_sql_ast(self.raw_view.raw_select_sql, dialect=self.dialect)
         except sqlglot.errors.SqlglotError:
@@ -6437,8 +6606,8 @@ class DialectBaseMixin(MixinHost):
                     body = body.this
                 alias = (t.alias or "").lower()
                 sources[alias] = isinstance(body, sqlglot_exp.SetOperation)
-        if m.group(1):
-            return bool(sources.get(m.group(1).lower(), False))
+        if qual:
+            return bool(sources.get(qual, False))
         if len(sources) == 1:
             return bool(next(iter(sources.values())))
         return False
@@ -7344,15 +7513,19 @@ class DialectBaseMixin(MixinHost):
         *,
         key_types: Optional[Sequence[Optional[str]]] = None,
     ) -> List[str]:
+        def _is_simple_mysql_group_item(g: str) -> bool:
+            gs = g.strip()
+            toks = _tokenize_sql(gs, read="mysql")
+            if len(toks) == 1 and toks[0].token_type == SQLGlotTokenType.STRING:
+                return True
+            return _is_simple_column_expr(gs, dialect=self.dialect)
+
         cleaned = [self._quote_column_operand(g, quote_table=True) for g in group_exprs]
         if (
             include_canonical_pk
             and self.dialect == Dialect.MYSQL
             and cleaned
-            and any(
-                not re.match(r"^(?:[A-Za-z_`\"][A-Za-z0-9_`\".]*|'[^']*')$", g.strip())
-                for g in cleaned
-            )
+            and any(not _is_simple_mysql_group_item(g) for g in cleaned)
         ):
             return [self._canonical_group_pk_expr(cleaned, key_types=key_types), *cleaned]
         return list(cleaned)
@@ -7429,7 +7602,7 @@ class DialectBaseMixin(MixinHost):
         # Bounded like the other helper columns: two long group keys sharing a
         # 54-byte prefix would otherwise collide after the engine truncates them.
         if self._is_simple_col_ref(g_expr):
-            if "." in g_expr.strip():
+            if len(_split_top_level(g_expr.strip(), ".", dialect=self.dialect)) > 1:
                 return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
             return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))
         return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
