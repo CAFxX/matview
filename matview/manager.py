@@ -4139,7 +4139,7 @@ class MaterializedViewManager:
 
     @staticmethod
     def _pg_tok_ident(tok: Any) -> str:
-        return tok.text if tok.token_type == SQLGlotTokenType.IDENTIFIER else tok.text.lower()
+        return tok.text if tok.token_type == SQLGlotTokenType.IDENTIFIER else ascii_fold(tok.text)
 
     @classmethod
     def _pg_parse_expected_functions(
