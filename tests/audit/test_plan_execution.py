@@ -121,7 +121,14 @@ def _load_fixture(connection: Any, dialect: str, suffix: str) -> dict[str, str]:
 
 def _engine_version(connection: Any, engine: str) -> str:
     query = "SELECT sqlite_version()" if engine == "sqlite" else "SELECT VERSION()"
-    return str(_rows(connection, query)[0])
+    cursor = connection.cursor()
+    try:
+        cursor.execute(query)
+        row = cursor.fetchone()
+        assert row is not None
+        return str(row[0])
+    finally:
+        cursor.close()
 
 
 def _explain_sql(engine: str, query: str) -> str:
@@ -153,17 +160,16 @@ def test_native_plan_capture_and_exact_mutation_oracle() -> None:
         dialect = _dialect(engine.engine)
         for case_id, select_template, mutation_templates in WORKLOADS:
             connection = engine.connect()
-            suffix = uuid.uuid4().hex[:10]
-            replacements = _load_fixture(connection, dialect, suffix)
-            select_sql = _rename_tables(select_template, dialect, replacements)
-            mutations = tuple(
-                _rename_tables(statement, dialect, replacements)
-                for statement in mutation_templates
-            )
-            mv_name = f"audit_mv_{suffix}"
-            live_name = f"audit_live_{suffix}"
-            manager: Any = None
             try:
+                suffix = uuid.uuid4().hex[:10]
+                replacements = _load_fixture(connection, dialect, suffix)
+                select_sql = _rename_tables(select_template, dialect, replacements)
+                mutations = tuple(
+                    _rename_tables(statement, dialect, replacements)
+                    for statement in mutation_templates
+                )
+                mv_name = f"audit_mv_{suffix}"
+                live_name = f"audit_live_{suffix}"
                 manager = mv.MaterializedViewManager(connection)
                 plan = manager.register_view(
                     f"CREATE VIEW {mv_name} AS {select_sql}",
