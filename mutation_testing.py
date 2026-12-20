@@ -1409,8 +1409,8 @@ MUTANTS = (
     Mutant(
         name="mysql-backing-timestamp-omits-explicit-null",
         source_path="matview/dialects/base.py",
-        original='                        elif not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
-        replacement='                        elif False and not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        original='                        elif not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        replacement='                        elif False and not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"
