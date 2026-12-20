@@ -401,7 +401,8 @@ jobs:
             --task "python3 test_sqlite_exact_float_aggregates.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
+            --task "python3 test_engine_dependencies.py" \\
+            --task "pytest -q -s tests/audit/test_plan_execution.py" \
             --task "python3 test_p1_static_typing_gate.py" \
             --task "python3 test_native_statistical_aggregates.py" \
             --task "python3 test_readme_examples.py" \
@@ -797,7 +798,8 @@ jobs:
             --task "python3 test_p1_sqlalchemy_integration.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
+            --task "python3 test_engine_dependencies.py" \\
+            --task "pytest -q -s tests/audit/test_plan_execution.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \
@@ -1010,7 +1012,8 @@ jobs:
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
+            --task "python3 test_engine_dependencies.py" \\
+            --task "pytest -q -s tests/audit/test_plan_execution.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
@@ -1223,7 +1226,8 @@ jobs:
             --task "python3 test_float_refresh_fail_closed.py" \
             --task "python3 test_native_result_types.py" \
             --task "python3 test_binding.py" \
-            --task "python3 test_engine_dependencies.py" \
+            --task "python3 test_engine_dependencies.py" \\
+            --task "pytest -q -s tests/audit/test_plan_execution.py" \
             --task "python3 test_group_key_collation.py" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
