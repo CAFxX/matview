@@ -4624,18 +4624,18 @@ class MaterializedViewManager:
         ``trigger_ddls_json``, plus trigger-order drift."""
         with self._cursor() as cur:
             rows = self._catalog_select(
-                cur, "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+                cur, "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'"
             )
         if rows is None:
             return {}
-        live: Dict[str, str] = {
-            str(r[0]).lower(): str(r[1] or "")
+        live: Dict[str, Tuple[str, str]] = {
+            str(r[0]).lower(): (str(r[1] or "").lower(), str(r[2] or ""))
             for r in rows
             if r and r[0]
         }
         out: Dict[str, str] = {}
         for name, entry in catalog.items():
-            expected_by_name: Dict[str, Tuple[Tuple[str, str], ...]] = {}
+            expected_by_name: Dict[str, Tuple[str, Tuple[Tuple[str, str], ...]]] = {}
             all_ddls = list(entry.get("trigger_ddls") or [])
             if extra_ddls_by_view and name in extra_ddls_by_view:
                 all_ddls.extend(extra_ddls_by_view[name])
@@ -4643,16 +4643,23 @@ class MaterializedViewManager:
                 parsed = self._parse_trigger_ddl_meta(str(ddl), Dialect.SQLITE)
                 if parsed is not None:
                     t_n = parsed[0]
-                    expected_by_name[t_n] = self._normalize_trigger_body_tokens(str(ddl), Dialect.SQLITE)
+                    exp_tbl = parsed[3]
+                    expected_by_name[t_n] = (exp_tbl, self._normalize_trigger_body_tokens(str(ddl), Dialect.SQLITE))
 
             for t in entry.get("trigger_names") or []:
                 t_low = str(t).lower()
-                live_sql = live.get(t_low)
-                if live_sql is None:
+                live_info = live.get(t_low)
+                if live_info is None:
                     out[name] = "triggers_missing"
                     break
-                exp_tokens = expected_by_name.get(t_low)
-                if exp_tokens is not None:
+                live_tbl, live_sql = live_info
+                exp_info = expected_by_name.get(t_low)
+                if exp_info is not None:
+                    exp_tbl, exp_tokens = exp_info
+                    # If the trigger moved onto a renamed table, leave reporting
+                    # to M3's _trigger_relation_mismatch (triggers_missing).
+                    if live_tbl != exp_tbl:
+                        continue
                     live_tokens = self._normalize_trigger_body_tokens(live_sql, Dialect.SQLITE)
                     if live_tokens != exp_tokens:
                         out[name] = "triggers_modified"
