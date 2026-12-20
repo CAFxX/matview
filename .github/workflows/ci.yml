@@ -172,6 +172,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  PYTHONPATH: ".:tests"
   # Stream test output so per-suite progress and timing are visible live.
   PYTHONUNBUFFERED: "1"
   # Installer of every gate job (measured 0.9 s vs 9 s with pip on a runner).
