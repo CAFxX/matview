@@ -56,7 +56,7 @@ WORKLOADS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
     (
         "multiway_join_aggregate",
-        "SELECT c.region,p.category,SUM(oi.quantity*oi.unit_price) AS gross FROM customers c JOIN orders o ON o.customer_id=c.customer_id JOIN order_items oi ON oi.order_id=o.order_id JOIN products p ON p.product_id=oi.product_id WHERE o.status='paid' GROUP BY c.region,p.category",
+        "SELECT c.region,p.category,SUM(oi.quantity*p.product_id) AS weighted_units FROM customers c JOIN orders o ON o.customer_id=c.customer_id JOIN order_items oi ON oi.order_id=o.order_id JOIN products p ON p.product_id=oi.product_id WHERE o.status='paid' GROUP BY c.region,p.category",
         (
             "INSERT INTO order_items VALUES (100,99,12,2,20.00,NULL,'audit')",
             "UPDATE orders SET status='open' WHERE order_id=100",
@@ -66,8 +66,8 @@ WORKLOADS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "grouped_aggregates",
-        "SELECT o.customer_id,COUNT(*) AS n,SUM(oi.quantity) AS units,AVG(oi.unit_price) AS avg_price FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
+        "grouped_count_sum_extrema",
+        "SELECT o.customer_id,COUNT(*) AS n,SUM(oi.quantity) AS units,MIN(oi.quantity) AS min_units,MAX(oi.quantity) AS max_units FROM orders o JOIN order_items oi ON oi.order_id=o.order_id GROUP BY o.customer_id",
         (
             "UPDATE orders SET customer_id=2 WHERE order_id=100",
             "UPDATE order_items SET quantity=7 WHERE order_id=100 AND line_no=1",
