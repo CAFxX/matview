@@ -333,6 +333,15 @@
       "differentially_verified": [],
       "measured": [],
       "adversarial_reviewed": []
+    },
+    "grouped_count_sum_extrema": {
+      "status": "planned",
+      "parsed": [],
+      "compiled": [],
+      "native_executed": [],
+      "differentially_verified": [],
+      "measured": [],
+      "adversarial_reviewed": []
     }
   },
   "audit_runs": [
