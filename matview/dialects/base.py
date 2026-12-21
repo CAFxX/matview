@@ -7426,11 +7426,13 @@ class DialectBaseMixin(MixinHost):
                 if not it.is_aggregate and it.source_col and it.source_col.lower() == g_unq:
                     return it.alias
 
+        # Bounded like the other helper columns: two long group keys sharing a
+        # 54-byte prefix would otherwise collide after the engine truncates them.
         if self._is_simple_col_ref(g_expr):
             if "." in g_expr.strip():
-                return f"__mv_grp_{_sanitize_ident(g_expr)}"
-            return f"__mv_grp_{_unquote_ident(g_expr, dialect=self.dialect)}"
-        return f"__mv_grp_{_sanitize_ident(g_expr)}"
+                return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
+            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))
+        return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
 
     def _has_nullable_group_col(self) -> bool:
         grp_exprs = self._effective_group_by_exprs
