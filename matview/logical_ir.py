@@ -653,9 +653,14 @@ class MaterializedViewPlan:
                 new_b = str(eff_batch)
                 pg_dialect = sqlglot.Dialect.get_or_raise("postgres")
 
+                class _NoCmdPgTokenizer(pg_dialect.tokenizer_class):
+                    COMMANDS = set()
+
+                pg_tok = _NoCmdPgTokenizer(dialect="postgres")
+
                 def _rewrite_batch_tokens(text: str) -> str:
                     try:
-                        toks = pg_dialect.tokenize(text)
+                        toks = pg_tok.tokenize(text)
                     except Exception:
                         return text
                     spans: List[Tuple[int, int, str]] = []
