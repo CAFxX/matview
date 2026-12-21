@@ -391,7 +391,8 @@ class DialectBaseMixin(MixinHost):
             return None
         type_tok = toks[1]
         type_words = type_tok.text.split()
-        if not (type_tok.text.isascii() and type_words and all(w.isalpha() for w in type_words)):
+        # SQLite type names are identifiers (`UUID4`, `my_type`), not only letters.
+        if not (type_words and all(w.isidentifier() for w in type_words)):
             return None
         raw_ident_sql = line_s[first.start : first.end + 1]
         name = first.text
@@ -576,7 +577,15 @@ class DialectBaseMixin(MixinHost):
             parsed = self._sqlite_parse_col_def_line(line_s)
             if parsed is None:
                 toks = _tokenize_sql(line_s, read="sqlite")
-                if toks and toks[0].text in by_name:
+                is_table_constraint = bool(toks) and (
+                    toks[0].token_type in self._SQLITE_TABLE_CONSTRAINT_TOKENS
+                    or (
+                        toks[0].token_type != SQLGlotTokenType.IDENTIFIER
+                        and toks[0].text.upper() in self._SQLITE_TABLE_CONSTRAINT_WORDS
+                    )
+                )
+                if not is_table_constraint:
+                    # Fail closed: a column line whose type is not understood is never declared STRICT.
                     reasons.append(line_s)
                 out.append(line)  # PRIMARY KEY (...) and other table constraints
                 continue
