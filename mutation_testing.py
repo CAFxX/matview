@@ -1409,8 +1409,8 @@ MUTANTS = (
     Mutant(
         name="mysql-backing-timestamp-omits-explicit-null",
         source_path="matview/dialects/base.py",
-        original='                        elif not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
-        replacement='                        elif False and not re.search(r"\\bNULL\\b", tail_up):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        original='                        elif not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        replacement='                        elif False and not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"
@@ -4740,8 +4740,8 @@ MUTANTS = (
     Mutant(
         name="pg-long-hidden-group-key-unbounded",
         source_path="matview/dialects/base.py",
-        original='            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))',
-        replacement='            return f"__mv_grp_{_unquote_ident(g_expr, dialect=self.dialect)}"',
+        original='            return self._bound_helper_col("__mv_grp_", unq)',
+        replacement='            return f"__mv_grp_{unq}"',
         target_test=(
             "test_generated_code_environment.TestLongAggregateHelperColumnNames."
             "test_offline_long_hidden_group_keys_produce_distinct_bounded_columns"

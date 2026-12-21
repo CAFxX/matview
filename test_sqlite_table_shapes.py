@@ -93,6 +93,84 @@ class SqliteTableShapeTests(unittest.TestCase):
         )
         self.assertIn("STRICT", new.backing_table_ddl)
 
+    def test_strict_backing_multiword_declared_type_and_dotted_group_col(self) -> None:
+        import sqlite3
+        from matview import MaterializedViewManager
+
+        # Multi-word declared type (DOUBLE PRECISION) must not be dropped from STRICT checks.
+        dp_schemas = parse_table_schema(
+            "CREATE TABLE t_dp (id INTEGER PRIMARY KEY, x DOUBLE PRECISION);",
+            dialect=Dialect.SQLITE,
+        )
+        dp_plan = generate_materialized_view(
+            dp_schemas,
+            "CREATE VIEW v_dp AS SELECT id, x FROM t_dp;",
+            dialect=Dialect.SQLITE,
+            sqlite_strict_backing=True,
+        )
+        self.assertNotIn("STRICT", dp_plan.backing_table_ddl)
+        self.assertTrue(
+            any(
+                "not STRICT although strict backing tables were requested" in n
+                for n in dp_plan.diagnostics.details["performance_notes"]
+            )
+        )
+
+        c = sqlite3.connect(":memory:")
+        c.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, "a.b" TEXT, b TEXT)')
+        c.execute("INSERT INTO t VALUES (1, 'x', 'y'), (2, 'x', 'y'), (3, 'z', 'y')")
+        c.commit()
+        mgr = MaterializedViewManager(c)
+        mgr.register_view('CREATE VIEW v_dot AS SELECT b, COUNT(*) AS n FROM t GROUP BY "a.b", b')
+        self.assertEqual(sorted(c.execute("SELECT b, n FROM v_dot").fetchall()), [("y", 1), ("y", 2)])
+        c.execute("INSERT INTO t VALUES (4, 'z', 'y')")
+        c.commit()
+        self.assertEqual(sorted(c.execute("SELECT b, n FROM v_dot").fetchall()), [("y", 2), ("y", 2)])
+
+
+    def test_strict_backing_identifier_type_names_stay_non_strict_and_exact_via_cli(self) -> None:
+        import sqlite3
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        repo = Path(__file__).resolve().parent
+        for decl in ("UUID4", "my_type"):
+            with self.subTest(decl=decl), tempfile.TemporaryDirectory() as d:
+                db = Path(d) / "t.db"
+                view = Path(d) / "v.sql"
+                c = sqlite3.connect(db)
+                c.execute(f"CREATE TABLE t (k TEXT PRIMARY KEY, x {decl})")
+                c.execute("INSERT INTO t VALUES ('a', 1), ('b', 'two')")
+                c.execute("CREATE VIEW live AS SELECT x FROM t")
+                c.commit()
+                c.close()
+                view.write_text("CREATE VIEW v AS SELECT x FROM t;")
+                res = subprocess.run(
+                    [sys.executable, str(repo / "matview_sync.py"), "--db", str(db), "--view", str(view),
+                     "--apply", "--sqlite-strict-backing", "--yes"],
+                    capture_output=True, text=True, cwd=repo,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                c = sqlite3.connect(db)
+                c.execute("PRAGMA recursive_triggers = ON")
+                try:
+                    ddl = c.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name LIKE '%store%v'"
+                    ).fetchone()[0]
+                    self.assertNotIn("STRICT", ddl.upper())
+                    live = "SELECT x, typeof(x) FROM live ORDER BY typeof(x), x"
+                    mv = "SELECT x, typeof(x) FROM v ORDER BY typeof(x), x"
+                    self.assertEqual(c.execute(mv).fetchall(), c.execute(live).fetchall())
+                    c.execute("INSERT INTO t VALUES ('c', x'00')")
+                    c.execute("UPDATE t SET x = 3.5 WHERE k = 'a'")
+                    c.execute("DELETE FROM t WHERE k = 'b'")
+                    c.commit()
+                    self.assertEqual(c.execute(mv).fetchall(), c.execute(live).fetchall())
+                finally:
+                    c.close()
+
 
 if __name__ == "__main__":
     unittest.main()
