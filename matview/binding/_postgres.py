@@ -16,6 +16,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
+import sqlglot
+import sqlglot.errors
+from sqlglot import exp as sqlglot_exp
+
 from matview.binding import (
     BindFailure,
     BoundView,
@@ -677,3 +681,70 @@ def _partitions(cur: Any, parents: Set[int]) -> Set[RelationRef]:
 
 def _read_key(read: ColumnRead) -> Tuple[str, str, str]:
     return (read.schema, read.table, read.column or "")
+
+
+def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
+    """Normalize PostgreSQL SQL identifiers exceeding the server's
+    ``max_identifier_length`` using the live server's own ``::name::text`` cast
+    (honoring the database's actual ``server_encoding`` and compiled
+    ``NAMEDATALEN``).
+
+    Rewrites only ``sqlglot.exp.Identifier`` AST spans whose server-canonical
+    spelling differs from the written identifier, formatting each replacement
+    through ``sqlglot.exp.Identifier.sql(dialect="postgres")``. Returns ``sql``
+    unchanged if the connection is not PostgreSQL, if ``sql`` does not parse,
+    or if no identifier exceeds the server's ``max_identifier_length``.
+    """
+    if not sql or _common.driver_family(conn) != "postgres":
+        return sql
+    try:
+        trees = sqlglot.parse(sql, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return sql
+    idents: List[Tuple[int, int, str, bool]] = []
+    for tree in trees:
+        if tree is None:
+            continue
+        for ident in tree.find_all(sqlglot_exp.Identifier):
+            start, end = ident.meta.get("start"), ident.meta.get("end")
+            if start is not None and end is not None:
+                idents.append((start, end + 1, ident.name, bool(ident.args.get("quoted"))))
+    if not idents:
+        return sql
+    raw = _common._innermost(conn)
+    with _common.restoring_idle_caller(conn):
+        cur = raw.cursor()
+        try:
+            cur.execute("SELECT current_setting('max_identifier_length')::int")
+            row = cur.fetchone()
+            max_len = int(row[0]) if row and row[0] is not None else 63
+            candidates = list(
+                dict.fromkeys(
+                    name for _, _, name, _ in idents if len(name.encode("utf-8")) > max_len
+                )
+            )
+            if not candidates:
+                return sql
+            cur.execute(
+                "SELECT val, val::name::text FROM unnest(%s::text[]) AS t(val)",
+                (candidates,),
+            )
+            trunc_map = {str(r[0]): str(r[1]) for r in (cur.fetchall() or [])}
+        except UnicodeEncodeError:
+            # E.g. SQL_ASCII connection with a non-ASCII identifier: leave as-is
+            # so PostgreSQL reports its own error.
+            return sql
+        finally:
+            cur.close()
+    spans: Dict[Tuple[int, int], str] = {}
+    for start, end, name, quoted in idents:
+        trunc = trunc_map.get(name)
+        if trunc is None or trunc == name:
+            continue
+        repl = sqlglot_exp.Identifier(this=trunc, quoted=quoted).sql(dialect="postgres")
+        spans[(start, end)] = repl
+    if not spans:
+        return sql
+    for (start, end), repl in sorted(spans.items(), reverse=True):
+        sql = sql[:start] + repl + sql[end:]
+    return sql

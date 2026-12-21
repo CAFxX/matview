@@ -3758,6 +3758,16 @@ class MaterializedViewManager:
             extra_schema_sql=schema_sql,
             exclude_views=list(catalog_for_pv.keys()),
         )
+        if self.dialect == Dialect.POSTGRES:
+            if isinstance(view_sql, str):
+                view_sql = binding.pg_canonicalize_overlong_identifiers(self.conn, view_sql)
+            elif not isinstance(view_sql, ViewSpec):
+                view_sql = [
+                    binding.pg_canonicalize_overlong_identifiers(self.conn, item)
+                    if isinstance(item, str)
+                    else item
+                    for item in view_sql
+                ]
         specs = parse_view_definitions(
             view_sql,
             known_tables={k.lower() for k in schemas},
@@ -6902,6 +6912,10 @@ def generate_materialized_view(
                     schema_sql_or_dict,
                     dialect=eff_dialect,
                     object_prefix=object_prefix,
+                )
+            if eff_dialect == Dialect.POSTGRES and isinstance(view_sql_or_spec, str):
+                view_sql_or_spec = binding.pg_canonicalize_overlong_identifiers(
+                    schema_sql_or_dict, view_sql_or_spec
                 )
         else:
             schemas = dict(schema_sql_or_dict)
