@@ -283,11 +283,21 @@ class DialectBaseMixin(MixinHost):
         p_avail = max(1, max_len - len(suffix) - 9)
         return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
 
-    def _bound_helper_col(self, prefix: str, safe_id: str, suffix: str = "", max_len: int = 62) -> str:
-        """Keep a sanitized helper column name verbatim when it fits in ``max_len``
-        UTF-8 bytes; hash the tail via ``_bounded_ident`` only when it would
-        overflow PostgreSQL/MySQL identifier limits."""
+    def _bound_helper_col(
+        self, prefix: str, safe_id: str, suffix: str = "", max_len: Optional[int] = None
+    ) -> str:
+        """Keep a sanitized helper column name verbatim when it fits within the
+        target engine's identifier limit (63 UTF-8 bytes on PostgreSQL, 64 on
+        MySQL/MariaDB, unbounded on SQLite); hash the tail via ``_bounded_ident``
+        only when it would overflow."""
         full = f"{prefix}{safe_id}{suffix}"
+        if max_len is None:
+            if self.dialect == Dialect.POSTGRES:
+                max_len = 63
+            elif self.dialect == Dialect.MYSQL:
+                max_len = 64
+            else:
+                return full
         if len(full.encode("utf-8")) <= max_len:
             return full
         return self._bounded_ident(prefix, safe_id, suffix, max_len=max_len)
