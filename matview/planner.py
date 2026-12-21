@@ -409,9 +409,9 @@ class PlannerMixin(MixinHost):
                                 f"and silently desync materialized views."
                             ),
                             mitigation=(
-                                "Avoid partitioned base tables, or run partition maintenance inside "
-                                "manager.bulk_changes() (or followed by manager.repair_view()) and pass "
-                                "ignore_limitations=True or accept_limitations=['MYSQL_PARTITIONED_SOURCE_NO_TRIGGER']."
+                                "Avoid partitioned base tables, or run partition maintenance followed by "
+                                "manager.repair_view() and pass ignore_limitations=True or "
+                                "accept_limitations=['MYSQL_PARTITIONED_SOURCE_NO_TRIGGER']."
                             ),
                         )
                     )

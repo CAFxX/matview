@@ -4289,7 +4289,8 @@ class MaterializedViewManager:
             drift = self._mysql_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view)
             order_drift = self._join_source_order_drift(catalog)
             for v, st in order_drift.items():
-                drift.setdefault(v, st)
+                if v not in drift or drift[v] == "partitions_changed":
+                    drift[v] = st
             return drift
         if self.dialect == Dialect.SQLITE:
             return self._sqlite_trigger_drift(catalog, extra_ddls_by_view=extra_ddls_by_view)
@@ -4314,7 +4315,10 @@ class MaterializedViewManager:
             elif tt == SQLGlotTokenType.NUMBER:
                 out.append(("NUM", tok.text))
             elif tt in (SQLGlotTokenType.VAR, SQLGlotTokenType.IDENTIFIER):
-                out.append(("ID", _strip_outer_ident_quotes(tok.text).lower()))
+                ident = _strip_outer_ident_quotes(tok.text)
+                if dialect != Dialect.MYSQL:
+                    ident = ident.lower()
+                out.append(("ID", ident))
             else:
                 out.append((str(tt), tok.text.upper()))
         return tuple(out)
@@ -4391,12 +4395,27 @@ class MaterializedViewManager:
         body_tokens = cls._normalize_trigger_body_tokens(body_sql, dialect)
         return trg_name, timing, event, tbl_name, body_tokens
 
+    @staticmethod
+    def _mysql_encode_innodb_ident(ident: str) -> str:
+        """Encode a MySQL/MariaDB schema or table identifier using MySQL's
+        ``tablename_to_filename`` scheme so it matches ``INNODB_TABLES.NAME``."""
+        out: List[str] = []
+        for ch in ident:
+            o = ord(ch)
+            if (0x30 <= o <= 0x39) or (0x41 <= o <= 0x5A) or (0x61 <= o <= 0x7A) or ch == "_":
+                out.append(ch)
+            elif o <= 0xFFFF:
+                out.append(f"@{o:04x}")
+            else:
+                out.append(f"@{o:x}")
+        return "".join(out)
+
     def _mysql_read_innodb_tables(
         self, cur: Any, db_name: str
     ) -> Optional[List[Tuple[str, int, int]]]:
         """Read InnoDB internal table/partition identities once per call if the
         caller has the ``PROCESS`` privilege; returns ``None`` if unreadable."""
-        prefix_low = f"{db_name}/".lower()
+        prefix_low = f"{self._mysql_encode_innodb_ident(db_name)}/".lower()
         for tbl_view in ("information_schema.INNODB_TABLES", "information_schema.INNODB_SYS_TABLES"):
             try:
                 cur.execute(f"SELECT NAME, TABLE_ID, SPACE FROM {tbl_view}")
@@ -4491,8 +4510,10 @@ class MaterializedViewManager:
                             stacklevel=3,
                         )
                 else:
-                    base_exact = f"{db_name}/{t}".lower()
-                    base_part_p = f"{db_name}/{t}#p#".lower()
+                    enc_db = self._mysql_encode_innodb_ident(db_name)
+                    enc_t = self._mysql_encode_innodb_ident(t)
+                    base_exact = f"{enc_db}/{enc_t}".lower()
+                    base_part_p = f"{enc_db}/{enc_t}#p#".lower()
                     t_innodb = sorted(
                         [
                             [name.lower(), tid, space]
@@ -4598,7 +4619,7 @@ class MaterializedViewManager:
                         list(rec["tables"].keys()),
                         db_name=cached_db,
                         innodb_rows=cached_innodb,
-                        innodb_loaded=innodb_loaded if needs_innodb else True,
+                        innodb_loaded=innodb_loaded,
                     )
                     if live_snap is None:
                         out[name] = "partitions_changed"
@@ -4646,6 +4667,7 @@ class MaterializedViewManager:
                     exp_tbl = parsed[3]
                     expected_by_name[t_n] = (exp_tbl, self._normalize_trigger_body_tokens(str(ddl), Dialect.SQLITE))
 
+            expected_tables_lower = {exp_t for exp_t, _ in expected_by_name.values()}
             for t in entry.get("trigger_names") or []:
                 t_low = str(t).lower()
                 live_info = live.get(t_low)
@@ -4656,10 +4678,18 @@ class MaterializedViewManager:
                 exp_info = expected_by_name.get(t_low)
                 if exp_info is not None:
                     exp_tbl, exp_tokens = exp_info
-                    # If the trigger moved onto a renamed table, leave reporting
-                    # to M3's _trigger_relation_mismatch (triggers_missing).
+                    # If the trigger moved onto a renamed table outside the
+                    # view's expected source tables, leave reporting to M3's
+                    # _trigger_relation_mismatch (triggers_missing/orphaned).
+                    # If it was recreated on a DIFFERENT expected source table
+                    # (e.g. join over a and b where a's trigger was moved onto b),
+                    # _trigger_relation_mismatch cannot detect it because both
+                    # tables still carry other recorded triggers — flag it here.
                     if live_tbl != exp_tbl:
-                        continue
+                        if live_tbl not in expected_tables_lower:
+                            continue
+                        out[name] = "triggers_modified"
+                        break
                     live_tokens = self._normalize_trigger_body_tokens(live_sql, Dialect.SQLITE)
                     if live_tokens != exp_tokens:
                         out[name] = "triggers_modified"
@@ -5525,7 +5555,9 @@ class MaterializedViewManager:
             # in-place transactional repopulation + snapshot refresh (avoids
             # UnsafeReplacementError from non-atomic DDL rebuild).
             has_trigger_drift = drift_status is not None and not (
-                self.dialect == Dialect.MYSQL and drift_status == "partitions_changed"
+                self.dialect == Dialect.MYSQL
+                and drift_status == "partitions_changed"
+                and self._trigger_relation_mismatch(plan) is None
             )
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view

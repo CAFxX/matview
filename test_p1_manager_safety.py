@@ -3147,6 +3147,57 @@ class TestDriftSwapsAndPartitions(unittest.TestCase):
             conn.commit()
             conn.close()
 
+    def test_sqlite_join_trigger_moved_to_other_source_table_is_detected(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, w INTEGER NOT NULL)")
+            conn.execute("INSERT INTO a VALUES (1, 10, 5)")
+            conn.execute("INSERT INTO b VALUES (1, 10, 7)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            plan = mgr.register_view(
+                "CREATE VIEW mv_j AS SELECT a.k, COUNT(*) AS c FROM a JOIN b ON a.k = b.k GROUP BY a.k"
+            )
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "ok")
+
+            # Find a's AFTER INSERT trigger and recreate it on b instead.
+            row = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND lower(tbl_name)='a' "
+                "AND upper(sql) LIKE '%AFTER INSERT%'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            trg_name, trg_sql = row
+            conn.execute(f'DROP TRIGGER "{trg_name}"')
+            conn.execute(
+                f'CREATE TRIGGER "{trg_name}" AFTER INSERT ON b BEGIN SELECT 1; END'
+            )
+            conn.commit()
+
+            # Both a and b still carry other recorded triggers, so relation-set
+            # checks alone cannot detect this; per-trigger table assignment must.
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "triggers_modified")
+            self.assertEqual(mgr.repair_view("mv_j")["mv_j"], "rebuilt")
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "ok")
+
+            conn.execute("INSERT INTO a VALUES (2, 10, 20)")
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT k, c FROM mv_j").fetchall(), [(10, 2)])
+            _ = plan
+        finally:
+            conn.close()
+
+    def test_mysql_innodb_ident_encoding_and_case_sensitive_trigger_tokens(self) -> None:
+        self.assertEqual(MaterializedViewManager._mysql_encode_innodb_ident("sales-data"), "sales@002ddata")
+        self.assertEqual(MaterializedViewManager._mysql_encode_innodb_ident("plain_123"), "plain_123")
+        t1 = MaterializedViewManager._normalize_trigger_body_tokens(
+            "BEGIN UPDATE `__matview_mv` SET x = 1; END", Dialect.MYSQL
+        )
+        t2 = MaterializedViewManager._normalize_trigger_body_tokens(
+            "BEGIN UPDATE `__MATVIEW_MV` SET x = 1; END", Dialect.MYSQL
+        )
+        self.assertNotEqual(t1, t2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

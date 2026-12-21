@@ -491,13 +491,15 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   preceded or attached to a renamed/detached table or partition, or
   `partitions_changed` ("may be stale") when a PostgreSQL or MySQL/MariaDB
   source table's partition tree or partition identities changed out of band
-  (e.g. `DROP`/`TRUNCATE`/`EXCHANGE` of a partition, `DETACH` followed by
-  `DROP`, partition rename/bound change, or data-preserving rebuilds such as
+  (e.g. `DROP` or `DETACH` followed by `DROP` of a partition, partition
+  rename/bound change on PostgreSQL, or `DROP`/`TRUNCATE`/`EXCHANGE` of a
+  partition and data-preserving rebuilds such as
   `ADD`/`REORGANIZE`/`REBUILD`/`OPTIMIZE PARTITION`, `OPTIMIZE TABLE`,
-  `ALTER ... ENGINE=InnoDB`, or `REMOVE PARTITIONING`; on MySQL/MariaDB,
-  `TRUNCATE`/`EXCHANGE PARTITION` identity tracking requires global `PROCESS`
-  privilege to read `information_schema.INNODB_TABLES`; `repair_view()`
-  rebuilds/repopulates them). SQLite reports `unique_index_added` when a
+  `ALTER ... ENGINE=InnoDB`, or `REMOVE PARTITIONING` on MySQL/MariaDB; on
+  MySQL/MariaDB, `TRUNCATE`/`EXCHANGE PARTITION` identity tracking requires
+  global `PROCESS` privilege to read `information_schema.INNODB_TABLES`—if
+  `PROCESS` is granted after registration, run an authorized `repair_view()`
+  to capture the identity baseline; `repair_view()` rebuilds/repopulates them). SQLite reports `unique_index_added` when a
   unique index was added to a source table after registration: the view is
   drifted and its UPDATE writer guard does not cover the new unique columns
   until `repair_view()` (or `apply_schema_ddl()`, which creates the index and
