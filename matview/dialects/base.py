@@ -283,6 +283,25 @@ class DialectBaseMixin(MixinHost):
         p_avail = max(1, max_len - len(suffix) - 9)
         return f"{prefix[:p_avail]}_{full_h}{suffix}"[:max_len]
 
+    def _bound_helper_col(
+        self, prefix: str, safe_id: str, suffix: str = "", max_len: Optional[int] = None
+    ) -> str:
+        """Keep a sanitized helper column name verbatim when it fits within the
+        target engine's identifier limit (63 UTF-8 bytes on PostgreSQL, 64 on
+        MySQL/MariaDB, unbounded on SQLite); hash the tail via ``_bounded_ident``
+        only when it would overflow."""
+        full = f"{prefix}{safe_id}{suffix}"
+        if max_len is None:
+            if self.dialect == Dialect.POSTGRES:
+                max_len = 63
+            elif self.dialect == Dialect.MYSQL:
+                max_len = 64
+            else:
+                return full
+        if len(full.encode("utf-8")) <= max_len:
+            return full
+        return self._bounded_ident(prefix, safe_id, suffix, max_len=max_len)
+
     def _backing_table_name(self) -> str:
         p = self.object_prefix if self.object_prefix else "__matview_"
         return self._bounded_ident(f"{p}store_", self.logical_view_name)
@@ -7407,11 +7426,13 @@ class DialectBaseMixin(MixinHost):
                 if not it.is_aggregate and it.source_col and it.source_col.lower() == g_unq:
                     return it.alias
 
+        # Bounded like the other helper columns: two long group keys sharing a
+        # 54-byte prefix would otherwise collide after the engine truncates them.
         if self._is_simple_col_ref(g_expr):
             if "." in g_expr.strip():
-                return f"__mv_grp_{_sanitize_ident(g_expr)}"
-            return f"__mv_grp_{_unquote_ident(g_expr, dialect=self.dialect)}"
-        return f"__mv_grp_{_sanitize_ident(g_expr)}"
+                return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
+            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))
+        return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
 
     def _has_nullable_group_col(self) -> bool:
         grp_exprs = self._effective_group_by_exprs

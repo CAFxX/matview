@@ -3113,3 +3113,129 @@ class TestMysqlValuesFunctionFullRefresh(unittest.TestCase):
             check("rollback")
         finally:
             my.close()
+
+
+class TestLongAggregateHelperColumnNames(unittest.TestCase):
+    """Two ~61-character aggregate aliases (or hidden group keys) sharing a prefix
+    must produce distinct backing helper columns (__mv_cnt_, __mv_sum_, __mv_sum2_,
+    __mv_tcnt_, __mv_grp_) within the engine's identifier limit, so PostgreSQL/MySQL
+    identifier truncation never raises DuplicateColumn."""
+
+    def test_offline_long_avg_aliases_produce_distinct_bounded_helper_columns(self) -> None:
+        a1 = "a_" + "x" * 57 + "_1"
+        a2 = "a_" + "x" * 57 + "_2"
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, g INT, v1 INT, v2 INT);"
+        view = f"CREATE VIEW mv_avg61 AS SELECT g, AVG(v1) AS {a1}, AVG(v2) AS {a2} FROM t GROUP BY g;"
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect.value):
+                plan = generate_materialized_view(schema, view, dialect=dialect, ignore_limitations=True)
+                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                ddl_ast = sqlglot.parse_one(plan.backing_table_ddl, read=dialect.value)
+                cols = [cd.name for cd in ddl_ast.find_all(sqlglot.exp.ColumnDef)]
+                helpers = [c for c in cols if c.startswith(("__mv_cnt_", "__mv_sum_"))]
+                self.assertGreaterEqual(len(helpers), 4)
+                for col in helpers:
+                    limit = 63 if dialect == Dialect.POSTGRES else 64
+                    self.assertLessEqual(len(col.encode("utf-8")), limit, f"{col!r} exceeds {limit} bytes")
+                self.assertEqual(len({c[:63] for c in helpers}), len(helpers))
+
+    def test_offline_long_hidden_group_keys_produce_distinct_bounded_columns(self) -> None:
+        k1 = "k_" + "x" * 57 + "_1"
+        k2 = "k_" + "x" * 57 + "_2"
+        schema = f"CREATE TABLE t (id INT PRIMARY KEY, {k1} INT, {k2} INT, v INT);"
+        view = f"CREATE VIEW mv_grp61 AS SELECT SUM(v) AS s FROM t GROUP BY {k1}, {k2};"
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL):
+            with self.subTest(dialect=dialect.value):
+                plan = generate_materialized_view(schema, view, dialect=dialect, ignore_limitations=True)
+                ddl_ast = sqlglot.parse_one(plan.backing_table_ddl, read=dialect.value)
+                cols = [cd.name for cd in ddl_ast.find_all(sqlglot.exp.ColumnDef)]
+                grp = [c for c in cols if c.startswith("__mv_grp_")]
+                self.assertEqual(len(grp), 2, cols)
+                limit = 63 if dialect == Dialect.POSTGRES else 64
+                for col in grp:
+                    self.assertLessEqual(len(col.encode("utf-8")), limit, f"{col!r} exceeds {limit} bytes")
+                self.assertEqual(len({c[:63] for c in grp}), 2, grp)
+
+    def test_offline_helper_col_preserves_63_byte_pg_and_avoids_bounded_verbatim_pk_collision(self) -> None:
+        import hashlib
+
+        # 1) A 63-byte PG helper name (__mv_cnt_ [9] + 52-char alias + _1 [2] = 63 bytes) stays verbatim.
+        a52 = "a" * 52
+        plan52 = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT);",
+            f"CREATE VIEW mv_avg52 AS SELECT g, AVG(v) AS {a52} FROM t GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+            ignore_limitations=True,
+        )
+        ddl52 = sqlglot.parse_one(plan52.backing_table_ddl, read="postgres")
+        cols52 = [cd.name for cd in ddl52.find_all(sqlglot.exp.ColumnDef)]
+        self.assertIn(f"__mv_cnt_{a52}_1", cols52)
+        self.assertIn(f"__mv_sum_{a52}_2", cols52)
+
+        # 2) A bounded hidden PK name cannot collide with another key's verbatim hidden name.
+        p = "x" * 61
+        h = hashlib.sha1(p.encode("utf-8")).hexdigest()[:8]
+        q = "x" * 46 + "_" + h  # len("__mv_pk_" + q) == 63 on PG
+        schema = f"CREATE TABLE tp ({p} INT NOT NULL, {q} INT NOT NULL, val INT, PRIMARY KEY ({p}, {q}));"
+        view = "CREATE VIEW mv_pk AS SELECT val FROM tp;"
+        for dialect in (Dialect.POSTGRES, Dialect.SQLITE):
+            with self.subTest(dialect=dialect.value):
+                plan = generate_materialized_view(schema, view, dialect=dialect, ignore_limitations=True)
+                ddl = sqlglot.parse_one(plan.backing_table_ddl, read=dialect.value)
+                cols = [cd.name for cd in ddl.find_all(sqlglot.exp.ColumnDef)]
+                self.assertEqual(len(cols), len({c.lower() for c in cols}), cols)
+                self.assertIn(f"__mv_pk_{q}", cols)
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_long_avg_aliases_register_and_maintain_exact(self) -> None:
+        pg = _Pg()
+        a1 = "a_" + "x" * 57 + "_1"
+        a2 = "a_" + "x" * 57 + "_2"
+        k1 = "k_" + "x" * 57 + "_1"
+        k2 = "k_" + "x" * 57 + "_2"
+        try:
+            conn = pg.connect(path="mv_env")
+            _run(conn, "CREATE TABLE t_avg (id INT PRIMARY KEY, g INT, v1 INT, v2 INT)")
+            _run(conn, "CREATE TABLE d_avg (id INT PRIMARY KEY, g INT, k INT)")
+            _run(conn, "INSERT INTO t_avg VALUES (1, 1, 10, 20), (2, 1, 30, 40), (3, 2, 5, 15)")
+            _run(conn, "INSERT INTO d_avg VALUES (1, 1, 100), (2, 2, 200)")
+            _run(conn, f"CREATE TABLE t_grp (id INT PRIMARY KEY, {k1} INT, {k2} INT, v INT)")
+            _run(conn, "INSERT INTO t_grp VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 1, 1, 30)")
+            conn.commit()
+
+            views = {
+                "single": f"SELECT g, AVG(v1) AS {a1}, AVG(v2) AS {a2} FROM t_avg GROUP BY g",
+                "join": f"SELECT d_avg.k, AVG(t_avg.v1) AS {a1}, AVG(t_avg.v2) AS {a2} FROM t_avg JOIN d_avg ON d_avg.g = t_avg.g GROUP BY d_avg.k",
+                # Unselected long group keys become hidden __mv_grp_ columns.
+                "hidden_grp": f"SELECT SUM(v) AS s FROM t_grp GROUP BY {k1}, {k2}",
+            }
+            for name, body in views.items():
+                _run(conn, f"CREATE VIEW live_{name} AS {body}")
+                conn.commit()
+                pg.register(conn, f"mv_{name}", body)
+
+            def check(step: str) -> None:
+                for name in views:
+                    got = _run(conn, f"SELECT * FROM mv_{name}")
+                    want = _run(conn, f"SELECT * FROM live_{name}")
+                    self.assertEqual(_bag(got), _bag(want), f"{name} after {step}")
+
+            check("populate")
+            _run(conn, "INSERT INTO t_avg VALUES (4, 1, 50, NULL), (5, 2, 25, 35)")
+            _run(conn, "INSERT INTO t_grp VALUES (4, 2, 1, 5), (5, 1, 2, 7)")
+            conn.commit()
+            check("insert")
+            _run(conn, "UPDATE t_avg SET v1 = 100, v2 = 200 WHERE id = 1")
+            _run(conn, f"UPDATE t_grp SET {k2} = 3, v = 11 WHERE id = 1")
+            conn.commit()
+            check("update")
+            _run(conn, "DELETE FROM t_avg WHERE id = 2")
+            _run(conn, "DELETE FROM t_grp WHERE id = 2")
+            conn.commit()
+            check("delete")
+            _run(conn, "INSERT INTO t_avg VALUES (6, 2, 999, 999)")
+            _run(conn, "INSERT INTO t_grp VALUES (6, 9, 9, 999)")
+            conn.rollback()
+            check("rollback")
+        finally:
+            pg.close()

@@ -4717,6 +4717,36 @@ MUTANTS = (
         replacement="        if True:\n            try:",
         target_test="test_engine_dependencies.PostgresEvidenceContractTests.test_a_failing_query_propagates_and_the_session_path_is_put_back_only_where_nothing_else_does",
     ),
+    Mutant(
+        name="pg-long-avg-cnt-helper-unbounded",
+        source_path="matview/maintenance/single.py",
+        original='                        cnt_col = self._bound_helper_col("__mv_cnt_", safe_id, f"_{aux_idx}")',
+        replacement='                        cnt_col = f"__mv_cnt_{safe_id}_{aux_idx}"',
+        target_test=(
+            "test_generated_code_environment.TestLongAggregateHelperColumnNames."
+            "test_offline_long_avg_aliases_produce_distinct_bounded_helper_columns"
+        ),
+    ),
+    Mutant(
+        name="pg-long-avg-sum-helper-unbounded",
+        source_path="matview/maintenance/single.py",
+        original='                    sum_col = self._bound_helper_col("__mv_sum_", safe_id, f"_{aux_idx}")',
+        replacement='                    sum_col = f"__mv_sum_{safe_id}_{aux_idx}"',
+        target_test=(
+            "test_generated_code_environment.TestLongAggregateHelperColumnNames."
+            "test_offline_long_avg_aliases_produce_distinct_bounded_helper_columns"
+        ),
+    ),
+    Mutant(
+        name="pg-long-hidden-group-key-unbounded",
+        source_path="matview/dialects/base.py",
+        original='            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))',
+        replacement='            return f"__mv_grp_{_unquote_ident(g_expr, dialect=self.dialect)}"',
+        target_test=(
+            "test_generated_code_environment.TestLongAggregateHelperColumnNames."
+            "test_offline_long_hidden_group_keys_produce_distinct_bounded_columns"
+        ),
+    ),
 )
 
 

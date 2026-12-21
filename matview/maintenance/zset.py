@@ -1256,6 +1256,7 @@ class Tier1ZSetMixin(MixinHost):
         hidden_pk_defs: List[Tuple[str, str, str]] = []
         used_user_aliases: Set[str] = set()
 
+        matched_aliases: List[Optional[str]] = []
         for c_def in pk_defs:
             c_low = c_def.name.lower()
             matched_alias: Optional[str] = None
@@ -1284,10 +1285,39 @@ class Tier1ZSetMixin(MixinHost):
                     matched_alias = it.alias
                     used_user_aliases.add(it.alias.lower())
                     break
+            matched_aliases.append(matched_alias)
+
+        verbatim_hidden_lower: Set[str] = set()
+        for c_def, matched_alias in zip(pk_defs, matched_aliases):
+            if matched_alias is None:
+                safe_id = _sanitize_ident(c_def.name)
+                raw_hid = f"__mv_pk_{safe_id}"
+                if self._bound_helper_col("__mv_pk_", safe_id) == raw_hid:
+                    verbatim_hidden_lower.add(raw_hid.lower())
+
+        allocated_lower: Set[str] = {it.alias.lower() for it in self.view.select_items}
+        for c_def, matched_alias in zip(pk_defs, matched_aliases):
             if matched_alias is not None:
                 mv_pk_cols.append(matched_alias)
             else:
-                hid_col = f"__mv_pk_{_sanitize_ident(c_def.name)}"
+                safe_id = _sanitize_ident(c_def.name)
+                raw_hid = f"__mv_pk_{safe_id}"
+                hid_col = self._bound_helper_col("__mv_pk_", safe_id)
+                is_truncated = hid_col != raw_hid
+                if hid_col.lower() in allocated_lower or (
+                    is_truncated and hid_col.lower() in verbatim_hidden_lower
+                ):
+                    n = 1
+                    while True:
+                        cand = self._bound_helper_col("__mv_pk_", safe_id, f"_{n}")
+                        if (
+                            cand.lower() not in allocated_lower
+                            and cand.lower() not in verbatim_hidden_lower
+                        ):
+                            hid_col = cand
+                            break
+                        n += 1
+                allocated_lower.add(hid_col.lower())
                 dt = self._normalize_dialect_type(c_def.data_type)
                 if self.dialect == Dialect.MYSQL and dt.upper() == "TEXT":
                     dt = "VARCHAR(255)"
