@@ -2236,7 +2236,11 @@ MUTANTS = (
     Mutant(
         name="tier2-source-full-refresh-diagnostic-omitted",
         source_path="matview/planner.py",
-        original='        full_refresh_tables = tuple(getattr(self, "_tier2_full_refresh_tables", ()))',
+        original=(
+            "        full_refresh_tables = tuple(\n"
+            '            t for t in getattr(self, "_tier2_full_refresh_tables", ()) if t.lower() not in excl\n'
+            "        )"
+        ),
         replacement="        full_refresh_tables = ()",
         target_test=(
             "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
