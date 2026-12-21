@@ -531,7 +531,9 @@ class Tier1UnionAllAggMixin(MixinHost):
             sg_d = _sqlglot_dialect(self.dialect)
 
             def _strip_alias_qual(frag: str, alias: str) -> str:
-                toks = _tokenize_sql(frag, read=sg_d)
+                # Wrap in parens so SQLite does not tokenize a leading
+                # ``REPLACE(...)`` expression as a top-level command.
+                toks = _tokenize_sql(f"({frag})", read=sg_d)[1:-1]
                 alias_low = alias.lower()
                 parts: List[str] = []
                 cursor = 0
@@ -545,8 +547,8 @@ class Tier1UnionAllAggMixin(MixinHost):
                         and toks[idx + 1].token_type == SQLGlotTokenType.DOT
                         and (idx == 0 or toks[idx - 1].token_type != SQLGlotTokenType.DOT)
                     ):
-                        parts.append(frag[cursor : toks[idx].start])
-                        cursor = toks[idx + 1].end + 1
+                        parts.append(frag[cursor : toks[idx].start - 1])
+                        cursor = toks[idx + 1].end
                         idx += 2
                     else:
                         idx += 1

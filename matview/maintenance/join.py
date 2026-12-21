@@ -50,7 +50,7 @@ _JOIN_INTEGER_TYPE_HEADS = frozenset(
 
 def _is_join_integer_col_type(data_type: str, dialect: Dialect) -> bool:
     tt = parse_type_text(data_type, dialect)
-    if tt is None or not tt.plain_head or len(tt.head_words) != 1:
+    if tt is None or not tt.plain_head or not tt.head_words:
         return False
     if tt.head_words[0] not in _JOIN_INTEGER_TYPE_HEADS:
         return False
@@ -58,7 +58,8 @@ def _is_join_integer_col_type(data_type: str, dialect: Dialect) -> bool:
         return False
     if tt.params is not None and not (len(tt.params) == 1 and tt.param_int(0) is not None):
         return False
-    return tt.modifiers in ((), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL"))
+    tail = tuple(tt.head_words[1:]) + tuple(tt.modifiers)
+    return tail in ((), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL"))
 
 
 class Tier1JoinMixin(MixinHost):

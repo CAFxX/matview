@@ -661,16 +661,17 @@ class MaterializedViewPlan:
                     spans: List[Tuple[int, int, str]] = []
                     n_toks = len(toks)
                     for idx, tok in enumerate(toks):
-                        if tok.token_type in (SQLGlotTokenType.HEREDOC_STRING, SQLGlotTokenType.STRING):
-                            heredoc = text[tok.start : tok.end + 1]
-                            if len(heredoc) >= 4 and heredoc[0] == "$":
-                                tag_len = heredoc.find("$", 1) + 1
-                                if tag_len >= 2 and heredoc.endswith(heredoc[:tag_len]):
-                                    inner_start = tok.start + tag_len
-                                    inner_end = tok.end + 1 - tag_len
-                                    inner_rewritten = _rewrite_batch_tokens(text[inner_start:inner_end])
-                                    if inner_rewritten != text[inner_start:inner_end]:
-                                        spans.append((inner_start, inner_end, inner_rewritten))
+                        if tok.token_type == SQLGlotTokenType.HEREDOC_STRING:
+                            raw_len = (tok.end + 1) - tok.start
+                            tag_len = (raw_len - len(tok.text)) // 2
+                            if tag_len >= 2 and raw_len == len(tok.text) + 2 * tag_len:
+                                inner_start = tok.start + tag_len
+                                inner_end = tok.end + 1 - tag_len
+                                inner_rewritten = _rewrite_batch_tokens(tok.text)
+                                if inner_rewritten != tok.text:
+                                    spans.append((inner_start, inner_end, inner_rewritten))
+                            continue
+                        if tok.token_type == SQLGlotTokenType.STRING:
                             continue
                         if tok.token_type != SQLGlotTokenType.NUMBER or tok.text != old_b:
                             continue
