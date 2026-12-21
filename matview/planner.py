@@ -5590,7 +5590,7 @@ class PlannerMixin(MixinHost):
                 ),
                 details={"maintenance_strategy": strategy.value},
             ),
-        )
+        ) + self._tier2_source_table_full_refresh_diagnostics(strategy)
 
     def _tier2_source_table_full_refresh_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Announce any source table in a group-scoped (Tier 2) view whose

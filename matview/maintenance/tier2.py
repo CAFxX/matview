@@ -280,6 +280,11 @@ class Tier2Mixin(MixinHost):
                 if nested is not sub_select:
                     return None
 
+            alias_node = tbl.args.get("alias")
+            if isinstance(alias_node, sqlglot_exp.TableAlias) and alias_node.columns:
+                # Positional column-alias list (e.g. ``FROM b AS q(k, x)``) renames
+                # b's columns by position, so q.k is not necessarily b.k.
+                return None
             sub_aliases: Set[str] = {base_low}
             if tbl.alias:
                 sub_aliases.add(tbl.alias.lower())

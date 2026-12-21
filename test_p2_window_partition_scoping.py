@@ -2206,6 +2206,40 @@ class TestTier2SemiJoinGroupScoping(unittest.TestCase):
                 conn.exec_driver_sql("DROP TABLE IF EXISTS t2_sj_b")
             eng.dispose()
 
+    def test_semijoin_column_alias_list_and_having_subquery_diagnostic(self) -> None:
+        schema = (
+            "CREATE TABLE a (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT NULL);"
+            "CREATE TABLE b (x INT PRIMARY KEY, k INT NOT NULL);"
+            "CREATE TABLE c (id INT PRIMARY KEY, v INT NOT NULL);"
+        )
+        # 1) Positional column-alias list renames b's columns (q.k -> b.x), so
+        #    semi-join scoping must not scope b writes by b.k.
+        plan_col_alias = ms.generate_materialized_view(
+            schema,
+            "CREATE VIEW mv_ca AS SELECT a.k, COUNT(*) AS n FROM a "
+            "WHERE EXISTS (SELECT 1 FROM b AS q(k, x) WHERE q.k = a.k) GROUP BY a.k;",
+            dialect=ms.Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_col_alias.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        self.assertIn(
+            "TIER2_SOURCE_TABLE_FULL_REFRESH",
+            [d.code for d in plan_col_alias.strategy_diagnostics],
+        )
+
+        # 2) A view with both a non-scoped WHERE subquery on b and a HAVING
+        #    scalar subquery on c must announce both fallbacks.
+        plan_both = ms.generate_materialized_view(
+            schema,
+            "CREATE VIEW mv_hb AS SELECT a.k, COUNT(*) AS n FROM a "
+            "WHERE a.v > (SELECT COALESCE(MAX(b.k), 0) FROM b) "
+            "GROUP BY a.k HAVING COUNT(*) > (SELECT COALESCE(MAX(c.v), 0) FROM c);",
+            dialect=ms.Dialect.POSTGRES,
+        )
+        self.assertEqual(plan_both.strategy, ms.MaintenanceStrategy.GROUP_SCOPED_DELTA)
+        codes = {d.code for d in plan_both.strategy_diagnostics}
+        self.assertIn("HAVING_SUBQUERY_AGGREGATE_FALLBACK", codes)
+        self.assertIn("TIER2_SOURCE_TABLE_FULL_REFRESH", codes)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
