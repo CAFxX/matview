@@ -3134,8 +3134,39 @@ class TestLongAggregateHelperColumnNames(unittest.TestCase):
                 helpers = [c for c in cols if c.startswith(("__mv_cnt_", "__mv_sum_"))]
                 self.assertGreaterEqual(len(helpers), 4)
                 for col in helpers:
-                    self.assertLessEqual(len(col.encode("utf-8")), 62, f"{col!r} exceeds 62 bytes")
+                    limit = 63 if dialect == Dialect.POSTGRES else 64
+                    self.assertLessEqual(len(col.encode("utf-8")), limit, f"{col!r} exceeds {limit} bytes")
                 self.assertEqual(len({c[:63] for c in helpers}), len(helpers))
+
+    def test_offline_helper_col_preserves_63_byte_pg_and_avoids_bounded_verbatim_pk_collision(self) -> None:
+        import hashlib
+
+        # 1) A 63-byte PG helper name (__mv_cnt_ [9] + 52-char alias + _1 [2] = 63 bytes) stays verbatim.
+        a52 = "a" * 52
+        plan52 = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT);",
+            f"CREATE VIEW mv_avg52 AS SELECT g, AVG(v) AS {a52} FROM t GROUP BY g;",
+            dialect=Dialect.POSTGRES,
+            ignore_limitations=True,
+        )
+        ddl52 = sqlglot.parse_one(plan52.backing_table_ddl, read="postgres")
+        cols52 = [cd.name for cd in ddl52.find_all(sqlglot.exp.ColumnDef)]
+        self.assertIn(f"__mv_cnt_{a52}_1", cols52)
+        self.assertIn(f"__mv_sum_{a52}_2", cols52)
+
+        # 2) A bounded hidden PK name cannot collide with another key's verbatim hidden name.
+        p = "x" * 61
+        h = hashlib.sha1(p.encode("utf-8")).hexdigest()[:8]
+        q = "x" * 46 + "_" + h  # len("__mv_pk_" + q) == 63 on PG
+        schema = f"CREATE TABLE tp ({p} INT NOT NULL, {q} INT NOT NULL, val INT, PRIMARY KEY ({p}, {q}));"
+        view = "CREATE VIEW mv_pk AS SELECT val FROM tp;"
+        for dialect in (Dialect.POSTGRES, Dialect.SQLITE):
+            with self.subTest(dialect=dialect.value):
+                plan = generate_materialized_view(schema, view, dialect=dialect, ignore_limitations=True)
+                ddl = sqlglot.parse_one(plan.backing_table_ddl, read=dialect.value)
+                cols = [cd.name for cd in ddl.find_all(sqlglot.exp.ColumnDef)]
+                self.assertEqual(len(cols), len({c.lower() for c in cols}), cols)
+                self.assertIn(f"__mv_pk_{q}", cols)
 
     @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
     def test_native_pg_long_avg_aliases_register_and_maintain_exact(self) -> None:
