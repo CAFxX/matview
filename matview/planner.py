@@ -5573,6 +5573,15 @@ class PlannerMixin(MixinHost):
                 "; concurrent writers to the subquery's table deadlock (error 1213) and roll back "
                 "(about 45% of writes with 4 concurrent writers, measured on MySQL 8.4 and MariaDB 10.11)."
             )
+        having_subq_tables: Set[str] = set()
+        try:
+            having_ast = parse_sql_ast(f"SELECT 1 HAVING {having}", dialect=self.dialect)
+            for sub in having_ast.find_all(sqlglot_exp.Subquery):
+                for tbl in sub.find_all(sqlglot_exp.Table):
+                    if tbl.name:
+                        having_subq_tables.add(tbl.name.lower())
+        except Exception:
+            pass
         return routed + (
             Diagnostic(
                 code=HAVING_SUBQUERY_AGGREGATE_FALLBACK,
@@ -5590,15 +5599,25 @@ class PlannerMixin(MixinHost):
                 ),
                 details={"maintenance_strategy": strategy.value},
             ),
-        ) + self._tier2_source_table_full_refresh_diagnostics(strategy)
+        ) + self._tier2_source_table_full_refresh_diagnostics(
+            strategy, exclude_tables=having_subq_tables
+        )
 
-    def _tier2_source_table_full_refresh_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+    def _tier2_source_table_full_refresh_diagnostics(
+        self,
+        strategy: MaintenanceStrategy,
+        *,
+        exclude_tables: Optional[Set[str]] = None,
+    ) -> Tuple[Diagnostic, ...]:
         """Announce any source table in a group-scoped (Tier 2) view whose
         triggers fell back to full refresh because affected group keys cannot
         be derived from the changed row alone."""
         if strategy != MaintenanceStrategy.GROUP_SCOPED_DELTA:
             return ()
-        full_refresh_tables = tuple(getattr(self, "_tier2_full_refresh_tables", ()))
+        excl = exclude_tables or ()
+        full_refresh_tables = tuple(
+            t for t in getattr(self, "_tier2_full_refresh_tables", ()) if t.lower() not in excl
+        )
         if not full_refresh_tables:
             return ()
         tables_csv = ", ".join(full_refresh_tables)
