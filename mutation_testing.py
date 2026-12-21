@@ -4740,8 +4740,8 @@ MUTANTS = (
     Mutant(
         name="pg-long-hidden-group-key-unbounded",
         source_path="matview/dialects/base.py",
-        original='            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))',
-        replacement='            return f"__mv_grp_{_unquote_ident(g_expr, dialect=self.dialect)}"',
+        original='            return self._bound_helper_col("__mv_grp_", unq)',
+        replacement='            return f"__mv_grp_{unq}"',
         target_test=(
             "test_generated_code_environment.TestLongAggregateHelperColumnNames."
             "test_offline_long_hidden_group_keys_produce_distinct_bounded_columns"

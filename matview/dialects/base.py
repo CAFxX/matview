@@ -390,11 +390,12 @@ class DialectBaseMixin(MixinHost):
         ):
             return None
         type_tok = toks[1]
-        if not (type_tok.text.isascii() and type_tok.text.isalpha()):
+        type_words = type_tok.text.split()
+        if not (type_tok.text.isascii() and type_words and all(w.isalpha() for w in type_words)):
             return None
         raw_ident_sql = line_s[first.start : first.end + 1]
         name = first.text
-        base = type_tok.text.upper()
+        base = " ".join(w.upper() for w in type_words)
         rest = line_s[type_tok.end + 1 :]
         has_type_args = False
         tail_idx = 2
@@ -573,8 +574,14 @@ class DialectBaseMixin(MixinHost):
         for line in col_defs_sql:
             line_s = line.strip()
             parsed = self._sqlite_parse_col_def_line(line_s)
-            if parsed is None or parsed[1] not in by_name:
+            if parsed is None:
+                toks = _tokenize_sql(line_s, read="sqlite")
+                if toks and toks[0].text in by_name:
+                    reasons.append(line_s)
                 out.append(line)  # PRIMARY KEY (...) and other table constraints
+                continue
+            if parsed[1] not in by_name:
+                out.append(line)
                 continue
             raw_ident_sql, name, base, has_type_args, rest, _tail_toks = parsed
             low = name.lower()
@@ -7602,9 +7609,10 @@ class DialectBaseMixin(MixinHost):
         # Bounded like the other helper columns: two long group keys sharing a
         # 54-byte prefix would otherwise collide after the engine truncates them.
         if self._is_simple_col_ref(g_expr):
-            if len(_split_top_level(g_expr.strip(), ".", dialect=self.dialect)) > 1:
+            unq = _unquote_ident(g_expr, dialect=self.dialect)
+            if len(_split_top_level(g_expr.strip(), ".", dialect=self.dialect)) > 1 or "." in unq:
                 return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
-            return self._bound_helper_col("__mv_grp_", _unquote_ident(g_expr, dialect=self.dialect))
+            return self._bound_helper_col("__mv_grp_", unq)
         return self._bound_helper_col("__mv_grp_", _sanitize_ident(g_expr))
 
     def _has_nullable_group_col(self) -> bool:
