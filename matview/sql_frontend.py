@@ -496,6 +496,25 @@ _STATEMENT_ONLY_NODES = (
 )
 
 
+def _starts_with_statement_keyword(sql: str, sg_d: str) -> bool:
+    """Whether the first token of ``sql`` starts a statement in dialect ``sg_d``.
+
+    Only such fragments (MySQL's ``start + 1`` reads as ``START TRANSACTION``)
+    may be re-read in expression position after a ``ParseError``; any other
+    unparsable text stays an error, because ``SELECT <text>`` is lenient and
+    would accept garbage such as ``, a`` or ``AS x`` as a different expression.
+    """
+    dialect = sqlglot.Dialect.get_or_raise(sg_d)
+    try:
+        tokens = dialect.tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return False
+    if not tokens:
+        return False
+    first = tokens[0].token_type
+    return first in dialect.parser_class.STATEMENT_PARSERS or first in dialect.tokenizer_class.COMMANDS
+
+
 def _parse_as_select_expr(sql: str, sg_d: str) -> Optional[sqlglot_exp.Expr]:
     """Re-parse a standalone SQL expression fragment in ``SELECT`` item position.
 
@@ -543,9 +562,9 @@ def parse_sql_ast(
     try:
         ast = sqlglot.parse_one(sql, read=sg_d)
     except sqlglot.errors.ParseError:
-        if not allow_command:
+        if not allow_command and _starts_with_statement_keyword(sql, sg_d):
             expr = _parse_as_select_expr(sql, sg_d)
-            if expr is not None:
+            if expr is not None and not isinstance(expr, (sqlglot_exp.Alias, sqlglot_exp.Aliases)):
                 return expr
         raise
     if not allow_command:

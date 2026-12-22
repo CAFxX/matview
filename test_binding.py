@@ -1510,6 +1510,81 @@ class StatementKeywordColumnTests(unittest.TestCase):
         with self.assertRaises(UnsupportedMaterializedViewError):
             parse_sql_ast("CREATE MAGIC FOO", dialect=Dialect.MYSQL)
 
+    def test_parse_error_fallback_is_limited_to_statement_keyword_fragments(self) -> None:
+        """Only text whose first token starts a statement is re-read as ``SELECT <text>``
+        after a ``ParseError``; other unparsable text stays an error instead of being
+        read as a different expression (``, a`` is not ``a``)."""
+        import sqlglot.errors
+        from sqlglot import exp as sg_exp
+        from matview.sql_frontend import parse_sql_ast
+
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL, Dialect.POSTGRES):
+            for garbage in (", a", "AS x", "as + 1", "as(a, b)", " INT NOT NULL, "):
+                with self.subTest(dialect=dialect.name, sql=garbage):
+                    with self.assertRaises(sqlglot.errors.ParseError):
+                        parse_sql_ast(garbage, dialect=dialect)
+            for word in ("begin", "commit", "rollback", "analyze", "set", "start"):
+                with self.subTest(dialect=dialect.name, sql=word):
+                    node = parse_sql_ast(word, dialect=dialect)
+                    self.assertIsInstance(node, sg_exp.Column)
+                    self.assertEqual(node.name.lower(), word)
+        # `start(a)` reads as `start AS (a)` inside SELECT: an alias is never a fragment.
+        with self.assertRaises(sqlglot.errors.ParseError):
+            parse_sql_ast("start(a)", dialect=Dialect.MYSQL)
+        # Two items or a clause after a statement keyword are not one expression: never
+        # read as the first item (``start, a`` stays the ``START TRANSACTION`` statement
+        # sqlglot reads, as on master).
+        for text in ("start, a", "start + 1 FROM t"):
+            with self.subTest(sql=text):
+                try:
+                    node = parse_sql_ast(text, dialect=Dialect.MYSQL)
+                except (sqlglot.errors.ParseError, UnsupportedMaterializedViewError):
+                    continue
+                self.assertNotIsInstance(node, (sg_exp.Column, sg_exp.Add))
+        # A ParseError fallback must not run for schema DDL scans.
+        with self.assertRaises(sqlglot.errors.ParseError):
+            parse_sql_ast("start + 1", dialect=Dialect.MYSQL, allow_command=True)
+
+    def test_sqlite_nocase_statement_keyword_group_key_matches_live_view(self) -> None:
+        """A NOCASE column named like a statement keyword is a TEXT/NOCASE group key, as
+        any other column; master classified ``end`` as BINARY and showed a group spelling
+        no remaining row had after an UPDATE."""
+        from matview.key_collation import KeyKind, classify_sqlite_key
+        from matview.logical_ir import ColumnDef
+
+        for word in ("end", "begin", "analyze", "commit", "rollback"):
+            col = ColumnDef(name=word, data_type="TEXT COLLATE NOCASE")
+            kc = classify_sqlite_key(f'"{word}"' if word == "end" else word, lambda c, col=col: col)
+            with self.subTest(key=word):
+                self.assertEqual((kc.kind, kc.collation), (KeyKind.TEXT, "NOCASE"), kc)
+
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            conn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, "end" TEXT COLLATE NOCASE, v INTEGER) STRICT')
+            conn.execute("INSERT INTO t VALUES (1, 'A', 1), (2, 'a', 2), (3, 'b', 3)")
+            sel = 'SELECT "end", COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY "end"'
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {sel}")
+            conn.execute(f"CREATE VIEW live AS {sel}")
+
+            def check(step: str) -> None:
+                mv = conn.execute("SELECT * FROM mv ORDER BY 1, 2, 3").fetchall()
+                live = conn.execute("SELECT * FROM live ORDER BY 1, 2, 3").fetchall()
+                self.assertEqual(mv, live, step)
+
+            check("initial")
+            conn.execute("UPDATE t SET \"end\" = 'c' WHERE id = 1")
+            check("update")
+            conn.execute("INSERT INTO t VALUES (4, 'C', 4)")
+            check("insert")
+            conn.execute("DELETE FROM t WHERE id = 2")
+            check("delete")
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO t VALUES (5, 'B', 5)")
+            conn.execute("ROLLBACK")
+            check("rollback")
+        finally:
+            conn.close()
+
     @unittest.skipUnless(
         os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"),
         "POSTGRES_DSN or MYSQL_DSN not set",
