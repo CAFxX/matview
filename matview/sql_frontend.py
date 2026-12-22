@@ -1128,7 +1128,7 @@ _CLAUSE_COUNT_STARTS = frozenset({
 })
 
 
-def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
+def _starts_trailing_clause(tokens: Sequence[Any], index: int, open_limits: Sequence[bool]) -> bool:
     """Whether the WINDOW, OFFSET or FETCH token ``tokens[index]`` starts the clause it names, not a column name.
 
     The decision is made by what follows the keyword and, for OFFSET, by the LIMIT of its own SELECT, never by
@@ -1136,8 +1136,9 @@ def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
     after any operator): a clause needs its own shape, a name is anything else.
 
     - `WINDOW name AS (`;
-    - `OFFSET` after a LIMIT of the same SELECT (any count expression may follow: `OFFSET -1`, `OFFSET '1'`,
-      `OFFSET abs(1)`), or, without a LIMIT, followed by a number, `(` or a parameter (`OFFSET 1 ROWS`);
+    - `OFFSET` after a LIMIT of the same SELECT (``open_limits[index]``, see `_open_limit_flags`; any count
+      expression may follow: `OFFSET -1`, `OFFSET '1'`, `OFFSET abs(1)`), or, without a LIMIT, followed by a
+      number, `(` or a parameter (`OFFSET 1 ROWS`);
     - `FETCH {FIRST | NEXT}` and a count, `ROW` or `ROWS`.
     """
     token_type = tokens[index].token_type
@@ -1154,30 +1155,37 @@ def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
         )
     if token_type != SQLGlotTokenType.OFFSET:
         return False
-    return after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)
+    return after[0] in _CLAUSE_COUNT_STARTS or open_limits[index]
 
 
-def _follows_limit(tokens: Sequence[Any], index: int) -> bool:
-    """Whether a LIMIT clause is open before ``tokens[index]``: found going back at the same parenthesis depth,
-    within the statement that holds the token (a LIMIT ends its SELECT, so nothing at that depth follows it). `LIMIT 1 OFFSET <count>` takes any expression as the
-    count, so no token that follows decides; a column named `offset` cannot follow a LIMIT of its own SELECT."""
-    depth = 0
-    for at in range(index - 1, -1, -1):
-        token_type = tokens[at].token_type
-        if token_type == SQLGlotTokenType.R_PAREN:
-            depth += 1
-        elif token_type == SQLGlotTokenType.L_PAREN:
-            if depth == 0:
-                return False
-            depth -= 1
-        elif depth == 0 and token_type == SQLGlotTokenType.SEMICOLON:
-            return False
-        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:
-            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT
-    return False
+def _open_limit_flags(tokens: Sequence[Any]) -> List[bool]:
+    """For each token, whether a LIMIT clause is open before it: one at the same parenthesis depth, in the same
+    statement (a LIMIT ends its SELECT, so nothing at that depth follows it but its own count and OFFSET).
+
+    `LIMIT 1 OFFSET <count>` takes any expression as the count, so no token that follows decides; a column named
+    `offset` cannot follow a LIMIT of its own SELECT. One forward pass keeps the state of each open parenthesis
+    on a stack, so the whole text costs O(tokens) however many keywords it holds. A parenthesis that was
+    closed hides the LIMITs inside it, and one that was never opened hides everything before it.
+    """
+    flags: List[bool] = []
+    open_limit = False
+    enclosing: List[bool] = []
+    for at, token in enumerate(tokens):
+        flags.append(open_limit)
+        token_type = token.token_type
+        if token_type == SQLGlotTokenType.L_PAREN:
+            enclosing.append(open_limit)
+            open_limit = False
+        elif token_type == SQLGlotTokenType.R_PAREN:
+            open_limit = enclosing.pop() if enclosing else False
+        elif token_type == SQLGlotTokenType.SEMICOLON:
+            open_limit = False
+        elif token_type == SQLGlotTokenType.LIMIT and (at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT):
+            open_limit = True
+    return flags
 
 
-def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect) -> bool:
+def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect, open_limits: Sequence[bool]) -> bool:
     """Whether the clause-or-name keyword token ``tokens[index]`` is a column name in ``dialect``.
 
     SQLite has no FETCH clause, so there `fetch` is always a name; elsewhere, as for `offset` and `window`
@@ -1191,7 +1199,7 @@ def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect) -> b
         return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)
     if tokens[index].token_type == SQLGlotTokenType.FETCH and dialect == Dialect.SQLITE:
         return True
-    return not _starts_trailing_clause(tokens, index)
+    return not _starts_trailing_clause(tokens, index, open_limits)
 
 
 # The quote that makes a keyword a plain name for sqlglot's parser, which would otherwise read `GROUP BY window`
@@ -1216,6 +1224,8 @@ def _strip_sql_comments(
         return ""
     out: List[str] = []
     cursor = 0
+    quote = _KEYWORD_NAME_QUOTES.get(dialect)
+    open_limits = _open_limit_flags(toks) if quote else []
     for index, tok in enumerate(toks):
         if tok.start > cursor:
             gap = sql[cursor:tok.start]
@@ -1224,8 +1234,7 @@ def _strip_sql_comments(
             else:
                 out.append(gap)
         text = sql[tok.start : tok.end + 1]
-        quote = _KEYWORD_NAME_QUOTES.get(dialect)
-        if quote and _keyword_is_a_name(toks, index, dialect):
+        if quote and _keyword_is_a_name(toks, index, dialect, open_limits):
             name = text.lower() if dialect == Dialect.POSTGRES else text
             out.append(f"{quote}{name}{quote}")
         else:

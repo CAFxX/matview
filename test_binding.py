@@ -1875,13 +1875,13 @@ class WindowKeywordClauseTests(unittest.TestCase):
     def test_a_keyword_starts_its_clause_only_with_the_clause_shape(self) -> None:
         """The predicate on token lists, at the boundaries a whole view does not reach: input that ends inside
         the shape, a sign without a LIMIT count before it, and a token that is none of the three keywords."""
-        from matview.sql_frontend import _starts_trailing_clause, _tokenize_sql
+        from matview.sql_frontend import _open_limit_flags, _starts_trailing_clause, _tokenize_sql
 
         def starts(fragment: str, read: str = "postgres") -> bool:
             # The prefix keeps FETCH off the start of the text, where sqlglot reads the whole text as a command.
             tokens = _tokenize_sql(f"x {fragment}", read=read)
             keyword = max(i for i, t in enumerate(tokens) if t.token_type.name in ("WINDOW", "OFFSET", "FETCH", "LIMIT"))
-            return _starts_trailing_clause(tokens, keyword)
+            return _starts_trailing_clause(tokens, keyword, _open_limit_flags(tokens))
 
         for clause in (
             "WINDOW w AS (x)", "OFFSET 1", "OFFSET (1)", "OFFSET ?", "OFFSET $1",
@@ -1907,16 +1907,20 @@ class WindowKeywordClauseTests(unittest.TestCase):
         self.assertFalse(starts("OFFSET DIV (1)", read="mysql"))
         # No token before the keyword: the sign has no LIMIT count to follow.
         tokens = _tokenize_sql("OFFSET -1)", read="postgres")
-        self.assertFalse(_starts_trailing_clause(tokens, 0))
+        self.assertFalse(_starts_trailing_clause(tokens, 0, _open_limit_flags(tokens)))
         # A LIMIT that opens the text has no token before it to be a dot.
         tokens = _tokenize_sql("LIMIT OFFSET .", read="postgres")
-        self.assertTrue(_starts_trailing_clause(tokens, 1))
+        self.assertTrue(_starts_trailing_clause(tokens, 1, _open_limit_flags(tokens)))
 
     def test_names_are_quoted_for_the_engine_and_clauses_are_left_alone(self) -> None:
         """The text the parser reads: a keyword that is a name gets the engine's identifier quote (MySQL reads a
         double-quoted word as a string), a clause keyword stays as written. PostgreSQL quotes only a keyword that
         follows AS or a dot."""
-        from matview.sql_frontend import _keyword_is_a_name, _strip_sql_comments, _tokenize_sql
+        from matview.sql_frontend import _keyword_is_a_name, _open_limit_flags, _strip_sql_comments, _tokenize_sql
+
+        def is_name(text: str, index: int, dialect: Dialect, read: str) -> bool:
+            tokens = _tokenize_sql(text, read=read)
+            return _keyword_is_a_name(tokens, index, dialect, _open_limit_flags(tokens))
 
         name_text = "SELECT id, g window, offset, t.fetch FROM t WHERE offset > 1 GROUP BY window"
         clause_text = "SELECT id FROM t WINDOW w AS (ORDER BY id) ORDER BY id LIMIT 2 OFFSET 1"
@@ -1939,16 +1943,16 @@ class WindowKeywordClauseTests(unittest.TestCase):
 
         # SQLite has no FETCH clause: even the shape of one is a name there.
         fetch_clause = "x FETCH FIRST 1 ROWS ONLY"
-        for dialect, read, is_name in ((Dialect.SQLITE, "sqlite", True), (Dialect.MYSQL, "mysql", False)):
+        for dialect, read, expected in ((Dialect.SQLITE, "sqlite", True), (Dialect.MYSQL, "mysql", False)):
             with self.subTest(dialect=dialect.name):
-                self.assertEqual(_keyword_is_a_name(_tokenize_sql(fetch_clause, read=read), 1, dialect), is_name)
+                self.assertEqual(is_name(fetch_clause, 1, dialect, read), expected)
         # Only the three keywords can be names: any other token is not.
-        self.assertFalse(_keyword_is_a_name(_tokenize_sql("x LIMIT 1", read="mysql"), 1, Dialect.MYSQL))
+        self.assertFalse(is_name("x LIMIT 1", 1, Dialect.MYSQL, "mysql"))
         # PostgreSQL: a keyword that opens the text has no AS or dot before it.
-        self.assertFalse(_keyword_is_a_name(_tokenize_sql("OFFSET AS", read="postgres"), 0, Dialect.POSTGRES))
+        self.assertFalse(is_name("OFFSET AS", 0, Dialect.POSTGRES, "postgres"))
         # ... and a closing parenthesis before it is not a name position either: it ends an expression, the
         # keyword that follows starts a clause (PostgreSQL `WHERE g IN (1, 2) WINDOW w AS (...)`).
-        self.assertFalse(_keyword_is_a_name(_tokenize_sql("x IN (1) WINDOW w AS (ORDER BY id)", read="postgres"), 5, Dialect.POSTGRES))
+        self.assertFalse(is_name("x IN (1) WINDOW w AS (ORDER BY id)", 5, Dialect.POSTGRES, "postgres"))
 
     def test_a_window_clause_after_a_closing_parenthesis_ends_the_where(self) -> None:
         """`)` is no name position: the WINDOW after `IN (1, 2)` is the clause on every engine."""
@@ -1960,6 +1964,74 @@ class WindowKeywordClauseTests(unittest.TestCase):
                 vs = parse_view_definition(sql, known_tables={"t"}, dialect=dialect)
                 self.assertEqual(vs.where_clause, "g IN (1, 2)")
                 self.assertEqual([it.alias.lower() for it in vs.select_items], ["id", "r"])
+
+    def test_open_limit_flags_follow_the_backward_definition(self) -> None:
+        """The one-pass flags equal the definition they replace: going back from a token at its own parenthesis
+        depth and statement, a LIMIT that is not a qualified name (`t.limit` is skipped) opens it. Random token streams over the
+        tokens that matter (LIMIT, qualifier dot, parentheses, `;`, a filler word)."""
+        import random
+
+        from matview.sql_frontend import _open_limit_flags, _tokenize_sql
+
+        def backward(tokens: Sequence[Any], index: int) -> bool:
+            depth = 0
+            for at in range(index - 1, -1, -1):
+                name = tokens[at].token_type.name
+                if name == "R_PAREN":
+                    depth += 1
+                elif name == "L_PAREN":
+                    if depth == 0:
+                        return False
+                    depth -= 1
+                elif depth == 0 and name == "SEMICOLON":
+                    return False
+                elif depth == 0 and name == "LIMIT" and (at == 0 or tokens[at - 1].token_type.name != "DOT"):
+                    return True
+            return False
+
+        rng = random.Random(2202)
+        pieces = ("LIMIT", "LIMIT", ".", "(", ")", "(", ")", ";", "x", "1")
+        for _ in range(400):
+            text = " ".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+            tokens = _tokenize_sql(text, read="postgres")
+            with self.subTest(text=text):
+                self.assertEqual(_open_limit_flags(tokens), [backward(tokens, i) for i in range(len(tokens))])
+
+    def test_quoting_the_names_reads_each_token_a_bounded_number_of_times(self) -> None:
+        """Many `offset` names in one text cost time linear in its tokens, not quadratic (a regression test
+        by token reads, not by wall clock): 1,600 uses read each token as often as 100 do."""
+        from unittest import mock
+
+        from matview import sql_frontend
+        from matview.sql_frontend import _strip_sql_comments, _tokenize_sql
+
+        class CountingTokens(list):  # type: ignore[type-arg]
+            reads = 0
+
+            def __getitem__(self, key: Any) -> Any:
+                type(self).reads += 1
+                return super().__getitem__(key)
+
+            def __iter__(self) -> Any:
+                for token in super().__iter__():
+                    type(self).reads += 1
+                    yield token
+
+        def reads_per_token(uses: int, dialect: Dialect, read: str) -> float:
+            sql = "SELECT " + ", ".join(f"offset - {i} AS c{i}" for i in range(uses)) + " FROM t LIMIT 1"
+            CountingTokens.reads = 0
+            with mock.patch.object(
+                sql_frontend, "_tokenize_sql", side_effect=lambda text, read: CountingTokens(_tokenize_sql(text, read=read))
+            ):
+                text = _strip_sql_comments(sql, dialect)
+            self.assertEqual(text.count("offset"), uses)
+            return CountingTokens.reads / len(_tokenize_sql(sql, read=read))
+
+        for dialect, read in ((Dialect.SQLITE, "sqlite"), (Dialect.MYSQL, "mysql")):
+            with self.subTest(dialect=dialect.name):
+                small, large = reads_per_token(100, dialect, read), reads_per_token(1600, dialect, read)
+                self.assertLess(large, 20)
+                self.assertLess(large, small * 1.5)
 
     def test_postgres_keyword_after_as_or_a_dot_is_a_name(self) -> None:
         from matview.sql_frontend import parse_view_definition
