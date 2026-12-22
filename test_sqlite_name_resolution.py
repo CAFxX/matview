@@ -58,6 +58,24 @@ KEYWORD_VIEWS = [
     "SELECT id, g window FROM t",
     "SELECT id FROM t WHERE true",
     "SELECT id FROM t WHERE false",
+    # An alias that is a keyword, with more columns after it, and a keyword in operators sqlglot reads only as
+    # an operand-start (the keyword is judged by what follows it, so none of these loses a column or a filter).
+    "SELECT id, g window, g + 1 x FROM t",
+    "SELECT id, g offset, g + 1 x FROM t",
+    "SELECT id, g + 1 offset, g + 2 x FROM t",
+    "SELECT id, g + 1 window, g + 2 x FROM t",
+    "SELECT id, offset x, window y FROM t",
+    "SELECT id FROM t WHERE g & window > 0",
+    "SELECT id FROM t WHERE window & 8 = 8",
+    "SELECT id FROM t WHERE g | offset > 8",
+    "SELECT id FROM t WHERE offset | 1 > 8",
+    "SELECT id FROM t WHERE offset || 'x' = '7x'",
+    "SELECT id FROM t WHERE offset IS NOT g",
+    "SELECT id FROM t WHERE g IS offset",
+    "SELECT id FROM t WHERE window - 1 > 7",
+    "SELECT id FROM t WHERE g < offset AND window > 7 OR fetch IS NULL",
+    "SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g HAVING MAX(g) < MAX(offset)",
+    "SELECT id, offset FROM t ORDER BY window, id LIMIT 3 OFFSET 0",
 ]
 
 # SQLite has no FETCH clause: an unquoted `fetch` is always a column name (sqlglot reads a clause).
