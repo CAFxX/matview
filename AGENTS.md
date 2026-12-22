@@ -95,6 +95,25 @@ A fresh read-only hunter agent (Opus, effort high) runs periodically (each miles
 2. **Inefficiency:** a view whose maintenance does more work than a handcrafted optimal set of triggers would: measured per-statement cost (statements, rows written, locks, full refreshes where an algebraic or key-scoped delta is exact) against a hand-written optimal trigger set for the same view, with the ratio and the shape of the cheaper strategy. The project goal is to support all views, each as cheaply as possible.
 Each finding is minimised to a deterministic repro (engine, version, DDL, view, DML, observed versus expected) and added to `TODO.md` as a concise open item under its own heading; duplicates of tracked items are not added. The hunter changes no production code: it opens one docs-only PR whose diff is only the new `TODO.md` entries (no entries, no PR), reports counts and the new entries, and removes its worktrees and containers.
 
+## Landing authority (lead rule, 2026-12-22)
+
+The project lead is solely responsible for everything that lands on `master`, so who may land what is fixed here and binds every agent, scheduled maintainer runs included:
+
+- **Production changes are landed by the lead only**, in merge trains. A PR is production-changing if it touches anything under `matview/`, `scripts/`, `.github/`, packaging or configuration. Evidence: the post-merge audit of #409, #492 and #493, all merged by an hourly maintainer run, found a P0 wrong-rows regression, a new over-refusal, a silent view aliasing and tests that missed 24 of 37 injected faults, while the in-PR reviews had reported no defect.
+- Other agents (including the scheduled maintainer) review such PRs, push touch-ups and post the review, then comment `READY-FOR-LEAD: <head SHA>` and stop. They never merge them.
+- They may merge PRs that change no production behaviour: docs, `TODO.md`/`TODO-DONE.md`, tests, `mutation_testing.py` additions, `periodic-reports/`, `docs/provenance/` and periodic TODO collections, with exact-head `CI success`.
+- A review of a production PR must carry evidence, not claims: for a refactor claimed behaviour-preserving, a differential corpus (at least 60 views/DDL shapes across all four engines, generated before and after, every difference classified) plus a property comparison of each rewritten helper old versus new; at least 10 faults injected into the changed functions, each failing a test (surviving non-equivalent faults are defects); for identifier or DDL-text changes, keyword-named-column and long-name/collision probes on the native engines; and every claim re-derived rather than taken from the PR text.
+
+## Provenance
+
+No agent may ever be unable to tell why another agent made a claim or a decision. Conventions, templates and the index are in `docs/provenance/README.md`. Binding rules:
+
+1. Every non-trivial decision gets a record in `docs/provenance/decisions/` (who, what, why, evidence and how it was verified, alternatives rejected, verification, status). A changed decision gets a new record that supersedes the old one.
+2. Every agent run gets a journal in `docs/provenance/journal/`: the brief and every follow-up verbatim, the work log if one exists, and the final report verbatim. Subagent reports are saved, never only summarised. The PR that lands an agent's work carries its journal.
+3. Commit bodies say why (the reason and the evidence), not only what.
+4. A claim that drives a decision is UNVERIFIED until it has an independent confirmation (a second source, or a direct reproduction or probe) and an adversarial check by a separate agent. Where sources disagree, record the disagreement.
+5. When the reason for something cannot be found, record `PROVENANCE MISSING: <what>, re-derived on <date> by <who>` and re-derive it from evidence; never guess. Secrets and the owner's personal data never go into the repository.
+
 ## Git and push workflow
 
 - Make changes on a dedicated topic branch, never directly on `master`. Use a short, descriptive branch name and keep each branch scoped to one coherent change.

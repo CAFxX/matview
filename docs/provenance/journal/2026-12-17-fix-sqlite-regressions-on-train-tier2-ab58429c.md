@@ -1,0 +1,43 @@
+# Journal: Fix SQLite regressions on train/tier2
+
+- Agent id: `ab58429cb426bb33f`
+- Launched: 2026-12-17T08:21:34.907Z (UTC); last activity 2026-12-17T08:46:59.870Z
+- Model: sonnet; spawn depth 1; launched by the lead session
+- Agent tool call: `subagent_type=general-purpose`, `model=sonnet`, `run_in_background=true`
+- Source: lead-session transcript and this agent's own transcript (both kept outside the repo on the owner's machine); texts below are copied verbatim from them.
+
+## Brief (verbatim, as received 2026-12-17T08:21:34.907Z)
+
+````text
+Goal: fix Opus review findings on branch origin/train/tier2 (CAFxX/matview, head 09877f7a = commits 56cc0200 (#449, group-scoped writes reading O(1) keys) + 09877f7a (#450); no PR). Work in a NEW worktree ~/.cache/matview-work/wt-t2c on train/tier2 (normal push to origin train/tier2 only, never force, never master/other branches; do not touch /home/cafxx/matview; venv usable: /home/cafxx/matview/.venv/bin/python). Read AGENTS.md first (equivalence invariant, no regex SQL parsing, no tolerances, never weaken tests, over-refusal is a defect, performance goals kept).
+Findings (both reproduce on SQLite 3.46.1 and 3.51.1; master correct for #1, and for #2 only the RIGHT JOIN shape is new):
+1. Commit 09877f7a: the uncorrelated key-set join lets SQLite flatten the derived OLD row so the column collation match is lost. Repro: `CREATE TABLE a(id INTEGER PRIMARY KEY,k TEXT) STRICT; CREATE TABLE b(id INTEGER PRIMARY KEY,k TEXT COLLATE NOCASE) STRICT; CREATE TABLE c(id INTEGER PRIMARY KEY,k TEXT) STRICT; INSERT INTO a VALUES(1,'B'); INSERT INTO b VALUES(1,'B'); INSERT INTO c VALUES(1,'b');` view `SELECT COALESCE(a.k,b.k) AS gk, COUNT(*) AS n FROM a LEFT JOIN b ON a.k=b.k INNER JOIN c ON b.k=c.k GROUP BY COALESCE(a.k,b.k)`; after `UPDATE c SET k='a'` view [('B',1)] vs live []; then `UPDATE c SET k='b'`: group twice vs once. Raw SQL: `SELECT count(*) FROM a JOIN b ON a.k=b.k JOIN (SELECT 'b' AS k) d ON b.k=d.k` returns 0, joining table c returns 1.
+2. Commit 56cc0200: in SQLite triggers the derived row `(SELECT NEW.k AS k)` loses the column's type affinity, so the join match is missed. Repro: `CREATE TABLE a(id INTEGER PRIMARY KEY,k INTEGER,x INTEGER) STRICT; CREATE TABLE b(id INTEGER PRIMARY KEY,k ANY,g TEXT) STRICT; INSERT INTO b VALUES(1,'1','x');` view `SELECT b.g, COUNT(a.x) AS n FROM a RIGHT JOIN b ON a.k=b.k GROUP BY b.g`; after `INSERT INTO a VALUES(1,1,5)` view ('x',0), live ('x',1). The same cause already gives wrong results on master for INNER (`a JOIN b`) and the LEFT mirror (`b LEFT JOIN a`): fix those too if the same fix covers them, and record in TODO.md anything left.
+Fix direction: on SQLite do not let the key-set query flatten the derived OLD/NEW row (or keep the correlated form there) and keep the base column's affinity/collation in that row (find the simplest sound mechanism, e.g. a materialized/CTE-forced row or comparing through the base column); do not regress the measured gains: SQLite per-write VM ops at N=1,000 -> 10,000 must stay constant for LEFT JOIN (420->420), window (469), insert (343), delete (240) (reviewer's numbers; re-measure with the existing O(1) tests). Add both repros as regression tests (deterministic, oracle = live view) plus a randomized differential covering collation/affinity mixes in join keys; add curated mutants and confirm they are killed. TODO.md: record the master-also-affected shapes with repros if not fixed.
+Gates: ruff (uvx 'ruff>=0.17.6,<0.18', run ruff format too: it reported 3 files would be reformatted earlier in the earlier worktree wt-t2b: check), pyright 0 errors, touched offline modules (test_p2_window_partition_scoping.py etc.), test_p2_ci_matrix_verification.py, scripts/test_presubmit.py, curated mutants; native MySQL 8.4 + MariaDB 11.8 runs of the touched modules only if your change touches non-SQLite code (one engine container at a time, `--memory 2000m`, unique prefix t2c-, `docker rm -fv` right after). ONE push, verify remote head SHA. Rules (global ~/.claude/CLAUDE.md): narrowest tests first, nice/ionice, one heavy job at a time (other agents use docker too), never flaky, delete worktree/containers/scratch when done. Commit messages end with 'Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>' and 'Claude-Session: https://claude.ai/code/session_013hkWpA66GGXMMCT1ncuQv6'. Report <=8 lines on completion or blocked: head SHA, real numbers, durations, net size change, what remains.
+````
+
+## Final report 1 (verbatim, handed back 2026-12-17T08:46:59.700Z)
+
+````text
+Both findings are fixed and pushed to `train/tier2` as 8182ba18 (remote head verified, one normal push). The INNER (`a JOIN b`) shape from finding 2 is not fixed: it goes through the Tier 1 algebraic path, so it is recorded in `TODO.md` instead.
+
+- **Finding 2 (affinity):** on SQLite the trigger-row derived table (`_trigger_row_derived_table` in `matview/dialects/base.py`) is now `(SELECT NEW... UNION ALL SELECT cols FROM tbl AS __mv_never WHERE __mv_never.rowid = NULL)`. This gives each column its declared affinity, stops the row being flattened into the join, and keeps the planner's one-row estimate. Unqualified `rowid` was found to bind to the enclosing DELETE's store table, so it is alias-qualified; WITHOUT ROWID tables use `pk = NULL`. The RIGHT JOIN and `b LEFT JOIN a` mirror are fixed.
+- **Finding 1 (collation):** a `WHERE 0` arm fixed the repro but scanned the table (linear VM ops). The `rowid = NULL` arm is O(1), but SQLite mis-plans a column compared under two collations on 3.46.1 (automatic-index probe is my guess; raw SQL returns correct on 3.54.1). So `_tier2_sargable_single_key_preds` now uses the key-set join only when every column in the ON conditions has one collation (`_tier2_on_collations_uniform`). Mixed-collation views keep the correlated predicate, which is exact but O(store) per write; recorded in `TODO.md`.
+- **O(1) held:** per-write VM ops at N=1,000 and 10,000 are unchanged between sizes. LEFT JOIN is 428 (reviewer's 420), window 471 (469), insert 344 (343), delete 243 (240), and the baseline at head 09877f7a measured 416/459/338/237 with my script. The +12 per write comes from the derived row's extra arm.
+- **Tests:** added both repros, a WITHOUT ROWID and shadowed-`rowid` test, and a seeded randomized differential over key types and collations against the live view (80 seeds, about 3 s). Four new curated mutants are all killed (arm dropped, arm scans table, WITHOUT ROWID branch, mixed collations allowed). The random differential alone kills the arm mutant (seed 47) but not the collation one; the deterministic collation test does. I regenerated `docs/sql-showcase/06-customer_totals.md` because the generated SQL changed.
+- **Gates:** `ruff check` clean and pyright 0 errors. The full offline pytest run (386 s) had 3 failures, all showcase staleness, fixed by the regeneration. After that, `test_sql_construct_showcase.py`, `test_p2_window_partition_scoping.py`, `test_p2_ci_matrix_verification.py`, `scripts/test_presubmit.py` and `test_avg_concurrent_maintenance.py` pass (200 passed, 12 skipped). No native MySQL or MariaDB runs, since the change is SQLite-only. `ruff format --check` flags 138 files repo-wide and CI runs only `ruff check`, so I did not reformat.
+- **Net size:** +350/-1 lines (base.py +28, tier2.py +34, tests +177, mutants +45, TODO +2, showcase doc +64).
+- **Not covered by the fix:** Tier 1 inner joins (`a JOIN b`, `b JOIN a`) still inline `WHERE NEW.k = b.k`, and the trigger reference has no affinity there. This is wrong on master too. It is recorded in `TODO.md` as a P1 item with a repro, and the random differential generates outer joins only until it is fixed.
+- **Not checked on 3.51.1:** I had only SQLite 3.46.1 locally, plus 3.54.1 via Alpine. The raw collation repro does not fail on 3.54.1, and the arm plan was O(1) on both versions, so the collation fix could only be demonstrated on 3.46.1.
+- **Already tracked:** the RIGHT JOIN null-extended-table recompute is still linear on SQLite (98k to 980k ops, existing `TODO.md` item); this change does not affect it.
+- **Cleanup:** worktrees, the local branch and scratch files are deleted; no containers were left.
+````
+
+## Work log
+
+Not recorded beyond the briefs and reports: the agent never compacted its context, so no summary of its work exists. Its full transcript (tool calls included) lives outside the repo; tools used: Bash x104, Read x9, TaskStop x2, SubagentHandback x1.
+
+## Review verdicts and what changed
+
+No follow-up briefs were sent to this run. Verdicts on its output (if any) are in the journals of the reviewer runs listed under "Related runs", or in the decision records that cite this journal.
