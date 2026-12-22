@@ -319,10 +319,6 @@ BEGIN
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -337,10 +333,6 @@ BEGIN
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NULL
         );
@@ -358,10 +350,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -382,10 +370,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -414,10 +398,6 @@ BEGIN
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -432,10 +412,6 @@ BEGIN
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NULL
         );
@@ -453,10 +429,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -477,10 +449,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -527,10 +495,6 @@ BEGIN
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
             UNION
@@ -541,10 +505,6 @@ BEGIN
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -560,10 +520,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -575,10 +531,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -597,10 +549,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
                 UNION
@@ -611,10 +559,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -636,10 +580,6 @@ BEGIN
                             OLD.id AS id,
                             OLD.customer_id AS customer_id,
                             OLD.amount AS amount
-                        UNION ALL
-                        SELECT id, customer_id, amount
-                        FROM orders AS __mv_never
-                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                     WHERE (__mv_j_0.id) IS NULL
                 )
@@ -651,10 +591,6 @@ BEGIN
                             NEW.id AS id,
                             NEW.customer_id AS customer_id,
                             NEW.amount AS amount
-                        UNION ALL
-                        SELECT id, customer_id, amount
-                        FROM orders AS __mv_never
-                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                     WHERE (__mv_j_0.id) IS NULL
                 )
