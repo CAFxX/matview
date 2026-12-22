@@ -1914,7 +1914,8 @@ class WindowKeywordClauseTests(unittest.TestCase):
 
     def test_names_are_quoted_for_the_engine_and_clauses_are_left_alone(self) -> None:
         """The text the parser reads: a keyword that is a name gets the engine's identifier quote (MySQL reads a
-        double-quoted word as a string), a clause keyword and every PostgreSQL text stay as written."""
+        double-quoted word as a string), a clause keyword stays as written. PostgreSQL quotes only a keyword that
+        follows AS or a dot."""
         from matview.sql_frontend import _keyword_is_a_name, _strip_sql_comments, _tokenize_sql
 
         name_text = "SELECT id, g window, offset, t.fetch FROM t WHERE offset > 1 GROUP BY window"
