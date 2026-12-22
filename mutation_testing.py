@@ -5885,6 +5885,41 @@ MUTANTS = (
         replacement='',
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_row_values_are_compared_element_by_element',
     ),
+    Mutant(
+        name='sqlite-affinity-a-using-column-comes-from-every-source',
+        source_path='matview/sqlite_affinity.py',
+        original='        return list(candidates[0]) if candidates else [_OTHER]',
+        replacement='        return [leaf for leaves in candidates for leaf in leaves] if candidates else [_OTHER]',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_the_column_of_a_using_join_and_the_rowid_of_a_joined_table',
+    ),
+    Mutant(
+        name='sqlite-affinity-a-column-called-oid-is-the-rowid',
+        source_path='matview/sqlite_affinity.py',
+        original='            if not found and wanted in _ROWID_NAMES and self._is_base_table(source):',
+        replacement='            if wanted in _ROWID_NAMES and self._is_base_table(source):',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_the_column_of_a_using_join_and_the_rowid_of_a_joined_table',
+    ),
+    Mutant(
+        name='sqlite-trigger-between-upper-bound-is-exclusive',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        upper = sqlglot_exp.LTE(this=operand.copy(), expression=high.copy())',
+        replacement='        upper = sqlglot_exp.LT(this=operand.copy(), expression=high.copy())',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_in_between_and_case',
+    ),
+    Mutant(
+        name='sqlite-trigger-between-lower-bound-is-exclusive',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        lower = sqlglot_exp.GTE(this=operand.copy(), expression=low.copy())',
+        replacement='        lower = sqlglot_exp.GT(this=operand.copy(), expression=low.copy())',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_in_between_and_case',
+    ),
+    Mutant(
+        name='sqlite-trigger-a-collate-operand-is-not-peeled',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        while isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Collate)):',
+        replacement='        while isinstance(node, sqlglot_exp.Paren):',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_in_between_and_case',
+    ),
 )
 
 

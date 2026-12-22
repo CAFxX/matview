@@ -144,6 +144,12 @@ class ComparisonTests(unittest.TestCase):
                 f"SELECT id FROM t WHERE NOT ({column} = '5') OR {column} IS NULL",
                 f"SELECT id FROM t WHERE ({column}) = (5)",
                 f"SELECT id FROM t WHERE {column} COLLATE NOCASE = 'A'",
+                f"SELECT id FROM t WHERE {column} COLLATE NOCASE = '5'",
+                f"SELECT id FROM t WHERE 5 = {column} COLLATE BINARY",
+                # a bound that equals the value (both bounds are inclusive), in either spelling
+                f"SELECT id FROM t WHERE {column} BETWEEN 1 AND '5'",
+                f"SELECT id FROM t WHERE {column} BETWEEN '5' AND 9",
+                f"SELECT id FROM t WHERE {column} BETWEEN 5 AND '5'",
                 f"SELECT id FROM t WHERE {column} = CAST('5' AS INTEGER)",
                 f"SELECT id FROM t WHERE {column} = CAST(5 AS TEXT)",
                 f"SELECT id FROM t WHERE {column} = +5",

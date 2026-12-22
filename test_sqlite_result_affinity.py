@@ -848,6 +848,44 @@ class ResultColumnTests(unittest.TestCase):
             with self.subTest(select=select):
                 self.assertIn("values that its table column would change", self.refusal(select))
 
+    def test_the_column_of_a_using_join_and_the_rowid_of_a_joined_table(self) -> None:
+        """A USING column is the one of the first table that has it (a COALESCE of both in a RIGHT or FULL JOIN, which
+        has no type); the implicit rowid of a table is an INTEGER (and never a column of the other table)."""
+        schema = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, p TEXT);"
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, k TEXT, q, oid TEXT);"
+        )
+        rows = [(1, {"k": 5, "p": "5"}), (2, {"k": 7, "p": "a"})]
+        other = [(1, "5", 5), (2, "x", "5"), (3, "5", None)]
+        selects = [
+            "SELECT t.id, k FROM t JOIN u USING (k)",
+            "SELECT t.id, k FROM t LEFT JOIN u USING (k)",
+            "SELECT u.id, k FROM u JOIN t USING (k)",
+            "SELECT u.id, k FROM u LEFT JOIN t USING (k)",
+            "SELECT u.id, k FROM u NATURAL JOIN t",
+            "SELECT t.id, u.q FROM t LEFT JOIN u USING (k)",
+            "SELECT t.id AS a, t.rowid AS r FROM t JOIN u ON t.p = u.k",
+            "SELECT t.rowid AS r, u.rowid AS s FROM t JOIN u ON t.k = u.rowid",
+            "SELECT rowid AS r FROM t UNION ALL SELECT id FROM u",
+            "SELECT oid AS r FROM u UNION ALL SELECT p FROM t",  # a column called oid is not the rowid
+        ]
+        if sqlite3.sqlite_version_info >= (3, 44, 0):  # before it a compound takes the affinity of its first arm
+            selects.append("SELECT rowid AS r FROM t UNION ALL SELECT k FROM u")
+        if sqlite3.sqlite_version_info >= (3, 39, 0):
+            selects += ["SELECT u.id, k FROM t RIGHT JOIN u USING (k)", "SELECT k FROM t FULL JOIN u USING (k)"]
+        for select in selects:
+            with self.subTest(select=select):
+                fixture = Fixture(select, schema=schema, rows=rows)
+                try:
+                    for key, value, extra in other:
+                        fixture.conn.execute("INSERT INTO u (id, k, q) VALUES (?, ?, ?)", (key, value, extra))
+                        self.assertEqual(fixture.differences(), [], f"{select}: after insert {key}")
+                    fixture.conn.execute("UPDATE t SET k = 8 WHERE id = 1")
+                    fixture.conn.execute("DELETE FROM u WHERE id = 1")
+                    self.assertEqual(fixture.differences(), [], f"{select}: after update and delete")
+                finally:
+                    fixture.close()
+
     def run_cast_case(self, schema: str, rows: Sequence[Tuple[int, Dict[str, Any]]], select: str,
                       writes: Sequence[Tuple[str, Sequence[Any]]] = ()) -> None:
         fixture = Fixture(select, schema=schema, rows=rows)

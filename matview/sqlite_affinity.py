@@ -252,8 +252,11 @@ class _Tracer:
             if not found and wanted in _ROWID_NAMES and self._is_base_table(source):
                 found = [[Leaf("BASE", "INTEGER")]]  # the implicit rowid of a table that has no column of that name
             candidates.extend(found)
-        # a column named by more than one source (``JOIN ... USING``) can come from any of them
-        return [leaf for leaves in candidates for leaf in leaves] if candidates else [_OTHER]
+        # An unqualified column that more than one source has can only be a ``USING`` (or ``NATURAL``) column, and that
+        # is the one of the first source that has it; in a RIGHT or FULL JOIN it is a COALESCE of them, which the engine
+        # reports without a type (the class says so, whatever the leaf is). Measured on 3.46.1 against the live view
+        # with INTEGER and TEXT columns joined by USING in the four join kinds.
+        return list(candidates[0]) if candidates else [_OTHER]
 
 
 def output_leaves(select_sql: str, columns_of: ColumnsOf) -> Optional[List[List[Leaf]]]:
