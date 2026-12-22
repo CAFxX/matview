@@ -21,7 +21,7 @@ from ..engines import (
     ascii_fold,
 )
 from ..logical_ir import SelectItem
-from ..sqlite_affinity import Stored, result_storage, sqlite_result_affinity
+from ..sqlite_affinity import Stored, disagreeing_columns, result_storage, sqlite_result_affinity
 from ..sqlite_trigger_affinity import original_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
@@ -82,6 +82,15 @@ class SQLiteDialectMixin(MixinHost):
         if schema is None:
             return None
         return {name.lower(): _sqlite_type_affinity(col.data_type) for name, col in schema.columns.items()}
+
+    def _sqlite_disagreeing_columns(self) -> List[str]:
+        """The output columns of the view that are a compound of columns of different affinities (stored without one)."""
+        bound = self.view.sqlite_result_columns
+        if not bound:
+            return []
+        classes = [sqlite_result_affinity(declared) for _, declared, _ in bound]
+        indexes = disagreeing_columns(self.view.raw_select_sql, classes, self._sqlite_base_column_affinities)
+        return [bound[j][0] for j in indexes]
 
     def _sqlite_result_columns_by_name(self) -> Dict[str, Tuple[str, str, Stored]]:
         """``{lower-case output column: (affinity, collation, how it is stored)}`` of the original view's columns as the

@@ -237,6 +237,12 @@ def output_leaves(select_sql: str, columns_of: ColumnsOf) -> Optional[List[List[
     return _Tracer(root, columns_of).columns(root)
 
 
+def comparable_class(klass: str, reports_blob: bool) -> str:
+    """``klass`` as the engine reports it for comparison with another: before SQLite 3.44 a BLOB column and a column
+    without a type are reported alike (no declared type), and ``result_storage`` decided from the source which is which."""
+    return klass if reports_blob or klass != "BLOB" else "NONE"
+
+
 def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bool) -> Tuple[Optional[Stored], str]:
     """How a column of affinity ``klass`` is stored (None and the reason when it cannot be). ``reports_blob``: whether
     the engine tells a column without affinity from a BLOB one (SQLite 3.44 on)."""
@@ -277,6 +283,22 @@ def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bo
 
 def _describe(leaves: Sequence[Leaf]) -> str:
     return ", ".join(sorted({f"{leaf.kind} {leaf.affinity}".strip() for leaf in leaves}))
+
+
+def disagreeing_columns(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf) -> List[int]:
+    """The columns (indexes) of ``select_sql`` whose arms are columns or casts of more than one affinity under an
+    affinity class (``classes``) without one: the engine gives such a compound column no affinity, so what a filter
+    on it selects depends on whether the engine pushes the filter into the arms."""
+    traced = output_leaves(select_sql, columns_of) if any(c in ("NONE", "BLOB") for c in classes) else []
+    if not traced:
+        return []
+    return [
+        j
+        for j, klass in enumerate(classes)
+        if klass in ("NONE", "BLOB")
+        and j < len(traced)
+        and len({leaf.affinity for leaf in traced[j] if leaf.kind in ("BASE", "CAST") and leaf.affinity}) > 1
+    ]
 
 
 def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf, reports_blob: bool) -> Tuple[List[Stored], List[str]]:

@@ -26,11 +26,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from matview import Dialect, MaterializedViewManager
-from matview.diagnostics import DiagnosedRefusal
+from matview import Dialect, MaterializedViewManager, generate_materialized_view
+from matview.diagnostics import SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT, DiagnosedRefusal
 from matview.dialects.sqlite import SQLiteDialectMixin
 from matview.engines import EngineLimitationError, UnsupportedMaterializedViewError
-from matview.sqlite_affinity import Stored, result_storage, sqlite_result_affinity
+from matview.sqlite_affinity import Stored, comparable_class, result_storage, sqlite_result_affinity
 
 #: SQLite before 3.44 reports no declared type for a CAST or a BLOB column and gives a compound select's column the
 #: affinity of its first arm; from 3.44 it reports what a comparison uses.
@@ -557,6 +557,34 @@ class ResultColumnTests(unittest.TestCase):
                 # a scan of the table without an index is the plan the reader's expression would force
                 self.assertFalse(any(d.startswith("SCAN") and " USING " not in d for d in details), details)
 
+    def test_the_index_of_a_column_the_reader_reads_as_stored_is_on_the_column(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT);")
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        register(manager, "SELECT g, COUNT(*) AS c FROM t GROUP BY g; CREATE INDEX ixg ON mv (g)")
+        sqls = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"))
+        self.assertTrue(sqls and all("+" not in sql for sql in sqls.values()), sqls)  # g and the group key: bare columns
+        conn.close()
+
+    def test_a_view_over_a_plain_view_is_not_declared_strict(self) -> None:
+        """The columns of a plain view are not analysed: a view over one keeps its backing tables non-STRICT even when
+        every table underneath is STRICT (conservative: a STRICT store raises in the maintenance trigger)."""
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s TEXT) STRICT;"
+            "CREATE VIEW pv AS SELECT id, a, s FROM t;"
+        )
+        manager = MaterializedViewManager(
+            conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT, sqlite_strict_backing=True
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            direct = manager.register_view(view_sql="CREATE VIEW mv_direct AS SELECT id, a, s FROM t")
+            through = manager.register_view(view_sql="CREATE VIEW mv_through AS SELECT id, a, s FROM pv")
+        self.assertIn("STRICT", direct.backing_table_ddl)
+        self.assertNotIn("STRICT", through.backing_table_ddl)
+        conn.close()
+
     def test_shapes_over_loosely_typed_tables(self) -> None:
         for label, select in LOOSE_SHAPES.items():
             with self.subTest(shape=label):
@@ -677,6 +705,68 @@ class ResultColumnTests(unittest.TestCase):
         ):
             with self.subTest(select=select):
                 self.check_unless_refused_before_3_44(select)
+
+    def test_mixed_compound_columns_are_announced_and_agreeing_ones_are_not(self) -> None:
+        """Storing such a column without an affinity is the plan-admissible result, not the only one the live view's
+        plan can return: it is announced at registration, with the remedy, and a compound that agrees is not."""
+        schema = SCHEMA_LOOSE
+        mixed = {
+            "SELECT gi AS a FROM t UNION ALL SELECT w FROM u": ["a"],
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT w, w FROM u": ["a"],
+            "SELECT gt AS a FROM t UNION ALL SELECT gi FROM t": ["a"],
+            "SELECT gi AS a FROM t UNION ALL SELECT gt FROM t UNION ALL SELECT gb FROM t": ["a"],
+        }
+        agreeing = (
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
+            "SELECT gi AS a FROM t UNION ALL SELECT 0",
+            "SELECT gi AS a FROM t UNION ALL SELECT NULL",
+            "SELECT gb AS a FROM t UNION ALL SELECT gb FROM t",
+            "SELECT gt AS a FROM t",
+            "SELECT +gi AS a FROM t UNION ALL SELECT +gt FROM t",
+        )
+        for select, columns in {**({} if BEFORE_3_44 else mixed), **{a: [] for a in agreeing}}.items():  # refused before 3.44
+            with self.subTest(select=select), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(schema, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE)
+                notes = [d for d in plan.strategy_diagnostics if d.code == SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT]
+                self.assertEqual([list(d.columns) for d in notes], [columns] if columns else [])
+                if notes:
+                    self.assertIn("plan-admissible", notes[0].message)
+                    self.assertIn("CAST the arms", notes[0].message)
+
+    def test_the_reader_that_repeats_rows_strips_the_affinity_of_an_expression_too(self) -> None:
+        """A UNION ALL over tables whose primary key can be NULL is stored once per distinct row with a count and read
+        back through a recursive view (a second reader): its expression columns hold no affinity in the original."""
+        schema = (
+            "CREATE TABLE tb (id TEXT PRIMARY KEY, gi INTEGER, gt TEXT);"
+            "CREATE TABLE ub (id TEXT PRIMARY KEY, k INTEGER, w TEXT);"
+        )
+        select = "SELECT gi + 0 AS e, gt FROM tb UNION ALL SELECT k + 0, w FROM ub"
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(schema)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                plan = manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+            except UnsupportedMaterializedViewError as exc:  # the proof of registration refuses a reader that differs
+                self.fail(f"refused: {exc}")
+        self.assertIn("__mv_row_count", plan.reader_view_ddl or "")
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        conn.executemany("INSERT INTO tb VALUES (?, ?, ?)", [("a", 5, "x"), ("b", 5, "x"), ("c", 7, "y")])
+        conn.executemany("INSERT INTO ub VALUES (?, ?, ?)", [("a", 5, "x"), ("b", None, "z")])
+        for read in (
+            "SELECT e, typeof(e), gt FROM {rel} ORDER BY 1, 3",
+            "SELECT COUNT(*) FROM {rel} WHERE e = '5'",
+            "SELECT COUNT(*) FROM {rel} WHERE e = 5",
+            "SELECT COUNT(*) FROM {rel} WHERE e IN ('5')",
+            "SELECT e FROM {rel} WHERE e BETWEEN '4' AND '6' ORDER BY 1",
+        ):
+            with self.subTest(read=read):
+                self.assertEqual(
+                    conn.execute(read.format(rel="mv")).fetchall(), conn.execute(read.format(rel="lv")).fetchall()
+                )
+        conn.close()
 
     def test_compound_arms_that_agree_are_maintained(self) -> None:
         for select in (
@@ -826,6 +916,21 @@ class ResultColumnTests(unittest.TestCase):
                 Fixture("SELECT gt AS k, COUNT(*) AS c FROM t GROUP BY gt", refusal_ok=True).close()
         self.assertIn("another affinity or collation", str(caught.exception))
 
+    def test_stored_columns_check_fires_when_a_collation_is_not_declared(self) -> None:
+        """The same proof for the collation: a store column that is not declared with the view's collation decides
+        ORDER BY, GROUP BY and = differently, so registration must refuse."""
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE);"
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(schema)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        without_collation = lambda self, col_defs: [d.partition(" COLLATE")[0] for d in col_defs]  # noqa: E731
+        with mock.patch.object(SQLiteDialectMixin, "_sqlite_declare_result_columns", without_collation):
+            with self.assertRaises(UnsupportedMaterializedViewError) as caught:
+                manager.register_view(view_sql="CREATE VIEW mv AS SELECT id, c FROM t")
+        self.assertIn("another affinity or collation", str(caught.exception))
+        self.assertIn("NOCASE", str(caught.exception))
+        conn.close()
+
     def test_oracle_detects_an_affinity_difference(self) -> None:
         # The oracle is not tautological: two relations with the same values and another affinity differ.
         conn = sqlite3.connect(":memory:")
@@ -898,6 +1003,22 @@ class BinderTests(unittest.TestCase):
             {name: sqlite_result_affinity(declared) for name, declared in _declared_types(old, "w")}, {"a": "INTEGER"}
         )
 
+    def test_a_blob_column_keeps_the_type_the_engine_reports(self) -> None:
+        from matview.binding._sqlite import _declared_types
+
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, gb BLOB, gt VARCHAR(20));"
+            "CREATE TEMP VIEW v AS SELECT gb AS b, gt AS s, gt || 'x' AS e FROM t;"
+        )
+        # CREATE TABLE ... AS gives a BLOB column no type: the engine's own (BLOB) stands for it, and the engine's own
+        # spelling of a column whose affinity is the derived one (VARCHAR(20) is TEXT)
+        types = dict(_declared_types(conn, "v"))
+        self.assertEqual(types["b"], "BLOB")
+        self.assertEqual(types["s"], "VARCHAR(20)")
+        self.assertEqual(sqlite_result_affinity(types["e"]), "NONE")
+        conn.close()
+
     def test_a_cast_to_text_is_compared_as_text_through_the_materialized_view(self) -> None:
         # Before the declared types came from the affinity SQLite derives, 3.34 and 3.40 reported no type for the CAST,
         # the column registered as having no affinity and WHERE c = 5 found nothing where the view finds '5'.
@@ -930,6 +1051,13 @@ class ResultStorageTests(unittest.TestCase):
         self.assertEqual(self.storage("SELECT -gx FROM t", "NONE", False), Stored.STRIPPED)
         self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx + 1 FROM t", "NONE", False), Stored.STRIPPED)
         self.assertEqual(self.storage("SELECT gx + 1 FROM t", "NONE", True), Stored.STRIPPED)
+
+    def test_before_3_44_a_blob_column_and_a_column_without_a_type_are_one_class_to_compare(self) -> None:
+        for klass in ("INTEGER", "TEXT", "REAL", "NUMERIC", "NONE"):
+            self.assertEqual(comparable_class(klass, False), klass)
+            self.assertEqual(comparable_class(klass, True), klass)
+        self.assertEqual(comparable_class("BLOB", False), "NONE")
+        self.assertEqual(comparable_class("BLOB", True), "BLOB")
 
     def test_a_source_that_is_not_known_is_not_guessed_at_before_3_44(self) -> None:
         problems = self.storage("SELECT x FROM unknown_table", "NONE", False)

@@ -26,6 +26,7 @@ from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
     SQLITE_APPLICATION_FUNCTION,
+    SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT,
     SQLITE_STRICT_RECOMMENDED,
     Diagnostic,
     DiagnosticSeverity,
@@ -5391,6 +5392,39 @@ class PlannerMixin(MixinHost):
             ),
         )
 
+    def _sqlite_compound_affinity_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """The note for a compound ``SELECT`` column whose arms are columns of different affinities. SQLite gives it
+        no affinity (3.44 and later) and answers a filter on it by the plan: pushed into the arms it compares by the
+        affinity of each arm's column, not pushed it compares by none. The view's own result is one of the two, and the
+        materialized view stores the column without an affinity, which is the second: any result the live view's
+        plan admits is what the materialized view returns (the plan-admissible guarantee)."""
+        if self.dialect != Dialect.SQLITE:
+            return ()
+        columns = self._sqlite_disagreeing_columns()
+        if not columns:
+            return ()
+        names = ", ".join(columns)
+        return (
+            Diagnostic(
+                code=SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT,
+                severity=DiagnosticSeverity.NOTE,
+                view=self.logical_view_name,
+                strategy=self._DIAGNOSTIC_STRATEGY[strategy],
+                columns=tuple(columns),
+                expressions=(),
+                message=(
+                    f"{NOTE_LEAD} CAST the arms of the compound SELECT to one type in column(s) {names}. Why: its arms "
+                    f"are columns of different affinities, so SQLite gives the column none and answers a filter on it "
+                    f"by the plan (a filter pushed into the arms compares by each arm's affinity, one that is not "
+                    f"compares by none); the materialized view stores the column without an affinity, which is the "
+                    f"result of the second plan: plan-admissible, not always the one the live view's plan returns. "
+                    f"To change it: CAST the arms to one type (the column then has that affinity and every plan "
+                    f"agrees)."
+                ),
+                details={"columns": list(columns)},
+            ),
+        )
+
     def _mysql_generated_index_key_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Warn when a MySQL source table has an index on a generated column
         whose expression matches a grouped integer key narrowed to INT.
@@ -5927,6 +5961,7 @@ class PlannerMixin(MixinHost):
         strict_notes = (
             *self._sqlite_strict_notes(raw_plan.strategy),
             *self._sqlite_application_function_notes(raw_plan.strategy),
+            *self._sqlite_compound_affinity_notes(raw_plan.strategy),
         )
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:

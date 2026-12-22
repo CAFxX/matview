@@ -23,7 +23,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlalchemy.engine import Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
-from .sqlite_affinity import sqlite_result_affinity
+from .sqlite_affinity import comparable_class, sqlite_result_affinity
 from .native_functions import (
     apply_catalog_classification,
     catalog_set_returning_functions,
@@ -3375,9 +3375,15 @@ class MaterializedViewManager:
             raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the installed view {bound}")
         # Before 3.44 SQLite reports a column without a declared type and a BLOB one alike; which the original is was
         # decided from its source (sqlite_affinity.result_storage), so the two are one class for this comparison.
-        fold = (lambda k: k) if self.engine_version.at_least((3, 44)) else (lambda k: "NONE" if k == "BLOB" else k)
-        stored = [(fold(sqlite_result_affinity(o.native_type)), (o.collation or "BINARY").upper()) for o in bound.outputs]
-        wanted = [(fold(sqlite_result_affinity(declared)), collation.upper()) for _, declared, collation in expected]
+        reports_blob = self.engine_version.at_least((3, 44))
+        stored = [
+            (comparable_class(sqlite_result_affinity(o.native_type), reports_blob), (o.collation or "BINARY").upper())
+            for o in bound.outputs
+        ]
+        wanted = [
+            (comparable_class(sqlite_result_affinity(declared), reports_blob), collation.upper())
+            for _, declared, collation in expected
+        ]
         if stored != wanted:
             names = [n for n, _, _ in expected]
             diff = "; ".join(
