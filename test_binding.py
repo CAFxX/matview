@@ -1516,6 +1516,60 @@ class TransitionTableCollisionTests(unittest.TestCase):
         self.assertIn("NEW TABLE AS __mv_new_rows_1", cte_sql)
         self.assertIn("OLD TABLE AS __mv_old_rows_1", cte_sql)
 
+    def test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names(self) -> None:
+        # Contract: the names chosen by _pg_transition_table_names are the only
+        # transition-table names in the generated DDL, whichever strategy
+        # (signed-rows delta, staged branches, virtual-column delta, row view)
+        # emits it. Forcing a non-default choice must therefore leave no
+        # canonical name behind; a code path that falls back to the default
+        # would read or declare the wrong (possibly user-shadowed) relation.
+        import re
+
+        from matview.dialects.pg_statement import PgStatementMaintenanceMixin
+
+        ddl = (
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, v INT, g INT GENERATED ALWAYS AS (v * 2) VIRTUAL);"
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT NOT NULL, w INT);"
+        )
+        views = {
+            "join SUM": "SELECT t.k, SUM(u.w) AS s, COUNT(*) AS c FROM t JOIN u ON u.k = t.k GROUP BY t.k",
+            "virtual generated column SUM": "SELECT k, SUM(g) AS s FROM t GROUP BY k",
+            "single-table SUM": "SELECT k, SUM(v) AS s FROM t GROUP BY k",
+            "row view": "SELECT id, k FROM t",
+        }
+        canonical_left = re.compile(r"__mv_(?:new|old)_rows(?!_1)")
+        with mock.patch.object(
+            PgStatementMaintenanceMixin,
+            "_pg_transition_table_names",
+            lambda self: ("__mv_new_rows_1", "__mv_old_rows_1"),
+        ):
+            for label, select in views.items():
+                with self.subTest(view=label):
+                    plan = generate_materialized_view(
+                        ddl, f"CREATE VIEW v AS {select};", dialect=Dialect.POSTGRES
+                    )
+                    sql = "\n".join(plan.trigger_ddls)
+                    self.assertIn("__mv_new_rows_1", sql)
+                    self.assertIn("__mv_old_rows_1", sql)
+                    self.assertEqual(canonical_left.findall(sql), [], sql)
+
+    def test_pg_chain_advances_when_only_the_old_name_is_taken(self) -> None:
+        # A user relation __mv_new_rows plus another named __mv_old_rows_1: the
+        # first candidate pair (_1) is unusable only because of the old name, so
+        # the chosen pair must be the _2 pair for both transition tables.
+        plan = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT); "
+            "CREATE TABLE __mv_new_rows (id INT PRIMARY KEY, k INT, w INT); "
+            "CREATE TABLE __mv_old_rows_1 (id INT PRIMARY KEY, k INT, w INT);",
+            "CREATE VIEW v_chain_old AS SELECT t.id, n.w, m.w AS x FROM t "
+            "JOIN __mv_new_rows n ON n.k = t.k JOIN __mv_old_rows_1 m ON m.k = t.k;",
+            dialect=Dialect.POSTGRES,
+        )
+        sql = "\n".join(plan.trigger_ddls)
+        self.assertIn("NEW TABLE AS __mv_new_rows_2", sql)
+        self.assertIn("OLD TABLE AS __mv_old_rows_2", sql)
+        self.assertNotIn("__mv_new_rows_1", sql)
+
     def test_sqlite_join_with_mv_prefix_tables_matches_live_view(self) -> None:
         from matview_sync import MaterializedViewManager
 

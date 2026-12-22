@@ -4911,6 +4911,55 @@ MUTANTS = (
         replacement="            for tbl in parse_sql_ast(sql, Dialect.POSTGRES).find_all(sqlglot_exp.Table):\n                if False and tbl.name:\n                    taken.add(tbl.name.lower())",
         target_test="test_binding.TransitionTableCollisionTests.test_pg_transition_table_names_avoid_user_relation_collisions",
     ),
+    Mutant(
+        name="pg-transition-table-chain-checks-only-new-name",
+        source_path="matview/dialects/pg_statement.py",
+        original='if cand_new not in taken and cand_old not in taken:',
+        replacement='if cand_new not in taken:',
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_chain_advances_when_only_the_old_name_is_taken",
+    ),
+    Mutant(
+        name="pg-transition-table-staged-insert-uses-default-new-name",
+        source_path="matview/dialects/pg_statement.py",
+        original='_branch_select(1, "__mv_n", new_tbl)',
+        replacement='_branch_select(1, "__mv_n", PG_NEW_TABLE)',
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
+    Mutant(
+        name="pg-transition-table-staged-delete-uses-default-old-name",
+        source_path="matview/dialects/pg_statement.py",
+        original='_branch_select(-1, "__mv_o", old_tbl)',
+        replacement='_branch_select(-1, "__mv_o", PG_OLD_TABLE)',
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
+    Mutant(
+        name="pg-transition-table-staged-update-uses-default-old-name",
+        source_path="matview/dialects/pg_statement.py",
+        original="_branch_select(-1, '__mv_o', old_tbl)",
+        replacement="_branch_select(-1, '__mv_o', PG_OLD_TABLE)",
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
+    Mutant(
+        name="pg-transition-table-staged-update-uses-default-new-name",
+        source_path="matview/dialects/pg_statement.py",
+        original="_branch_select(1, '__mv_n', new_tbl)",
+        replacement="_branch_select(1, '__mv_n', PG_NEW_TABLE)",
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
+    Mutant(
+        name="pg-transition-table-virtual-delta-uses-default-new-name",
+        source_path="matview/dialects/pg_statement.py",
+        original='_signed(1, "__mv_n", new_tbl)',
+        replacement='_signed(1, "__mv_n", PG_NEW_TABLE)',
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
+    Mutant(
+        name="pg-transition-table-virtual-delta-uses-default-old-name",
+        source_path="matview/dialects/pg_statement.py",
+        original='_signed(-1, "__mv_o", old_tbl)',
+        replacement='_signed(-1, "__mv_o", PG_OLD_TABLE)',
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
+    ),
 )
 
 
