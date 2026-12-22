@@ -27,11 +27,10 @@ from __future__ import annotations
 
 from typing import Callable, List, NamedTuple, Optional, Tuple
 
-import sqlglot
 from sqlglot import exp as sqlglot_exp
 
-from .engines import Dialect
-from .sql_frontend import _matview_generate, _sqlglot_dialect, _sqlite_type_affinity, parse_sql_ast
+from .sql_frontend import _sqlite_type_affinity
+from .sqlite_expression import parse_expression, print_expression
 
 _NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
 _KNOWN = _NUMERIC | {"NONE", "BLOB", "TEXT"}
@@ -63,18 +62,16 @@ def exact_comparisons(expr: str, carried: Carried) -> str:
     """``expr`` with every comparison that has a carried column as an operand rewritten to compare as the original
     view's column does. ``carried(column)`` is ``(original affinity, actual affinity)`` of a column that stands for
     another, None for any other column. Raises ``AffinityUnresolved``."""
-    root = parse_sql_ast(f"SELECT {expr}", dialect=Dialect.SQLITE)
-    item = root.expressions[0]
+    item = parse_expression(expr)
     if not any(carried(n) is not None for n in item.find_all(sqlglot_exp.Column)):
         return expr
-    wrapper = sqlglot_exp.Paren(this=item)
-    root.set("expressions", [wrapper])
+    wrapper = sqlglot_exp.Paren(this=item)  # the root has a parent, so that it can be replaced like any other node
     walker = _Rewriter(carried)
     for node in reversed(list(wrapper.find_all(*_COMPARISONS, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Case))):
         walker.rewrite(node)
     if not walker.changed:
         return expr
-    return _matview_generate(wrapper.this, _sqlglot_dialect(Dialect.SQLITE))
+    return print_expression(wrapper.this)
 
 
 def _joined(connective: type, operands: List[sqlglot_exp.Expr]) -> sqlglot_exp.Expr:
@@ -173,7 +170,7 @@ class _Rewriter:
 
     @staticmethod
     def _sql(node: sqlglot_exp.Expr) -> str:
-        return _matview_generate(node, _sqlglot_dialect(Dialect.SQLITE))
+        return print_expression(node)
 
     def _bare(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         """``node`` read without an affinity of its own."""
@@ -206,9 +203,8 @@ class _Rewriter:
             if peeled.name.isascii() and peeled.name.isalpha():
                 return node.copy()  # a word is not a number: NUMERIC affinity leaves it as text
         x = self._sql(self._bare(node))
-        return sqlglot.parse_one(
-            f"CASE WHEN typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN CAST({x} AS NUMERIC) ELSE {x} END",
-            read="sqlite",
+        return parse_expression(
+            f"CASE WHEN typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN CAST({x} AS NUMERIC) ELSE {x} END"
         )
 
     def _text(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
@@ -220,9 +216,7 @@ class _Rewriter:
         if isinstance(digits, sqlglot_exp.Literal) and not digits.is_string and self._plain_integer(digits.name):
             return sqlglot_exp.Literal.string(("-" if negative else "") + digits.name)  # the text of the integer 5 is '5'
         x = self._sql(self._bare(node))
-        return sqlglot.parse_one(
-            f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END", read="sqlite"
-        )
+        return parse_expression(f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END")
 
     def _converted(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, left_aff: str, right_aff: str) -> Optional[tuple]:
         """The two operands of a comparison of operands with these affinities, converted as the rules say, or None
@@ -515,5 +509,4 @@ class _Rewriter:
 def original_affinity(expr: str) -> str:
     """The affinity of the expression ``expr`` in the original view (that of a CAST, none for any other expression
     that is not a column); raises ``AffinityUnresolved`` for a column or a subquery."""
-    item = parse_sql_ast(f"SELECT {expr}", dialect=Dialect.SQLITE).expressions[0]
-    return _Rewriter(lambda _column: None).affinity(item)
+    return _Rewriter(lambda _column: None).affinity(parse_expression(expr))
