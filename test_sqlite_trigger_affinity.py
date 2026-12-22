@@ -323,7 +323,10 @@ class RewriteTests(unittest.TestCase):
 
         for same in ("u.id = NEW.id", "u.id = NEW.gt", "u.w = NEW.gt", "u.k = 5", "u.id = 5", "NEW.id = u.id"):
             self.assertEqual(exact_comparisons(same, carried), same)
-        for rewritten in ("u.k = NEW.id", "u.w = NEW.id", "u.k = NEW.gt"):
+        # a number (signed or not) is the same under every numeric conversion: the trigger row keeps its comparison
+        for number in ("NEW.id = 5", "NEW.id >= -9223372036854775808.0", "NEW.id < +2.5", "NEW.id IS NULL"):
+            self.assertEqual(exact_comparisons(number, carried), number)
+        for rewritten in ("u.k = NEW.id", "u.w = NEW.id", "u.k = NEW.gt", "NEW.gt = 5"):
             self.assertNotEqual(exact_comparisons(rewritten, carried), rewritten)
 
     def test_the_reader_filter_leaves_the_columns_of_a_subquery_alone(self) -> None:
