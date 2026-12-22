@@ -33,7 +33,7 @@ from matview_sync import (
     parse_table_schema,
 )
 from matview.diagnostics import DiagnosedRefusal, Strategy
-from test_matview_sync import template_sql
+from test_matview_sync import assert_rows_exact, template_sql
 
 
 def _pg_distinct_aux_ddls(ddls: list[str]) -> list[str]:
@@ -3836,10 +3836,9 @@ class TestMariaDBUpdateIgnoreGuard(unittest.TestCase):
             def _assert_all_exact(label: str) -> None:
                 for vn, sql in view_sqls.items():
                     cur.execute(f"SELECT * FROM {vn}")
-                    got = sorted(cur.fetchall(), key=lambda r: tuple("" if x is None else str(x) for x in r))
+                    got = cur.fetchall()
                     cur.execute(sql)
-                    exp = sorted(cur.fetchall(), key=lambda r: tuple("" if x is None else str(x) for x in r))
-                    self.assertEqual(got, exp, f"{label}: view {vn} diverged")
+                    assert_rows_exact(self, got, cur.fetchall(), f"{label}: view {vn} diverged")
 
             # Case-insensitive collision ('A' collides with 'a') + case-only update ('a' -> 'A')
             # + FLOAT subtle change + TIMESTAMP(3) fractional seconds
@@ -4311,9 +4310,10 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
 
                     def _assert_all_exact(step: str) -> None:
                         for vn, q in views.items():
-                            mv_rows = sorted(conn.execute(f"SELECT * FROM {vn}").fetchall(), key=lambda r: tuple((x is None, str(x)) for x in r))
-                            lv_rows = sorted(conn.execute(q).fetchall(), key=lambda r: tuple((x is None, str(x)) for x in r))
-                            self.assertEqual(mv_rows, lv_rows, f"{vn} diverged at {step}")
+                            assert_rows_exact(
+                                self, conn.execute(f"SELECT * FROM {vn}").fetchall(), conn.execute(q).fetchall(),
+                                f"{vn} diverged at {step}",
+                            )
 
                     _assert_all_exact("initial")
                     for sql in (
@@ -4415,14 +4415,11 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             # recursive_triggers ON, which the manager configures.
             self.assertEqual(conn.execute("PRAGMA recursive_triggers").fetchone()[0], 1)
 
-            def _rows(sql: str) -> list:
-                return sorted(
-                    (tuple((type(v).__name__, v) for v in r) for r in conn.execute(sql).fetchall()), key=repr
-                )
-
             def _assert_exact(where: str) -> None:
                 for vn, q in views.items():
-                    self.assertEqual(_rows(f"SELECT * FROM {vn}"), _rows(q), f"{vn} diverged {where}")
+                    assert_rows_exact(
+                        self, conn.execute(f"SELECT * FROM {vn}").fetchall(), conn.execute(q).fetchall(), f"{vn} diverged {where}"
+                    )
 
             names = ("n0", "n1", "n2")
 
@@ -4542,14 +4539,11 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             }
             conn.commit()
 
-            def _rows(sql: str) -> list:
-                return sorted(
-                    (tuple((type(v).__name__, v) for v in r) for r in conn.execute(sql).fetchall()), key=repr
-                )
-
             def _assert_exact(where: str) -> None:
                 for vn, (q, _events) in views.items():
-                    self.assertEqual(_rows(f"SELECT * FROM {vn}"), _rows(q), f"{vn} diverged {where}")
+                    assert_rows_exact(
+                        self, conn.execute(f"SELECT * FROM {vn}").fetchall(), conn.execute(q).fetchall(), f"{vn} diverged {where}"
+                    )
 
             def _ids(tbl: str, col: str = "id") -> list:
                 return [r[0] for r in conn.execute(f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL ORDER BY 1")] or [0]
@@ -4658,7 +4652,7 @@ class TestSqliteFkCascadeJoinExactness(unittest.TestCase):
             self.assertEqual([d.code for d in plan.strategy_diagnostics], ["FLOAT_RELAXED_MAINTENANCE"])
 
             def _assert_exact(where: str) -> None:
-                self.assertEqual(sorted(conn.execute("SELECT * FROM v3")), sorted(conn.execute(q)), where)
+                assert_rows_exact(self, conn.execute("SELECT * FROM v3").fetchall(), conn.execute(q).fetchall(), where)
 
             # Unrelated cascading FK (not reachable from p or c): no drift.
             conn.execute("CREATE TABLE z (id INTEGER PRIMARY KEY, qid INTEGER REFERENCES q(id) ON DELETE CASCADE)")

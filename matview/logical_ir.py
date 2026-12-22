@@ -1015,7 +1015,6 @@ class LogicalIR:
     primary_schema: Optional[TableSchema]
     working_select_items: Tuple[SelectItem, ...]
     compound_reader_exprs: Tuple[Tuple[str, str], ...]
-    extra_having_select_items: Tuple[SelectItem, ...]
     rewritten_having_clause: Optional[str]
     decomposed_ok: bool
     effective_group_by_exprs: Tuple[str, ...]
@@ -1037,7 +1036,7 @@ class LogicalIR:
 
     def __post_init__(self) -> None:
         for name in (
-            "working_select_items", "compound_reader_exprs", "extra_having_select_items",
+            "working_select_items", "compound_reader_exprs",
             "effective_group_by_exprs", "user_indexes", "setop_pk_cols", "union_all_branch_specs",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))

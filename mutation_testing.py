@@ -49,6 +49,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_matview_sync.py",
     "test_native_statistical_aggregates.py",
     "test_comparison_class.py",
+    "test_avg_concurrent_maintenance.py",
     "test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
     "mixed_case_sweep.py",
@@ -3197,6 +3198,83 @@ MUTANTS = (
         target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_only_the_settings_a_view_may_read_are_pinned',
     ),
     Mutant(
+        name='mysql-statistical-aggregate-is-taken-for-a-reader-of-the-scale',
+        source_path='matview/nondeterminism.py',
+        original='    if not mariadb:\n        return False\n    argument = node.this\n',
+        replacement='    argument = node.this\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_statistical_aggregates_read_a_setting_only_on_mariadb_and_only_over_an_exact_argument',
+    ),
+    Mutant(
+        name='mariadb-statistic-of-a-double-is-pinned',
+        source_path='matview/nondeterminism.py',
+        original='    found = resolver.resolve(argument)\n    return not (\n',
+        replacement='    found = resolver.resolve(argument)\n    return True or not (\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_statistical_aggregates_read_a_setting_only_on_mariadb_and_only_over_an_exact_argument',
+    ),
+    Mutant(
+        name='mariadb-statistic-of-an-exact-argument-is-not-pinned',
+        source_path='matview/nondeterminism.py',
+        original='    if not isinstance(argument, sqlglot_exp.Column):\n        return True\n    found',
+        replacement='    if not isinstance(argument, sqlglot_exp.Column):\n        return False\n    found',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_statistical_aggregates_read_a_setting_only_on_mariadb_and_only_over_an_exact_argument',
+    ),
+    Mutant(
+        name='mysql-statistical-aggregate-hides-what-the-view-also-reads',
+        source_path='matview/nondeterminism.py',
+        original='                reads.add("div_precision_increment")\n            continue\n',
+        replacement='                reads.add("div_precision_increment")\n            break\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_statistical_aggregate_does_not_hide_what_else_the_view_reads',
+    ),
+    Mutant(
+        name='mysql-window-is-taken-for-a-reader-of-a-setting',
+        source_path='matview/nondeterminism.py',
+        original='        sqlglot_exp.Window, sqlglot_exp.WindowSpec, sqlglot_exp.Subquery, sqlglot_exp.Union,\n',
+        replacement='        sqlglot_exp.WindowSpec, sqlglot_exp.Subquery, sqlglot_exp.Union,\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_window_a_subquery_a_set_operation_a_cte_and_a_limit_read_nothing_themselves',
+    ),
+    Mutant(
+        name='mysql-cte-is-taken-for-a-reader-of-a-setting',
+        source_path='matview/nondeterminism.py',
+        original='sqlglot_exp.Intersect, sqlglot_exp.With, sqlglot_exp.CTE, sqlglot_exp.Limit,',
+        replacement='sqlglot_exp.Intersect, sqlglot_exp.With, sqlglot_exp.Limit,',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_window_a_subquery_a_set_operation_a_cte_and_a_limit_read_nothing_themselves',
+    ),
+    Mutant(
+        name='mysql-quotient-aggregate-of-several-tables-is-not-refreshed-in-full',
+        source_path='matview/planner_exact_routing.py',
+        original='        quotient = self._quotient_aggregate_full_refresh_fallback()\n        if quotient is not None:\n            return quotient\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_the_aggregates_of_a_quotient_over_several_tables_take_the_announced_full_refresh',
+    ),
+    Mutant(
+        name='mysql-quotient-join-aggregate-full-refresh-is-not-for-a-single-table',
+        source_path='matview/planner_exact_routing.py',
+        original='        if self.dialect != Dialect.MYSQL or (self._can_use_single_table_algebraic() and not self._has_index_hint()):\n            return None\n',
+        replacement='        if self.dialect != Dialect.MYSQL:\n            return None\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh',
+    ),
+    Mutant(
+        name='mysql-unindexed-quotient-aggregate-is-not-refreshed-in-full',
+        source_path='matview/planner_exact_routing.py',
+        original='        unindexed = self._mysql_unindexed_group_recompute_fallback()\n        if unindexed is not None:\n            return unindexed\n',
+        replacement='',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh',
+    ),
+    Mutant(
+        name='mysql-accepted-unindexed-opt-in-keeps-a-quotient-recompute',
+        source_path='matview/planner_exact_routing.py',
+        original='        if UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations) and not quotient:\n',
+        replacement='        if UNINDEXED_GROUP_RECOMPUTE_OPT_IN in set(self.accepted_limitations):\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh',
+    ),
+    Mutant(
+        name='mysql-quotient-aggregate-under-an-index-hint-is-not-refreshed-in-full',
+        source_path='matview/planner_exact_routing.py',
+        original=' or (self._can_use_single_table_algebraic() and not self._has_index_hint()):\n',
+        replacement=' or self._can_use_single_table_algebraic():\n',
+        target_test='test_mysql_refusal_rules.PinnedSessionSettings.test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh',
+    ),
+    Mutant(
         name='mysql-view-that-cannot-read-a-setting-is-pinned',
         source_path='matview/planner.py',
         original='            if name in readable\n',
@@ -4760,6 +4838,57 @@ MUTANTS = (
         original='        repl = sqlglot_exp.Identifier(this=trunc, quoted=quoted).sql(dialect="postgres")',
         replacement='        repl = sqlglot_exp.Identifier(this=trunc, quoted=False).sql(dialect="postgres")',
         target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_canonicalize_honors_server_max_length_and_truncation",
+    ),
+    # matview/diagnostics.py: the diagnostic contract (lead phrases, per-code silencing, NOTE never warns, remedy export).
+    Mutant(
+        name="diagnostics-silence-list-ignored",
+        source_path="matview/diagnostics.py",
+        original="        if d.code in silenced:",
+        replacement="        if d.code in ():",
+        target_test=(
+            "test_pgmy_exact_float_aggregates.OfflineFloatDefaultRefusal."
+            "test_silence_diagnostics_is_per_code"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-note-emitted-as-warning",
+        source_path="matview/diagnostics.py",
+        original="        if d.severity == DiagnosticSeverity.NOTE:",
+        replacement="        if d.severity == DiagnosticSeverity.NOTE and False:",
+        target_test=(
+            "test_sqlite_strict_diagnostics.SqliteStrictDiagnosticsTests."
+            "test_note_for_plain_source_none_for_strict_and_never_a_warning"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-relaxed-message-uses-the-exact-lead",
+        source_path="matview/diagnostics.py",
+        original='    return f"{RELAXED_LEAD} {strategy.value}.',
+        replacement='    return f"{EXACT_LEAD} {strategy.value}.',
+        target_test=(
+            "test_pgmy_exact_float_aggregates.OfflineFloatDefaultRefusal."
+            "test_cli_text_and_json"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-to-dict-reverses-the-remedy-order",
+        source_path="matview/diagnostics.py",
+        original='            "remedies": [_deep_thaw(r) for r in self.remedies],',
+        replacement='            "remedies": [_deep_thaw(r) for r in reversed(self.remedies)],',
+        target_test=(
+            "test_float_refresh_fail_closed.OfflinePlanDecisions."
+            "test_default_refuses_with_computed_remedies_on_every_engine"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-refusal-message-omits-the-remedies",
+        source_path="matview/diagnostics.py",
+        original='        super().__init__(f"{diagnostic}\\nRemedies:\\n{format_remedies(diagnostic.remedies)}")',
+        replacement='        super().__init__(f"{diagnostic}")',
+        target_test=(
+            "test_float_refresh_fail_closed.OfflinePlanDecisions."
+            "test_default_refuses_with_computed_remedies_on_every_engine"
+        ),
     ),
 )
 

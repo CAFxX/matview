@@ -14,21 +14,13 @@ from matview_sync import (
     MaterializedViewManager,
     generate_materialized_view,
 )
-from test_matview_sync import template_sql
+from test_matview_sync import assert_rows_exact, template_sql
 
 
 def _assert_matches_live(
     tc: unittest.TestCase, conn: sqlite3.Connection, view_name: str, live_sql: str
 ) -> None:
-    actual = sorted(
-        conn.execute(f"SELECT * FROM {view_name};").fetchall(),
-        key=lambda r: tuple("" if x is None else repr(x) for x in r),
-    )
-    expected = sorted(
-        conn.execute(live_sql).fetchall(),
-        key=lambda r: tuple("" if x is None else repr(x) for x in r),
-    )
-    tc.assertEqual(actual, expected)
+    assert_rows_exact(tc, conn.execute(f"SELECT * FROM {view_name};").fetchall(), conn.execute(live_sql).fetchall())
 
 
 # On SQLite, SUM/AVG over a column of a non-STRICT table (INTEGER included) is
