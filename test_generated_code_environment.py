@@ -17,7 +17,7 @@ import sqlite3
 import unittest
 import warnings
 from collections import Counter
-from typing import Any, Iterator, List, Sequence
+from typing import Any, Iterator, List, Optional, Sequence
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -3967,8 +3967,10 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
         # a name-only call: the truncated name and the recorded spelling resolve, another spelling does not
         self.assertEqual(mgr._resolve_catalog_name(stem, catalog), stem)
         self.assertEqual(mgr._resolve_catalog_name(first, catalog), stem)
-        with self.assertRaises(ViewNameCollisionError):
+        with self.assertRaises(ViewNameCollisionError) as ctx:
             mgr._resolve_catalog_name(second, catalog)
+        # the view is registered: the text says what to call it, not how to rename the views of a call
+        self.assertIn(f"Name the view by {first!r}", str(ctx.exception))
         with self.assertRaises(ViewNameCollisionError):
             mgr._resolve_catalog_name(first, {stem: {"requested_name": None}})
         self.assertEqual(mgr._resolve_catalog_name(second, {}), second)
@@ -4294,6 +4296,243 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
             self.assertNotIn("c" * 64, plan.backing_table_ddl)
         finally:
             pg.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_a_truncated_name_registered_by_another_session_mid_call_is_refused(self) -> None:
+        """Session 1 registers ``[v1, A]``; once ``v1`` has committed, session 2 registers ``B``, which shares
+        its truncated name with ``A``. The check at the start of session 1's call saw no ``B``, so ``A`` must be
+        refused when its turn comes (as ``register_view`` and as ``sync_views``), and ``B`` stays as it was
+        registered. The sessions are two connections, ordered by events: no sleeping."""
+        import threading
+
+        from matview import ViewNameCollisionError
+
+        stem = "v" * 63
+        first, second = stem + "aaaa", stem + "bbbb"
+        for entry in ("register_view", "sync_views"):
+            with self.subTest(entry=entry):
+                pg = _Pg()
+                try:
+                    conn1, conn2 = pg.connect(path="mv_env"), pg.connect(path="mv_env")
+                    _run(conn1, "CREATE TABLE mv_env.t (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL)")
+                    _run(conn1, "INSERT INTO mv_env.t VALUES (1, 10, 100), (2, 20, 200)")
+                    conn1.commit()
+                    mgr1, mgr2 = pg.manager(conn1), pg.manager(conn2)
+                    first_view_done, second_session_done = threading.Event(), threading.Event()
+                    original = mgr1._register_single_view_spec
+                    registered = []
+
+                    def hooked(spec: Any, *args: Any, **kwargs: Any) -> Any:
+                        if registered:
+                            # Session 1 is about to register its second view; the first one has committed.
+                            second_session_done.wait(60)
+                        plan = original(spec, *args, **kwargs)
+                        registered.append(spec.view_name)
+                        if len(registered) == 1:
+                            first_view_done.set()
+                        return plan
+
+                    mgr1._register_single_view_spec = hooked  # type: ignore[method-assign]
+                    outcome: dict[str, Any] = {}
+
+                    def session2() -> None:
+                        try:
+                            first_view_done.wait(60)
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                mgr2.register_view(f"CREATE VIEW {second} AS SELECT id, b FROM t")
+                        except BaseException as exc:  # reported on the main thread
+                            outcome["error"] = exc
+                        finally:
+                            second_session_done.set()
+
+                    worker = threading.Thread(target=session2)
+                    worker.start()
+                    script = f"CREATE VIEW v1 AS SELECT id FROM t; CREATE VIEW {first} AS SELECT id, a FROM t"
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            with self.assertRaises(ViewNameCollisionError) as ctx:
+                                getattr(mgr1, entry)(script)
+                    finally:
+                        worker.join(60)
+                    conn1.rollback()
+                    self.assertNotIn("error", outcome, outcome.get("error"))
+                    message = str(ctx.exception)
+                    self.assertIn(first, message)
+                    self.assertIn(second, message)
+                    self.assertEqual(registered, ["v1"])
+                    # B is intact: its own column, not A's.
+                    self.assertEqual(sorted(_run(conn1, f'SELECT * FROM "{stem}"')), [(1, 100), (2, 200)])
+                    conn1.rollback()
+                    self.assertEqual(
+                        {k: v.get("requested_name") for k, v in mgr1.get_catalog().items()},
+                        {"v1": None, stem: second},
+                    )
+                    conn1.rollback()
+                finally:
+                    pg.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_a_view_registered_under_an_overlong_name_is_unchanged_for_diff_and_schema_ddl(self) -> None:
+        """The view is registered under the name it was requested by, which the server truncates: ``diff`` of
+        the same definition is a no-op (it used to say REPLACE: the longer name is not a catalog key), another
+        name for the truncated one is refused, and schema DDL applied with the view registered synchronizes it
+        under that name instead of refusing it after the DDL has committed."""
+        from matview import ViewNameCollisionError
+
+        stem = "v" * 63
+        name, other = stem + "aaaa", stem + "bbbb"
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env")
+            _run(conn, "CREATE TABLE mv_env.t (id int PRIMARY KEY, a int NOT NULL)")
+            conn.commit()
+            mgr = pg.manager(conn)
+            script = f"CREATE VIEW {name} AS SELECT id, a FROM t"
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view(script)
+                conn.rollback()
+                report = mgr.diff_views(script)
+                conn.rollback()
+                self.assertEqual({k: v.status for k, v in report.items()}, {stem: "NOOP"})
+                with self.assertRaises(ViewNameCollisionError):
+                    mgr.diff_views(f"CREATE VIEW {other} AS SELECT id, a FROM t")
+                conn.rollback()
+                # Without a script the catalog's own definitions are compared: nothing changed.
+                self.assertEqual({k: v.status for k, v in mgr.diff_views().items()}, {stem: "NOOP"})
+                conn.rollback()
+                mgr.apply_schema_ddl("ALTER TABLE mv_env.t ADD COLUMN b int")
+                conn.rollback()
+                self.assertEqual({k: v.get("requested_name") for k, v in mgr.get_catalog().items()}, {stem: name})
+                conn.rollback()
+                _run(conn, "INSERT INTO mv_env.t VALUES (1, 10, 100)")
+                conn.commit()
+                self.assertEqual(_run(conn, f'SELECT * FROM "{stem}"'), [(1, 10)])
+                conn.rollback()
+        finally:
+            pg.close()
+
+    def test_offline_registration_asks_the_catalog_it_reads_itself_before_it_compiles_anything(self) -> None:
+        """Whatever the call checked up front, the catalog read for the view being registered decides: a name
+        that truncates to a registered view's is refused before the view is compiled, the name the view is
+        registered by (or none, for a view that is not registered) goes on to compile."""
+        from matview import ViewNameCollisionError
+        from matview.logical_ir import ViewSpec
+
+        class Reached(Exception):
+            pass
+
+        stem = "v" * 63
+        first, second = stem + "aaaa", stem + "bbbb"
+        mgr = self._pg_manager_over(_FakePgConn(63))
+        mgr.get_catalog = lambda: {stem: {"requested_name": first}}  # type: ignore[method-assign]
+
+        def compile_view(*_args: Any, **_kwargs: Any) -> Any:
+            raise Reached
+
+        mgr._compile_view = compile_view  # type: ignore[method-assign]
+        spec = ViewSpec.__new__(ViewSpec)
+        object.__setattr__(spec, "view_name", stem)
+        register = lambda requested: mgr._register_single_view_spec(  # noqa: E731
+            spec, {}, True, False, 1000, None, False, False, requested_name=requested
+        )
+
+        def outcome(requested: Optional[str]) -> str:
+            try:
+                register(requested)
+            except ViewNameCollisionError:
+                return "refused"
+            except Reached:
+                return "compiled"
+            return "registered"
+
+        self.assertEqual(outcome(second), "refused")
+        # the truncated name is another name for the view requested as `first`
+        self.assertEqual(outcome(None), "refused")
+        self.assertEqual(outcome(first), "compiled")
+        mgr.get_catalog = lambda: {}  # type: ignore[method-assign]
+        self.assertEqual(outcome(second), "compiled")
+
+    def test_offline_a_call_is_refused_before_any_of_its_views_when_one_name_collides_with_a_registered_view(self) -> None:
+        """The views of a call are read, truncated and checked against the catalog together, before the first
+        is registered: a fresh view next to a colliding one is not registered either."""
+        from matview import ViewNameCollisionError
+        from matview.sql_frontend import parse_table_schema
+
+        stem = "v" * 63
+        first, second = stem + "aaaa", stem + "bbbb"
+        mgr = self._pg_manager_over(_FakePgConn(63))
+        schemas = parse_table_schema("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", dialect=Dialect.POSTGRES)
+        catalog: dict[str, dict[str, Any]] = {stem: {"requested_name": first}}
+
+        def parse(names: tuple[str, ...], registered: dict[str, dict[str, Any]], seed: Any = None) -> Any:
+            script = "; ".join(f"CREATE VIEW {n} AS SELECT id, a FROM t" for n in names)
+            return mgr._parse_requested_views(
+                script, seed, schemas=schemas, catalog=registered, indexes=None, plain_views=None, current_schema=None
+            )
+
+        with self.assertRaises(ViewNameCollisionError):
+            parse(("fresh", second), catalog)
+        specs, requested = parse(("fresh", first), catalog)
+        self.assertEqual(([s.view_name for s in specs], requested[stem]), (["fresh", stem], first))
+        specs, requested = parse(("fresh", second), {})
+        self.assertEqual(([s.view_name for s in specs], requested[stem]), (["fresh", stem], second))
+        # A caller that re-registers from the stored (truncated) definitions names the requested names itself.
+        specs, requested = parse((stem,), catalog, {stem: first})
+        self.assertEqual(([s.view_name for s in specs], requested[stem]), ([stem], first))
+
+    def test_offline_the_requested_names_of_the_registered_views_are_those_that_differ_from_the_registered_name(self) -> None:
+        catalog = {"a": {"requested_name": None}, "b": {"requested_name": "B" * 70}, "c": {}, "d": {"requested_name": "dd"}}
+        self.assertEqual(MaterializedViewManager._catalog_requested_names(catalog), {"b": "B" * 70, "d": "dd"})
+
+    def test_offline_schema_ddl_re_registers_a_view_by_the_name_it_was_requested_by(self) -> None:
+        """The views a DDL leaves to synchronize are the registered ones: handed back under the names they
+        were requested by, so that the synchronization (which runs after the DDL has committed) cannot refuse
+        the name they were registered under."""
+
+        class Handed(Exception):
+            pass
+
+        stem = "v" * 63
+        mgr = self._pg_manager_over(_FakePgConn(63))
+        mgr.get_catalog = lambda: {stem: {"view_sql": "CREATE VIEW x AS SELECT 1", "requested_name": stem + "aaaa"}}  # type: ignore[method-assign]
+        seen: dict[str, Any] = {}
+
+        def sync_views(views: Any, **kwargs: Any) -> Any:
+            seen.update(kwargs, views=list(views))
+            raise Handed
+
+        mgr.sync_views = sync_views  # type: ignore[method-assign]
+        with self.assertRaises(Handed):
+            mgr._synchronize_views_after_ddl()
+        self.assertEqual(seen, {"views": ["CREATE VIEW x AS SELECT 1"], "requested_names": {stem: stem + "aaaa"}})
+
+    def test_offline_the_refusal_of_a_registered_view_names_the_remedy_that_works(self) -> None:
+        """The text tells the user what to do, and the thing it names is accepted: the view is addressed by the
+        name it was requested by (or by its truncated name to drop or repair it), another name is refused."""
+        from matview import ViewNameCollisionError
+
+        stem = "v" * 63
+        first, second = stem + "aaaa", stem + "bbbb"
+        mgr = self._pg_manager_over(_FakePgConn(63))
+        entry = {"requested_name": first}
+        for asked, accepted in ((first, True), (stem, False), (second, False)):
+            with self.subTest(asked=asked):
+                if accepted:
+                    mgr._refuse_renamed_view(stem, entry, asked)
+                    continue
+                with self.assertRaises(ViewNameCollisionError) as ctx:
+                    mgr._refuse_renamed_view(stem, entry, asked)
+                message = str(ctx.exception)
+                self.assertIn(f"requested as {first!r}", message)
+                self.assertIn(f"Name the view by {first!r}", message)
+                self.assertIn(f"drop_view({first!r})", message)
+                self.assertNotIn("see the catalog", message)
+        # A view that was requested by its truncated name keeps that name, and registered under none is new.
+        mgr._refuse_renamed_view(stem, {"requested_name": None}, stem)
+        mgr._refuse_renamed_view(stem, None, second)
 
     def test_offline_pg_derived_object_names_of_names_sharing_a_prefix_stay_distinct_and_bounded(self) -> None:
         """The store, reader, helper and trigger names are derived from the (truncated) view name: names that

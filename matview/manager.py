@@ -214,14 +214,22 @@ from .sql_frontend import (
 MATVIEW_GENERATOR_VERSION = "41"
 
 
-def _view_name_collision(canonical: str, first: str, second: str) -> ViewNameCollisionError:
-    """The refusal for two different requested view names that PostgreSQL truncates to ``canonical``."""
+def _view_name_collision(canonical: str, first: str, second: str, registered: bool = False) -> ViewNameCollisionError:
+    """The refusal for two different requested view names that PostgreSQL truncates to ``canonical``:
+    ``first`` and ``second`` are both asked for in one call, or (``registered``) ``first`` is the name the
+    registered view was requested by and ``second`` is another name for it."""
+    limit = len(canonical.encode("utf-8"))
+    if registered:
+        return ViewNameCollisionError(
+            f"the view {canonical!r} is registered, requested as {first!r}; {second!r} is a different name that "
+            f"PostgreSQL truncates to the same {limit} bytes (max_identifier_length), so it is not accepted for "
+            f"that view (registering it would silently replace the view). Name the view by {first!r} (or by "
+            f"{canonical!r} to drop or repair it); to register {second!r} as another view, drop_view({first!r}) first."
+        )
     return ViewNameCollisionError(
         f"the view names {first!r} and {second!r} are different, but PostgreSQL truncates an identifier to "
-        f"{len(canonical.encode('utf-8'))} bytes (max_identifier_length) and both become {canonical!r}: they "
-        f"would be one view, the later silently replacing the earlier. Name them so that they differ within "
-        f"their first {len(canonical.encode('utf-8'))} bytes, or use the exact name the view is registered "
-        f"under (see the catalog) to replace or manage it."
+        f"{limit} bytes (max_identifier_length) and both become {canonical!r}: they would be one view, the "
+        f"later silently replacing the earlier. Give them names that differ within their first {limit} bytes."
     )
 
 
@@ -1298,7 +1306,7 @@ class MaterializedViewManager:
             if trunc != name and trunc in catalog:
                 recorded = catalog[trunc].get("requested_name") or trunc
                 if recorded != name:
-                    raise _view_name_collision(trunc, recorded, name)
+                    raise _view_name_collision(trunc, recorded, name, registered=True)
                 return trunc
         return name
 
@@ -1482,7 +1490,7 @@ class MaterializedViewManager:
         try:
             status = self.sync_views(
                 [entry["view_sql"] for entry in catalog.values()],
-                requested_names={n: e["requested_name"] for n, e in catalog.items() if e.get("requested_name")},
+                requested_names=self._catalog_requested_names(catalog),
             )
         except UnsafeReplacementError as exc:
             # MySQL/MariaDB: a view the DDL did not touch is drifted by an earlier out-of-band change.
@@ -3488,6 +3496,10 @@ class MaterializedViewManager:
             # _lock_catalog_for_change).
             self._lock_catalog_for_change()
         catalog = self.get_catalog()
+        # Asked again here, under the catalog lock and from the catalog just read: another session may have
+        # registered a view of the same truncated name since the up-front check of this call (see
+        # _refuse_renamed_views), and a view of a multi-view call is registered in its own transaction.
+        self._refuse_renamed_view(v_spec.view_name, catalog.get(v_spec.view_name), requested_name)
         if compiled_plan is not None:
             plan = compiled_plan
         else:
@@ -3796,21 +3808,57 @@ class MaterializedViewManager:
                     raise _view_name_collision(truncated, requested[truncated], asked)
         return out, requested
 
-    def _refuse_renamed_views(
-        self, specs: Sequence[ViewSpec], catalog: Dict[str, Dict[str, Any]], requested: Mapping[str, str]
+    def _parse_requested_views(
+        self,
+        view_sql: ViewSpec | str | Sequence[ViewSpec | str],
+        requested_names: Optional[Mapping[str, str]],
+        *,
+        schemas: Mapping[str, TableSchema],
+        catalog: Dict[str, Dict[str, Any]],
+        indexes: Optional[Sequence[ViewIndexSpec | str | Sequence[str] | Dict[str, Any]]],
+        plain_views: Optional[Mapping[str, str]],
+        current_schema: Optional[str],
+    ) -> Tuple[List[ViewSpec], Dict[str, str]]:
+        """The views of a call, with the names the server would truncate truncated (PostgreSQL) and the name each
+        was requested by, refused before anything is registered when two names of the call, or a name and a
+        registered view, are different names for one truncated name."""
+        definitions, requested = self._truncate_pg_identifiers(view_sql, requested_names)
+        specs = parse_view_definitions(
+            definitions,
+            known_tables={k.lower() for k in schemas},
+            indexes=indexes,
+            dialect=self.dialect,
+            plain_views=plain_views,
+            current_schema=current_schema,
+            schemas=schemas,
+        )
+        self._refuse_renamed_views(specs, catalog, requested)
+        return specs, requested
+
+    @staticmethod
+    def _catalog_requested_names(catalog: Mapping[str, Mapping[str, Any]]) -> Dict[str, str]:
+        """Registered view -> the name it was requested by, for the views that are registered under another
+        name (PostgreSQL truncates an over-long name)."""
+        return {name: entry["requested_name"] for name, entry in catalog.items() if entry.get("requested_name")}
+
+    def _refuse_renamed_view(
+        self, view_name: str, registered: Optional[Mapping[str, Any]], requested_name: Optional[str]
     ) -> None:
         """PostgreSQL: a view that is registered already is addressed by the name it was requested by (the
         truncated name when it was requested by that); another spelling of its truncated name is another name."""
-        if self.dialect != Dialect.POSTGRES:
+        if self.dialect != Dialect.POSTGRES or registered is None:
             return
+        recorded = registered.get("requested_name") or view_name
+        asked = requested_name or view_name
+        if recorded != asked:
+            raise _view_name_collision(view_name, recorded, asked, registered=True)
+
+    def _refuse_renamed_views(
+        self, specs: Sequence[ViewSpec], catalog: Dict[str, Dict[str, Any]], requested: Mapping[str, str]
+    ) -> None:
+        """`_refuse_renamed_view` for every view of a call, before anything is registered."""
         for vs in specs:
-            registered = catalog.get(vs.view_name)
-            if registered is None:
-                continue
-            recorded = registered.get("requested_name") or vs.view_name
-            asked = requested.get(vs.view_name, vs.view_name)
-            if recorded != asked:
-                raise _view_name_collision(vs.view_name, recorded, asked)
+            self._refuse_renamed_view(vs.view_name, catalog.get(vs.view_name), requested.get(vs.view_name))
 
     @_manager_owned_operation("register_view")
     def register_view(
@@ -3856,17 +3904,15 @@ class MaterializedViewManager:
             extra_schema_sql=schema_sql,
             exclude_views=list(catalog_for_pv.keys()),
         )
-        definitions, requested = self._truncate_pg_identifiers(view_sql, requested_names)
-        specs = parse_view_definitions(
-            definitions,
-            known_tables={k.lower() for k in schemas},
+        specs, requested = self._parse_requested_views(
+            view_sql,
+            requested_names,
+            schemas=schemas,
+            catalog=catalog_for_pv,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
-        self._refuse_renamed_views(specs, catalog_for_pv, requested)
         sub_plans: List[MaterializedViewPlan] = []
         for vs in specs:
             sub_plans.append(
@@ -3968,18 +4014,15 @@ class MaterializedViewManager:
         status: Dict[str, str] = {}
         desired_names: Set[str] = set()
 
-        view_sqls, requested = self._truncate_pg_identifiers(view_sqls, requested_names)
-        all_specs = parse_view_definitions(
+        all_specs, requested = self._parse_requested_views(
             view_sqls,
-            known_tables={k.lower() for k in schemas},
+            requested_names,
+            schemas=schemas,
+            catalog=catalog,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
-
-        self._refuse_renamed_views(all_specs, catalog, requested)
         planned: List[Tuple[Any, MaterializedViewPlan, str]] = []
         for v_spec in all_specs:
             plan = self._compile_view(
@@ -6153,18 +6196,21 @@ class MaterializedViewManager:
         else:
             specs_input = view_sqls
 
+        # The names the server would truncate are truncated as registration truncates them, so a view that is
+        # registered under its requested over-long name compares equal to itself (and another name for the
+        # same truncated name is refused, as registration refuses it).
         plain_views, cur_schema = self._fetch_plain_views(
             extra_schema_sql=schema_sql,
             exclude_views=list(catalog.keys()),
         )
-        all_specs = parse_view_definitions(
+        all_specs, _ = self._parse_requested_views(
             specs_input,
-            known_tables={k.lower() for k in schemas},
+            self._catalog_requested_names(catalog) if view_sqls is None else None,
+            schemas=schemas,
+            catalog=catalog,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
 
         compiled_plans: List[MaterializedViewPlan] = []
