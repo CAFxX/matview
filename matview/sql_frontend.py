@@ -1182,17 +1182,21 @@ def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect) -> b
 
     SQLite has no FETCH clause, so there `fetch` is always a name; elsewhere, as for `offset` and `window`
     everywhere, a keyword is a name unless it starts its clause (`LIMIT 1 OFFSET 2`, `WINDOW w AS (...)`).
+    PostgreSQL reserves all three words as names, except as a column label after `AS` and after a dot
+    (`SELECT g AS window`, `t.offset`): only there are they names.
     """
     if tokens[index].token_type not in _CLAUSE_OR_NAME_KEYWORDS:
         return False
+    if dialect == Dialect.POSTGRES:
+        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)
     if tokens[index].token_type == SQLGlotTokenType.FETCH and dialect == Dialect.SQLITE:
         return True
     return not _starts_trailing_clause(tokens, index)
 
 
 # The quote that makes a keyword a plain name for sqlglot's parser, which would otherwise read `GROUP BY window`
-# as a GROUP BY and a WINDOW clause. PostgreSQL reserves all three keywords: an unquoted one is a clause.
-_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: '"', Dialect.MYSQL: "`"}
+# as a GROUP BY and a WINDOW clause. PostgreSQL folds an unquoted name to lower case, so it is quoted as such.
+_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: '"', Dialect.MYSQL: "`", Dialect.POSTGRES: '"'}
 
 
 def _strip_sql_comments(
@@ -1201,9 +1205,9 @@ def _strip_sql_comments(
 ) -> str:
     """Strips `-- ...` line comments and `/* ... */` block comments via `sqlglot.tokenize`.
 
-    For SQLite and MySQL/MariaDB it also quotes the keywords that the engine reads as column names (`window`,
-    `offset`, and SQLite's `fetch`) where they do not start their clause, which sqlglot's parser would take for
-    clause keywords: the quoted name resolves to the same column.
+    It also quotes the keywords that the engine reads as column names (`window`, `offset`, `fetch`: see
+    `_keyword_is_a_name`) where they do not start their clause, which sqlglot's parser would take for clause
+    keywords: the quoted name resolves to the same column.
     """
     if not sql:
         return ""
@@ -1221,7 +1225,11 @@ def _strip_sql_comments(
                 out.append(gap)
         text = sql[tok.start : tok.end + 1]
         quote = _KEYWORD_NAME_QUOTES.get(dialect)
-        out.append(f"{quote}{text}{quote}" if quote and _keyword_is_a_name(toks, index, dialect) else text)
+        if quote and _keyword_is_a_name(toks, index, dialect):
+            name = text.lower() if dialect == Dialect.POSTGRES else text
+            out.append(f"{quote}{name}{quote}")
+        else:
+            out.append(text)
         cursor = tok.end + 1
     return "".join(out).strip()
 
