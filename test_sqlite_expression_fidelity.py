@@ -341,6 +341,54 @@ class RowOracle:
         return f"{expression}  ->  {rewritten}: {wanted[row]} instead of {found[row]}"
 
 
+class TruthTestTests(unittest.TestCase):
+    """``x IS TRUE`` is not the comparison ``x IS 1``: SQLite reads ``IS`` and ``IS NOT`` (and the ``IS [NOT] DISTINCT FROM``
+    that are the same operators) with ``TRUE`` or ``FALSE`` on the right, through any parentheses and COLLATE, as a test of the
+    truth of ``x`` (a number other than 0 is true, text is converted first). The rewrite of a comparison with a trigger row
+    must leave it alone, whatever the affinity of the operand."""
+
+    KEYWORDS = ("TRUE", "FALSE")
+    FORMS = ("{k}", "({k})", "(({k}))", "{k} COLLATE NOCASE", "{k} COLLATE BINARY", "({k} COLLATE NOCASE)", "({k}) COLLATE NOCASE")
+    OPERANDS = ("NEW.g", "NEW.i", "NEW.nc", "NEW.x", "(NEW.g)", "NEW.g COLLATE NOCASE", "CAST(NEW.x AS INTEGER)", "NEW.i + 0", "5", "'5'", "NULL")
+
+    def test_the_engine_reads_the_right_operand_through_parentheses_and_collate_as_a_test(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE v (x)")
+        conn.executemany("INSERT INTO v VALUES (?)", [(x,) for x in (None, 0, 1, 5, -1, "0", "1", "5", "a", "", 5.5, 0.0, b"5", "05", " 5")])
+
+        def rows(sql: str) -> List[Any]:
+            return [row[0] for row in conn.execute(f"SELECT {sql} FROM v")]
+
+        for keyword, number in (("TRUE", 1), ("FALSE", 0)):
+            for form in self.FORMS:
+                for operator in ("IS", "IS NOT"):
+                    written = form.format(k=keyword)
+                    with self.subTest(written=written, operator=operator):
+                        self.assertEqual(rows(f"x {operator} {written}"), rows(f"x {operator} {keyword}"))
+                        self.assertNotEqual(rows(f"x {operator} {written}"), rows(f"x {operator} {number}"))  # a test, not a comparison
+            # the other spellings of the operators, and the number that a unary plus makes of the keyword
+            self.assertEqual(rows(f"x IS NOT DISTINCT FROM {keyword}"), rows(f"x IS {keyword}"))
+            self.assertEqual(rows(f"x IS DISTINCT FROM {keyword}"), rows(f"x IS NOT {keyword}"))
+            self.assertEqual(rows(f"x IS +{keyword}"), rows(f"x IS {number}"))
+            self.assertEqual(rows(f"x IS (+{keyword})"), rows(f"x IS {number}"))
+
+    def test_a_test_of_truth_is_evaluated_as_the_original_is(self) -> None:
+        oracle = RowOracle()
+        wrong, refused = [], 0
+        for keyword in self.KEYWORDS:
+            for form in self.FORMS:
+                for operator in ("IS", "IS NOT", "IS NOT DISTINCT FROM", "IS DISTINCT FROM"):
+                    for operand in self.OPERANDS:
+                        for around in ("{e}", "NOT ({e})", "({e}) = 1", "{e} AND NEW.i = '5'", "NEW.g = 5 OR {e}"):
+                            expression = around.format(e=f"{operand} {operator} {form.format(k=keyword)}")
+                            outcome = oracle.judge(expression)
+                            refused += outcome == "refused"
+                            if outcome not in ("same", "refused", "invalid"):
+                                wrong.append(outcome)
+        self.assertEqual(wrong[:3], [])
+        self.assertEqual(refused, 0, "a test of truth is neither refused nor rewritten")
+
+
 class OperatorMixTests(unittest.TestCase):
     """Operators written without parentheses are grouped by SQLite, not by sqlglot (``a = x BETWEEN 0 AND 9`` is
     ``(a = x) BETWEEN 0 AND 9`` for the engine): a rewrite of the operand sqlglot sees would edit another expression. Every
@@ -348,7 +396,10 @@ class OperatorMixTests(unittest.TestCase):
     rewrite (``PrecedenceTableTests`` shows that the table the guard uses is the engine's)."""
 
     BINARY = tuple(operator for operator in PrecedenceTableTests.BINARY if operator not in ("REGEXP", "NOT REGEXP", "MATCH", "NOT MATCH", "->", "->>"))
-    POSTFIX = ("ISNULL", "NOTNULL", "NOT NULL", "IS NULL", "IS NOT NULL", "COLLATE NOCASE")
+    POSTFIX = (
+        "ISNULL", "NOTNULL", "NOT NULL", "IS NULL", "IS NOT NULL", "IS TRUE", "IS NOT TRUE", "IS FALSE", "IS NOT FALSE",
+        "IS NOT DISTINCT FROM TRUE", "IS DISTINCT FROM FALSE", "COLLATE NOCASE",
+    )
     CLOSED = ("IN (0, 1)", "NOT IN (0, 1)", "LIKE 'a' ESCAPE '!'")
 
     @classmethod

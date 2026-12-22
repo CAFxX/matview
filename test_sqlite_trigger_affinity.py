@@ -790,6 +790,22 @@ class OperatorGroupingTests(unittest.TestCase):
         ])
 
 
+class TruthTestViewTests(unittest.TestCase):
+    """``col IS [NOT] [DISTINCT FROM] TRUE`` tests the truth of the column (a number other than 0, text converted first):
+    the view and its materialization agree whatever affinity the column has (the expression-level evidence, on the engine,
+    is ``test_sqlite_expression_fidelity.TruthTestTests``)."""
+
+    def test_every_column_against_every_spelling_of_a_test_of_truth(self) -> None:
+        selects = [
+            f"SELECT id FROM t WHERE {column} {operator} {operand}"
+            for column in COLUMNS
+            for operator in ("IS NOT DISTINCT FROM", "IS DISTINCT FROM", "IS NOT")
+            for operand in ("TRUE", "(FALSE)", "TRUE COLLATE NOCASE")
+        ]
+        selects += [f"SELECT id, {column} IS NOT TRUE COLLATE NOCASE AS b FROM t" for column in ("gt", "gi", "gx")]
+        ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
+
+
 class EngineFactTests(unittest.TestCase):
     """What the rewrite relies on of the engine, probed on the engine in use so that a change of SQLite fails loudly."""
 

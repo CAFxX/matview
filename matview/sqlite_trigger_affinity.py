@@ -365,7 +365,18 @@ class _Rewriter:
         node = self._peel(node)
         return isinstance(node, sqlglot_exp.Tuple) and any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column))
 
+    def _is_truth_test(self, node: sqlglot_exp.Expr) -> bool:
+        """Whether ``node`` is ``x IS [NOT] TRUE`` or ``FALSE`` (``IS [NOT] DISTINCT FROM`` are the same operators): SQLite
+        reads the keyword on the right, through any parentheses and COLLATE, as a test of the truth of ``x``, which
+        converts and compares nothing by affinity or collation (measured on every operand, test_sqlite_expression_fidelity
+        TruthTestTests). A number made of the keyword (``+TRUE``) is an operand of a comparison."""
+        return isinstance(node, (sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ)) and isinstance(
+            self._peel(node.expression), sqlglot_exp.Boolean
+        )
+
     def _comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        if self._is_truth_test(node):
+            return node
         left, right = node.this, node.expression
         if isinstance(self._peel(left), sqlglot_exp.Tuple) or isinstance(self._peel(right), sqlglot_exp.Tuple):
             return self._row_comparison(node)
