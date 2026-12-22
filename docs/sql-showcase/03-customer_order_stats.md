@@ -134,7 +134,7 @@ SELECT
     +paid_orders AS paid_orders,
     +currencies AS currencies
 FROM __matview_store_customer_order_stats
-WHERE order_count >= 2;
+WHERE +(order_count) >= 2;
 ```
 
 </details>

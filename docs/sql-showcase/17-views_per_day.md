@@ -180,7 +180,7 @@ CREATE TABLE __matview_store_views_per_day (
 ```sql
 CREATE INDEX __matview_idx_views_per_day__grp ON __matview_store_views_per_day (
     page,
-    bucket
+    (+bucket)
 );
 ```
 
@@ -191,7 +191,7 @@ CREATE INDEX __matview_idx_views_per_day__grp ON __matview_store_views_per_day (
 
 ```sql
 CREATE INDEX __matview_idx_views_per_day__bucket__g2 ON __matview_store_views_per_day (
-    bucket
+    (+bucket)
 );
 ```
 

@@ -1612,21 +1612,41 @@ Requirements and behaviour:
   affinity. Every column of the materialized view has the affinity and the
   collation SQLite reports for the same column of the original view (registration
   binds the view and checks the installed reader view against it; a difference
-  fails the registration): a column of the view that is a base column, a `CAST` or
-  a compound of them is stored in a column declared with its affinity (`INT`,
-  `TEXT`, `REAL`, `NUMERIC`, `BLOB`) and collation, which converts nothing because
-  the live view returns what that affinity makes of it already; a column of no
-  affinity (an aggregate, an expression) is stored as before and the reader view
-  reads it as `+column`, which keeps the value and drops the affinity (a table
-  column always has one; only such columns lose index use through the reader).
-  Two shapes cannot be stored under their affinity and are refused, with a
-  remedy, at registration and by `generate`: a compound `SELECT` whose arms
-  disagree on the affinity of a column (the live view then answers a filter arm
-  by arm, by each arm's own column; `CAST` the column in the arm that differs),
-  and a `REAL` or `NUMERIC` column that is not a column of a base table, such as
-  `CAST(x AS REAL)` (a table column of that affinity converts what is written:
-  `-0.0` becomes `0.0`, an integral REAL becomes an integer under `NUMERIC`;
-  `CAST` to `INTEGER` or `TEXT`, or `+CAST(...)`, are stored exactly).
+  fails the registration). A column that is a base column, a `CAST` to `INTEGER`
+  or `TEXT`, or a compound of them is stored in a column declared with its
+  affinity (`INT`, `TEXT`, `REAL`, `NUMERIC`, `BLOB`) and collation, which converts
+  nothing because the live view returns what that affinity makes of it already. A
+  `CAST` to `REAL` or `NUMERIC` is stored without an affinity and the reader view
+  reads it as `CAST(column AS REAL|NUMERIC)` (a table column of that affinity would
+  convert what is written: `-0.0` becomes `0.0`, an integral REAL an integer under
+  `NUMERIC`; the cast changes a value that is the result of one no further). A
+  column of no affinity (an aggregate, an expression) is stored as before and read
+  as `+column`, which keeps the value and drops the affinity. An index on a column
+  the reader reads through such an expression is created on the expression
+  (`(+column)`, `(CAST(column AS NUMERIC))`), which SQLite uses for `=`, ranges,
+  `ORDER BY` and `MIN`/`MAX` like an index on the column (measured on 10,000 rows:
+  an equality read costs 19 steps through the reader, 17 on the bare column).
+  The maintenance compares as the original does: a trigger's `NEW.g` has no
+  affinity, so `NEW.g = 5` is rewritten to convert `5` as the `TEXT` column would
+  (comparisons whose conversions already are the original's, such as a join on two
+  `INTEGER` columns, are left alone, so their indexes stay usable), and a stored
+  aggregate keeps none under `HAVING COUNT(*) > '1'`. A comparison whose
+  operand's affinity only the engine knows is refused with a remedy when the
+  maintenance cannot read the carried operand as the original does (a row value
+  `(a, b) = (1, 2)` over a trigger row, for example).
+  A compound `SELECT` whose arms are columns of different affinities has no
+  affinity in SQLite 3.44 and later, and a filter on it is answered by the plan (a
+  filter pushed into the arms compares by each arm's affinity); the materialized
+  view stores the column without one, which is one of those answers, and says so at
+  registration (`SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT`; `CAST` the arms to one
+  type to make every plan agree). Arms that cannot be stored under any affinity (an
+  `INTEGER` column next to a `REAL` one: no table column keeps every value) are
+  refused with a remedy (`CAST` or `+` the arms), and so is any mixed compound
+  before SQLite 3.44, which gives the column the affinity of the first arm. SQLite
+  before 3.44 reports no type for a `CAST` or for a column declared `BLOB` or
+  without a type: registration then reads the affinity from a table created from
+  the view, and tells such a column from an expression by its source (a source it
+  cannot trace is refused).
 - **STRICT backing tables (opt-in).** `--sqlite-strict-backing` declares a table
   STRICT only when every column's value type is fixed by the plan: no-affinity
   `BLOB` columns become `ANY` (same semantics), maintained counters and `COUNT`

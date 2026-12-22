@@ -183,7 +183,7 @@ CREATE TABLE __matview_store_views_per_minute (
 ```sql
 CREATE INDEX __matview_idx_views_per_minute__grp ON __matview_store_views_per_minute (
     page,
-    bucket
+    (+bucket)
 );
 ```
 
@@ -194,7 +194,7 @@ CREATE INDEX __matview_idx_views_per_minute__grp ON __matview_store_views_per_mi
 
 ```sql
 CREATE INDEX __matview_idx_views_per_minute__bucket__g2
-    ON __matview_store_views_per_minute (bucket);
+    ON __matview_store_views_per_minute ((+bucket));
 ```
 
 </details>
