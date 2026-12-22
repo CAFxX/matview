@@ -895,6 +895,43 @@ class SQLiteCollationTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+        # SQLite identifier matching folds ASCII A-Z only: main."T" is shadowed
+        # by temp."t", whereas main."Ä" is NOT shadowed by temp."ä".
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute('CREATE TABLE "T" (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT')
+            conn.execute('CREATE TEMP TABLE "t" (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)')
+            conn.execute('CREATE TABLE "Ä" (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT')
+            conn.execute('INSERT INTO "Ä" VALUES (1, 1, 10)')
+            conn.execute('CREATE TEMP TABLE "ä" (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)')
+            conn.execute('INSERT INTO temp."ä" VALUES (1, 1, 999)')
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            with self.assertRaises(UnsupportedMaterializedViewError) as ctx:
+                mgr.register_view('CREATE VIEW mv_upper AS SELECT g, SUM(v) AS s FROM main."T" GROUP BY g')
+            self.assertIn("session_dependent", str(ctx.exception))
+            self.assertIn("temporary relations named T", str(ctx.exception))
+            self.assertIn("Remedy:", str(ctx.exception))
+
+            try:
+                mgr.register_view('CREATE VIEW mv_umlaut AS SELECT g, SUM(v) AS s FROM main."Ä" GROUP BY g')
+            except UnsupportedMaterializedViewError as exc:
+                self.fail(f"main.\"Ä\" must not be treated as shadowed by temp.\"ä\": {exc}")
+            conn.execute('CREATE VIEW live_umlaut AS SELECT g, SUM(v) AS s FROM main."Ä" GROUP BY g')
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_umlaut ORDER BY g").fetchall(),
+                conn.execute("SELECT * FROM live_umlaut ORDER BY g").fetchall(),
+            )
+            conn.execute('INSERT INTO main."Ä" VALUES (2, 1, 25)')
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_umlaut ORDER BY g").fetchall(),
+                conn.execute("SELECT * FROM live_umlaut ORDER BY g").fetchall(),
+            )
+        finally:
+            conn.close()
+
 
 @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
 class PostgresOutputAndDependencyTests(unittest.TestCase):
