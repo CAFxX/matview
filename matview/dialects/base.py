@@ -26,6 +26,7 @@ from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, Sco
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
+    _is_keyword_token,
     _is_plain_ascii_identifier,
     _is_simple_column_expr,
     _is_untyped_null_expr,
@@ -36,6 +37,7 @@ from ..sql_frontend import (
     _split_top_level,
     _sqlite_type_affinity,
     _strip_outer_ident_quotes,
+    _tokenize_column_def,
     _tokenize_sql,
     _unquote_ident,
     _unwrap_outer_parens,
@@ -380,7 +382,7 @@ class DialectBaseMixin(MixinHost):
     ) -> Optional[Tuple[str, str, str, bool, str, List[Any]]]:
         """Parse one SQLite column definition into
         ``(raw_ident_sql, name, base_type, has_type_args, rest_sql, tail_tokens)``."""
-        toks = _tokenize_sql(line_s, read="sqlite")
+        toks = _tokenize_column_def(line_s, read="sqlite")
         if len(toks) < 2:
             return None
         first = toks[0]
@@ -416,7 +418,7 @@ class DialectBaseMixin(MixinHost):
     @staticmethod
     def _extract_table_pk_cols(line_s: str, *, dialect: Dialect) -> Optional[List[str]]:
         """If ``line_s`` is a table-level ``PRIMARY KEY (...)`` constraint, return its column names."""
-        toks = _tokenize_sql(line_s, read=_sqlglot_dialect(dialect))
+        toks = _tokenize_column_def(line_s, read=_sqlglot_dialect(dialect))
         if not toks:
             return None
         lp_idx: Optional[int] = None
@@ -481,7 +483,7 @@ class DialectBaseMixin(MixinHost):
             if pk_cols is not None:
                 pks = pk_cols
                 continue
-            toks = _tokenize_sql(line_s, read="sqlite")
+            toks = _tokenize_column_def(line_s, read="sqlite")
             if not toks:
                 continue
             if toks[0].token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
@@ -510,7 +512,7 @@ class DialectBaseMixin(MixinHost):
             if base in self._SQLITE_FIXED_TYPES:
                 width += 8
                 continue
-            rtoks = _tokenize_sql(rest, read="sqlite")
+            rtoks = _tokenize_column_def(rest, read="sqlite")
             if (
                 base in ("VARCHAR", "CHAR")
                 and len(rtoks) >= 2
@@ -576,7 +578,7 @@ class DialectBaseMixin(MixinHost):
             line_s = line.strip()
             parsed = self._sqlite_parse_col_def_line(line_s)
             if parsed is None:
-                toks = _tokenize_sql(line_s, read="sqlite")
+                toks = _tokenize_column_def(line_s, read="sqlite")
                 is_table_constraint = bool(toks) and (
                     toks[0].token_type in self._SQLITE_TABLE_CONSTRAINT_TOKENS
                     or (
@@ -679,7 +681,7 @@ class DialectBaseMixin(MixinHost):
                         pk_cols_lower.add(_unquote_ident(part, dialect=self.dialect).lower())
             normalized_defs: List[str] = []
             for line in col_defs_sql:
-                toks = _tokenize_sql(line, read="mysql")
+                toks = _tokenize_column_def(line, read="mysql")
                 if (
                     len(toks) >= 2
                     and toks[0].token_type not in self._SQLITE_TABLE_CONSTRAINT_TOKENS
@@ -687,8 +689,7 @@ class DialectBaseMixin(MixinHost):
                         toks[0].token_type == SQLGlotTokenType.IDENTIFIER
                         or toks[0].text.upper() not in self._SQLITE_TABLE_CONSTRAINT_WORDS
                     )
-                    and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
-                    and toks[1].text.upper() == "TIMESTAMP"
+                    and _is_keyword_token(toks[1], "TIMESTAMP")
                 ):
                     fsp_s: Optional[str] = None
                     head_end = toks[1].end + 1
@@ -706,26 +707,19 @@ class DialectBaseMixin(MixinHost):
                     head = line[:head_end]
                     tail = line[head_end:]
                     is_generated = any(
-                        (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "GENERATED")
+                        _is_keyword_token(t, "GENERATED")
                         or (
                             i + 1 < len(tail_toks)
-                            and t.token_type != SQLGlotTokenType.IDENTIFIER
-                            and t.text.upper() == "AS"
+                            and _is_keyword_token(t, "AS")
                             and tail_toks[i + 1].token_type == SQLGlotTokenType.L_PAREN
                         )
                         for i, t in enumerate(tail_toks)
                     )
                     has_default = any(
-                        t.token_type == SQLGlotTokenType.DEFAULT
-                        or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "DEFAULT")
-                        for t in tail_toks
+                        t.token_type == SQLGlotTokenType.DEFAULT or _is_keyword_token(t, "DEFAULT") for t in tail_toks
                     )
                     has_on_update = any(
-                        i + 1 < len(tail_toks)
-                        and t.token_type != SQLGlotTokenType.IDENTIFIER
-                        and t.text.upper() == "ON"
-                        and tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER
-                        and tail_toks[i + 1].text.upper() == "UPDATE"
+                        i + 1 < len(tail_toks) and _is_keyword_token(t, "ON") and _is_keyword_token(tail_toks[i + 1], "UPDATE")
                         for i, t in enumerate(tail_toks)
                     )
                     if not is_generated and not has_default and not has_on_update:
@@ -739,8 +733,8 @@ class DialectBaseMixin(MixinHost):
                         not_null_pair: Optional[Tuple[Any, Any]] = None
                         for i in range(len(tail_toks) - 1):
                             if (
-                                (tail_toks[i].token_type == SQLGlotTokenType.NOT or (tail_toks[i].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i].text.upper() == "NOT"))
-                                and (tail_toks[i + 1].token_type == SQLGlotTokenType.NULL or (tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i + 1].text.upper() == "NULL"))
+                                (tail_toks[i].token_type == SQLGlotTokenType.NOT or _is_keyword_token(tail_toks[i], "NOT"))
+                                and (tail_toks[i + 1].token_type == SQLGlotTokenType.NULL or _is_keyword_token(tail_toks[i + 1], "NULL"))
                             ):
                                 not_null_pair = (tail_toks[i], tail_toks[i + 1])
                                 break
@@ -750,9 +744,7 @@ class DialectBaseMixin(MixinHost):
                         elif is_pk_col:
                             line = f"{head} NOT NULL DEFAULT {cur_ts}{tail}"
                         elif not any(
-                            t.token_type == SQLGlotTokenType.NULL
-                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")
-                            for t in tail_toks
+                            t.token_type == SQLGlotTokenType.NULL or _is_keyword_token(t, "NULL") for t in tail_toks
                         ):
                             line = f"{head} NULL DEFAULT NULL{tail}"
                 normalized_defs.append(line)

@@ -461,6 +461,7 @@ jobs:
             --task "python3 test_p1_user_view_indexes.py" \
             --task "python3 test_sqlite_table_shapes.py" \
             --task "python3 test_sqlite_name_resolution.py" \
+            --task "python3 test_keyword_column_names.py" \
             --task "python3 test_sqlite_implicit_rowid.py" \
             --task "python3 test_sqlite_schema_lifecycle.py" \
             --task "python3 test_p1_packaging_version.py" \
@@ -1012,6 +1013,7 @@ jobs:
             --task "python3 test_binding.py" \
             --task "python3 test_engine_dependencies.py" \
             --task "python3 test_group_key_collation.py" \
+            --task "python3 test_keyword_column_names.py NativeMysql" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \
@@ -1225,6 +1227,7 @@ jobs:
             --task "python3 test_binding.py" \
             --task "python3 test_engine_dependencies.py" \
             --task "python3 test_group_key_collation.py" \
+            --task "python3 test_keyword_column_names.py NativeMysql" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \

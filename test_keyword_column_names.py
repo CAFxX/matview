@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""A column named like a SQL keyword behaves exactly like any other column name.
+
+Regression origin (post-merge audit of the regex-elimination change): on MySQL/MariaDB a
+backing-table column named ``execute``/``prepare``/``call``/``optimize`` lost its
+``NULL DEFAULT NULL`` (sqlglot reads a leading command keyword as a command and swallows the rest of the
+fragment), so a nullable ``TIMESTAMP(3)`` column took the current time on a NULL under
+``explicit_defaults_for_timestamp=OFF`` (wrong rows); and a GROUP BY on ``start``/``merge``/``truncate``/...
+was refused ("cannot derive the comparison collation").
+
+The keyword set is not hand-picked: it is every word the sqlglot tokenizers and parsers of the MySQL,
+PostgreSQL and SQLite dialects know (token types, tokenizer keywords, constraint/property/function
+parsers), and, natively, every word the server itself lists (``information_schema.KEYWORDS`` /
+``pg_get_keywords()``).
+
+Two oracles, neither derived from the generated SQL:
+
+* offline (all four dialects): the backing-table DDL of a table whose columns carry keyword names equals,
+  column by column, the DDL of the same table with neutral names (a metamorphic property: the name must not
+  change anything else); and no registration is refused for a name alone.
+* native (SQLite always; MySQL/MariaDB with ``MYSQL_DSN``): the materialized view equals the original
+  view executed on the same database, exactly, after initial population and after DML.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import unittest
+import warnings
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
+
+from matview import MaterializedViewManager, generate_materialized_view
+from matview.engines import Dialect
+from matview.sql_frontend import quote_sql_identifier
+
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def sqlglot_keywords() -> List[str]:
+    """Every word the MySQL, PostgreSQL and SQLite sqlglot dialects treat specially, lower-cased and sorted."""
+    from sqlglot.dialects.dialect import Dialect as SqlglotDialect
+    from sqlglot.tokens import TokenType
+
+    words = {t.name for t in TokenType}
+    for name in ("mysql", "postgres", "sqlite"):
+        dialect = SqlglotDialect.get_or_raise(name)
+        tokenizer, parser = dialect.tokenizer_class, dialect.parser_class
+        for key in tokenizer.KEYWORDS:
+            words.add(key.split()[0])
+        for attr in ("FUNCTIONS", "CONSTRAINT_PARSERS", "PROPERTY_PARSERS", "NO_PAREN_FUNCTIONS", "SCHEMA_UNNAMED_CONSTRAINTS"):
+            words.update(key for key in getattr(parser, attr, ()) if isinstance(key, str))
+    return sorted({w.lower() for w in words if _WORD.fullmatch(w) and len(w) <= 60})
+
+
+KEYWORDS: List[str] = sqlglot_keywords()
+
+# The words that broke before the fix, kept explicit so a change to the generated list cannot drop them.
+KNOWN_BAD = (
+    "execute", "prepare", "call", "optimize", "start", "merge", "truncate", "charset", "copy", "cache", "pivot",
+    "nullable", "glob", "distinctrow", "force", "ignore", "partitioned_by", "qualify", "straight_join",
+    "tablesample", "uncache", "unpivot", "_binary", "auto_increment", "begin", "commit", "rollback", "set",
+    "show", "use", "describe", "fetch", "rename", "command", "timestamp", "default", "generated", "null",
+    "not", "on", "update", "primary", "key", "collate", "unique", "as",
+)
+
+
+def _quote(name: str, engine: str) -> str:
+    return f'"{name}"' if engine.split(":")[0] in ("sqlite", "postgres") else f"`{name}`"
+
+
+def _chunks(items: Sequence[str], size: int) -> List[List[str]]:
+    return [list(items[i : i + size]) for i in range(0, len(items), size)]
+
+
+def _column_lines(ddl: str) -> List[str]:
+    """The column-definition lines of a generated ``CREATE TABLE`` (one per line, as `_create_table_ddl` emits)."""
+    lines = [line.strip().rstrip(",") for line in ddl.splitlines()[1:]]
+    return [line for line in lines if line and not line.startswith(")")]
+
+
+def _by_column_name(lines: Sequence[str]) -> Dict[str, str]:
+    """Column lines keyed by their (unquoted) leading name."""
+    out: Dict[str, str] = {}
+    for line in lines:
+        first = line.split(" ", 1)[0]
+        out[first.strip('"`')] = line
+    return out
+
+
+def _plan_ddl(engine: str, names: Sequence[str], column_type: str) -> List[str]:
+    cols = ", ".join(f"{_quote(n, engine)} {column_type}" for n in names)
+    schema = f"CREATE TABLE t (id INT PRIMARY KEY, {cols});"
+    select = ", ".join(["id", *(_quote(n, engine) for n in names)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        plan = generate_materialized_view(
+            schema, f"CREATE VIEW mv AS SELECT {select} FROM t", dialect=engine, ignore_limitations=True
+        )
+    return _column_lines(plan.backing_table_ddl)
+
+
+# Declared types of the keyword-named columns, per engine. TIMESTAMP is the MySQL/MariaDB case that produced
+# wrong rows; the others pin that nothing else depends on the name either.
+COLUMN_TYPES: Dict[str, Tuple[str, ...]] = {
+    "sqlite": ("INTEGER NOT NULL", "TEXT"),
+    "postgres:17": ("TIMESTAMP(3)",),
+    "mysql:8.4": ("TIMESTAMP(3) NULL", "TIMESTAMP NOT NULL", "TIMESTAMP(6) NOT NULL", "INT NOT NULL"),
+    "mariadb:11.4": ("TIMESTAMP(3) NULL", "TIMESTAMP NOT NULL"),
+}
+
+
+class KeywordNamedColumnDDL(unittest.TestCase):
+    """The backing-table DDL does not depend on whether a column is named like a keyword."""
+
+    def test_the_known_bad_words_are_in_the_generated_list(self) -> None:
+        self.assertGreater(len(KEYWORDS), 800)
+        # `auto_increment`, `nullable`, ... are parser words; the engine-reserved ones are quoted by the generator.
+        missing = [w for w in KNOWN_BAD if w not in KEYWORDS and w not in ("command", "partitioned_by", "_binary")]
+        self.assertEqual(missing, [])
+
+    def test_a_nullable_timestamp_named_like_a_command_keeps_its_explicit_null_default(self) -> None:
+        """MySQL/MariaDB with explicit_defaults_for_timestamp=OFF turn an unattributed TIMESTAMP into NOT NULL
+        DEFAULT CURRENT_TIMESTAMP, so every nullable TIMESTAMP column is declared NULL DEFAULT NULL, whatever it is
+        named (sqlglot reads a leading `execute`/`prepare` as a command and swallows the rest of the line)."""
+        for engine in ("mysql:8.4", "mariadb:11.4"):
+            for name in ("execute", "prepare", "plain"):
+                with self.subTest(engine=engine, name=name):
+                    lines = _by_column_name(_plan_ddl(engine, [name], "TIMESTAMP(3) NULL"))
+                    self.assertEqual(lines[name], f"{name} TIMESTAMP(3) NULL DEFAULT NULL")
+
+    def test_words_a_server_cannot_read_bare_are_quoted_in_the_generated_ddl(self) -> None:
+        """Measured on MySQL 8.4/9.7, MariaDB 10.11-12.3 (`CREATE TABLE t (rank INT)` is a syntax error) and
+        PostgreSQL 15-19 (`left`); the reserved-word list of an earlier version missed them."""
+        cases = {"mysql:8.4": ("rank", "groups", "read", "system", "lead", "_utf8mb4"), "mariadb:11.4": ("rank", "write", "_latin1")}
+        cases["postgres:17"] = ("left", "natural", "tablesample")
+        for engine, names in cases.items():
+            for name in names:
+                with self.subTest(engine=engine, name=name):
+                    lines = _by_column_name(_plan_ddl(engine, [name], "INT"))
+                    self.assertTrue(lines[name].startswith(_quote(name, engine) + " "), lines[name])
+
+    def _assert_same_definitions(self, engine: str) -> None:
+        names_all = sorted({*KEYWORDS, *KNOWN_BAD})
+        for column_type in COLUMN_TYPES[engine]:
+            bad: List[Tuple[str, str, str]] = []
+            plain = [f"c{i}" for i in range(100)]
+            want = _by_column_name(_plan_ddl(engine, plain, column_type))  # the neutral names, planned once
+            for names in _chunks(names_all, 100):
+                got = _by_column_name(_plan_ddl(engine, names, column_type))
+                for name, plain_name in zip(names, plain):
+                    g, w = got.get(name, "<missing>"), want[plain_name]
+                    # The name is spelled bare or quoted; everything after it must be identical.
+                    head = next((sp for sp in (name, _quote(name, engine)) if g.startswith(sp + " ")), None)
+                    if head is None or w[len(plain_name) :] != g[len(head) :]:
+                        bad.append((name, g, w))
+            self.assertEqual(bad[:5], [], f"{engine} {column_type}: {len(bad)} column(s) differ")
+
+    def test_sqlite_column_definitions_do_not_depend_on_the_name(self) -> None:
+        self._assert_same_definitions("sqlite")
+
+    def test_postgres_column_definitions_do_not_depend_on_the_name(self) -> None:
+        self._assert_same_definitions("postgres:17")
+
+    def test_mysql_column_definitions_do_not_depend_on_the_name(self) -> None:
+        self._assert_same_definitions("mysql:8.4")
+
+    def test_mariadb_column_definitions_do_not_depend_on_the_name(self) -> None:
+        self._assert_same_definitions("mariadb:11.4")
+
+
+
+def _native_names(dsn: str) -> List[str]:
+    """The generated list plus every word the MySQL/MariaDB server itself lists."""
+    import pymysql
+
+    parsed = urlparse(dsn)
+    conn = pymysql.connect(
+        host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+        password=parsed.password or "", database=parsed.path.lstrip("/") or None,
+    )
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT WORD FROM information_schema.KEYWORDS")
+            engine_words = [str(r[0]) for r in cur.fetchall()]
+        except pymysql.err.Error:  # MariaDB has no such table
+            engine_words = []
+    finally:
+        conn.close()
+    return sorted({w.lower() for w in engine_words if _WORD.fullmatch(w) and len(w) <= 60} | {*KEYWORDS, *KNOWN_BAD})
+
+
+def mysql_dsn() -> Optional[str]:
+    return os.environ.get("MYSQL_DSN") or None
+
+
+class MysqlServerMixin:
+    """A native MySQL/MariaDB connection whose TIMESTAMP columns behave as on servers configured for the legacy
+    implicit defaults (``explicit_defaults_for_timestamp=OFF``), and the live-view comparison helpers."""
+
+    _pymysql: Any
+    _conn_args: Dict[str, Any]
+    names: List[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import pymysql
+
+        cls._pymysql = pymysql
+        parsed = urlparse(mysql_dsn() or "")
+        cls._conn_args = dict(
+            host=parsed.hostname or "127.0.0.1", port=parsed.port or 3306, user=parsed.username or "root",
+            password=parsed.password or "", database=parsed.path.lstrip("/") or None, charset="utf8mb4",
+        )
+        cls.names = _native_names(mysql_dsn() or "")
+
+    def _connect(self) -> Any:
+        conn = self._pymysql.connect(autocommit=False, **self._conn_args)
+        conn.cursor().execute("SET SESSION explicit_defaults_for_timestamp = OFF")
+        return conn
+
+    def _equal(self, cur: Any, mv: str, live: str, tag: str) -> None:
+        cur.execute(f"SELECT * FROM {mv}")
+        got = sorted(cur.fetchall(), key=repr)
+        cur.execute(live)
+        want = sorted(cur.fetchall(), key=repr)
+        unittest.TestCase().assertEqual(got, want, tag)
+
+    def _drop(self, mgr: Any, cur: Any, view: str) -> None:
+        try:
+            mgr.drop_view(view)
+        except Exception:  # noqa: BLE001 - cleanup of a view that may not have registered
+            pass
+        cur.execute("DROP TABLE IF EXISTS kw_t")
+
+
+class NativeSqlite(unittest.TestCase):
+    def test_every_word_sqlite_rejects_as_a_bare_name_is_quoted(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        unquoted = []
+        for word in sorted({*KEYWORDS, *KNOWN_BAD}):
+            try:
+                conn.execute(f"CREATE TABLE pt ({word} INT)")
+                conn.execute(f"INSERT INTO pt ({word}) VALUES (1)")
+                conn.execute(f"SELECT {word}, pt.{word} FROM pt WHERE {word} = 1 GROUP BY {word}")
+                conn.execute(f"UPDATE pt SET {word} = {word} + 1")
+            except sqlite3.Error:
+                if quote_sql_identifier(word, Dialect.SQLITE) == word:
+                    unquoted.append(word)
+            finally:
+                conn.execute("DROP TABLE IF EXISTS pt")
+        self.assertEqual(unquoted, [], "SQLite rejects these as bare column names but matview emits them bare")
+
+
+@unittest.skipUnless(mysql_dsn(), "MYSQL_DSN not set (native MySQL/MariaDB only)")
+class NativeMysql(MysqlServerMixin, unittest.TestCase):
+    """MySQL/MariaDB: the materialized view equals the live view for every keyword-named column."""
+
+    def test_every_word_the_server_rejects_as_a_bare_name_is_quoted(self) -> None:
+        """Measured on the server under test: PREPARE parses without executing, error 1064 is a syntax error."""
+        conn = self._connect()
+        cur = conn.cursor()
+        unquoted = []
+        try:
+            for word in self.names:
+                for stmt in (
+                    f"CREATE TABLE pt_probe (id INT, {word} INT)",
+                    f"SELECT {word}, s.{word} FROM (SELECT 1 AS {word}) AS s WHERE {word} = 1 GROUP BY {word}, s.{word}",
+                ):
+                    try:
+                        cur.execute("PREPARE p FROM %s", (stmt,))
+                        cur.execute("DEALLOCATE PREPARE p")
+                    except self._pymysql.err.Error as exc:
+                        if exc.args[0] == 1064 and quote_sql_identifier(word, Dialect.MYSQL) == word:
+                            unquoted.append(word)
+                        break
+        finally:
+            conn.close()
+        self.assertEqual(unquoted, [], "the server rejects these as bare column names but matview emits them bare")
+
+    def _check_timestamp_columns(self, chunk: Sequence[str], tag: str) -> None:
+        """NULL stays NULL in a nullable TIMESTAMP(3)/DATETIME(3) column named by every word of `chunk`."""
+        conn = self._connect()
+        cur = conn.cursor()
+        cur.execute("DROP TABLE IF EXISTS kw_t")
+        decls = [f"`{n}` TIMESTAMP(3) NULL" if i % 2 == 0 else f"`{n}` DATETIME(3) NULL" for i, n in enumerate(chunk)]
+        cur.execute(f"CREATE TABLE kw_t (id INT PRIMARY KEY, {', '.join(decls)}) ENGINE=InnoDB")
+        conn.commit()
+        keys = ", ".join(f"`{n}`" for n in chunk)
+        live = f"SELECT id, {keys} FROM kw_t"
+        mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+        try:
+            cur.execute("INSERT INTO kw_t (id) VALUES (1)")  # every keyword-named column NULL
+            cur.execute(
+                f"INSERT INTO kw_t (id, `{chunk[0]}`, `{chunk[1]}`) VALUES (2, '2024-01-02 03:04:05.678', '2024-05-06 07:08:09.123')"
+            )
+            conn.commit()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view(f"CREATE VIEW kw_v AS {live};")
+            self._equal(cur, "kw_v", live, f"{tag} populated")
+            cur.execute("INSERT INTO kw_t (id) VALUES (3)")
+            cur.execute(f"UPDATE kw_t SET `{chunk[0]}` = NULL WHERE id = 2")
+            cur.execute(f"UPDATE kw_t SET `{chunk[1]}` = '2020-02-02 02:02:02.002' WHERE id = 1")
+            conn.commit()
+            self._equal(cur, "kw_v", live, f"{tag} after DML")
+        finally:
+            conn.rollback()
+            self._drop(mgr, cur, "kw_v")
+            conn.commit()
+            conn.close()
+
+    def test_timestamp_columns_named_like_a_command(self) -> None:
+        """The audit's repro: sqlglot reads a leading `execute`/`prepare` as a command and swallows the rest of the
+        column definition (`call` and `optimize` are reserved words, so they were always quoted)."""
+        self._check_timestamp_columns(["execute", "prepare"], "commands")
+
+    def test_timestamp_columns_named_like_keywords(self) -> None:
+        for chunk_no, chunk in enumerate(_chunks(self.names, 90)):
+            self._check_timestamp_columns(chunk, f"chunk {chunk_no}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1410,11 +1410,31 @@ MUTANTS = (
     Mutant(
         name="mysql-backing-timestamp-omits-explicit-null",
         source_path="matview/dialects/base.py",
-        original='                        elif not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
-        replacement='                        elif False and not any(\n                            t.token_type == SQLGlotTokenType.NULL\n                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")\n                            for t in tail_toks\n                        ):\n                            line = f"{head} NULL DEFAULT NULL{tail}"',
+        original='                        elif not any(\n                            t.token_type == SQLGlotTokenType.NULL or _is_keyword_token(t, "NULL") for t in tail_toks\n                        ):',
+        replacement='                        elif False and not any(\n                            t.token_type == SQLGlotTokenType.NULL or _is_keyword_token(t, "NULL") for t in tail_toks\n                        ):',
         target_test=(
             "test_native_result_types.MySQLPlannedResultTypeTests."
             "test_temporal_precision_introspection_and_expression_types"
+        ),
+    ),
+    Mutant(
+        name="column-definition-tokenizer-reads-commands",
+        source_path="matview/sql_frontend.py",
+        original="    return _tokenize_sql(sql, read=read, commands=False)\n\n\ndef _dollar_quote_spans",
+        replacement="    return _tokenize_sql(sql, read=read)\n\n\ndef _dollar_quote_spans",
+        target_test=(
+            "test_keyword_column_names.KeywordNamedColumnDDL."
+            "test_a_nullable_timestamp_named_like_a_command_keeps_its_explicit_null_default"
+        ),
+    ),
+    Mutant(
+        name="bare-unsafe-names-are-not-quoted",
+        source_path="matview/sql_frontend.py",
+        original="        or raw.lower() in BARE_UNSAFE_NAMES.get(dialect.value, ())\n",
+        replacement="",
+        target_test=(
+            "test_keyword_column_names.KeywordNamedColumnDDL."
+            "test_words_a_server_cannot_read_bare_are_quoted_in_the_generated_ddl"
         ),
     ),
     Mutant(

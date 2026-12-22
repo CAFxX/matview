@@ -25,6 +25,7 @@ from .engines import (
     _sqlglot_dialect,
 )
 from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
+from .reserved_words import BARE_UNSAFE_NAMES
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -162,6 +163,16 @@ def _heredoc_tokenizer(sg_read: str) -> Any:
         tokenizer_cls = _HeredocTokenizer
         _HEREDOC_TOKENIZER_CLASSES[sg_read] = tokenizer_cls
     return tokenizer_cls(dialect=sg_read)
+
+
+def _tokenize_column_def(sql: str, read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite") -> List[Any]:
+    """Tokens of one column definition (``name type constraint...``) or table constraint line.
+
+    A column definition is a fragment, never a statement, so the dialect's command keywords do not apply: a
+    column named ``execute``, ``prepare``, ``call`` or ``optimize`` is a name, and its type and constraints are
+    still tokens (read as a statement, sqlglot turns the rest of the line into one string).
+    """
+    return _tokenize_sql(sql, read=read, commands=False)
 
 
 def _dollar_quote_spans(sql: str, sg_read: str) -> List[Tuple[int, int]]:
@@ -705,6 +716,7 @@ def _identifier_needs_quotes(raw: str, dialect: Dialect) -> bool:
     """
     return (
         raw.upper() in _SQL_RESERVED_KEYWORDS
+        or raw.lower() in BARE_UNSAFE_NAMES.get(dialect.value, ())
         or not _is_plain_ascii_identifier(raw)
         or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))
     )
