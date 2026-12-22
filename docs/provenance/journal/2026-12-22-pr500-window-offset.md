@@ -95,3 +95,35 @@ Round 2, fix/p500 on master 4df13216 (journal commit follows 4b87e87a): 1 DONE (
 Differential master vs branch: 640 plans, 0 differences (598 compile identically, 42 identically refused). Gates: ruff clean, pyright 0 errors, no-regex and matrix tests OK, full test_binding.py native OK on MariaDB 11.8.9 (41 s), MySQL 8.4.13 (44 s), PostgreSQL 18.7 (27 s).
 TODO-ready (added as H22-09 and H22-10 in TODO.md): SQLite alias rename/replace/show registers, then INSERT fails "no such column" (reproduced; PG 18 "same for rename" did NOT reproduce: UNVERIFIED); SQLite label case of an unaliased column written G is G, live view g.
 Not fixed: table aliases are outside the keyword quoting. Not run natively: MariaDB 10.11/11.4/12/13, MySQL 9.x, PostgreSQL 15/19.
+
+## Round 3 (2026-12-22): fixes from the delta review of c81801da
+
+Agent: same Sonnet 5.5 subagent; master unchanged at 4df13216.
+
+### Brief (verbatim)
+
+Delta review of fix/p500 c81801da: FIX-THEN-MERGE, no production defect (journal ~/.cache/matview-work/review-p500b-2026-12-22.md; claims UNVERIFIED until reproduced). Round 3, one commit each, same rules (no git stash, own branch, shared scratchpad hygiene): (1) the one real fault survivor: adding `)` to the PG name positions (`ALIAS, DOT`) keeps all keyword tests green, yet PG `SELECT id, ROW_NUMBER() OVER w AS r FROM t WHERE g IN (1, 2) WINDOW w AS (ORDER BY id)` is then refused: add that view as a PG clause case + a curated mutant, fail-first; (2) TODO H22-09 is wrong for PG 18: it does reproduce on master too once the WHERE uses the alias: `SELECT rename.id FROM t AS rename WHERE rename.g > 1` (also `show`) registers, then INSERT into t fails 'missing FROM-clause entry for table': verify and replace the 'not reproduced/UNVERIFIED' text; (3) stale text: TODO-DONE says 37 native views and 466 name shapes, the code has 42 and 501; one test docstring still says every PG text stays as written: fix; (4) `_follows_limit` rescans per OFFSET token (quadratic): 1,000 uses of `offset` 0.16 s, 16,000 uses 41 s (master 0.16 s): make the scan linear (track the open-LIMIT state incrementally per paren depth), with a bounded-time test on 16,000 uses (assert a generous bound or compare scaling ratio deterministically, not wall-clock flakiness: e.g. count token visits) and keep all existing tests/mutants green; (5) journal: append "Round 3" (brief verbatim, probes, final report verbatim) last commit. Gates: ruff, pyright 0, no-regex, touched modules, native MariaDB 11.8/MySQL 8.4/PG 18 for the touched classes, mutant name diff vs master 0 lost. Report <=6 lines with head SHA (git ls-remote).
+
+### Probes
+
+- (1) With `R_PAREN` added to the PostgreSQL name positions, the new offline tests fail on assertions (is-a-name helper, parsed WHERE on three dialects); reproduced as claimed. The view is added as a native PostgreSQL shape (39 views) and as curated mutant `keyword-column-postgres-name-after-a-closing-parenthesis`.
+- (2) PostgreSQL 18.7, master 4df13216 and fix/p500 identical: `SELECT rename.id FROM t AS rename WHERE rename.g > 1` and the `show` form register and the next INSERT fails `missing FROM-clause entry for table`; `replace`, no WHERE and an ordinary alias are exact. Reproduced as claimed; round 2's probe had no WHERE (my miss, not the review's). TODO H22-09 rewritten.
+- (3) Counts recomputed from the code: 42 native views per MySQL/MariaDB engine, 39 PostgreSQL views, 501 offline name shapes, 53 clause shapes, 28 more SQLite shapes than master (47 vs 19). Docstring fixed.
+- (4) Counting token reads through a counting list (deterministic): old scan 51.8 reads per token at 100 uses and 801.8 at 1,600; new pass 3.5 at both (16,000 uses 0.27 s). The new pass differs from the old walk in one edge (a qualified `t.limit` between a LIMIT and an OFFSET hid the LIMIT in the old walk); the random-stream test against the backward definition exposed it and the definition in the test was changed to skip qualified names, deliberately.
+
+### Decisions
+
+- Linear scan by a forward pass with a stack of per-parenthesis states (`_open_limit_flags`), computed once per text and passed to the two predicates, instead of a cache or memo inside `_follows_limit` (hidden state) or restricting the walk length (changes results). The backward definition stays in the test as the independent oracle.
+- Bounded-time test by token reads, not wall clock, per the brief.
+- Commits: one per item (1, 2, 3, 4) plus this journal; item 1 is test-only (the production code was already right).
+
+### Gates (final code)
+
+ruff clean; pyright 0 errors; no-regex, CI-matrix, SQLite name-resolution and WindowKeywordClauseTests OK; native WindowKeywordClauseTests OK on MariaDB 11.8.9 (61 s), MySQL 8.4.13 (67 s) and PostgreSQL 18.7 (with the offline set, 25 s); 43 faults over the final code all killed; keyword mutants 46/46 killed (42 s, --jobs 2); mutant names vs master: 540 on master, 0 lost, 583 now; differential master vs branch on the 640-plan corpus: 0 differences (42 identically refused). `p500-*` containers and worktrees removed.
+
+### Final report (verbatim)
+
+Round 3, fix/p500 (journal commit follows 7c908515; master still 4df13216):
+1 DONE: PG view with `)` before WINDOW added as clause test + native shape + mutant; the `)` fault is killed by assertions. 2 DONE: H22-09 reproduces on PG 18.7 (rename and show with a WHERE; replace does not), TODO text replaced.
+3 DONE: 42 views, 39 PG views, 501 name shapes; docstring fixed. 4 DONE: one-pass `_open_limit_flags` (801.8 -> 3.5 token reads per token at 1,600 uses; 16,000 uses 0.27 s); deterministic token-read test plus a 400-stream equivalence test; one edge differs deliberately (a qualified `t.limit` is skipped).
+Gates: ruff, pyright 0, no-regex, native MariaDB 11.8.9 / MySQL 8.4.13 / PG 18.7 OK on the touched classes, 43 faults killed, keyword mutants 46/46, mutant names 0 lost (583 vs 540), differential 640 plans 0 differences.
