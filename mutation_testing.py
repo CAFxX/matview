@@ -5310,6 +5310,16 @@ MUTANTS = (
         replacement='text.lower()',
         target_test="test_binding.WindowKeywordClauseTests.test_keyword_named_column_stays_in_its_clause",
     ),
+    Mutant(
+        name="keyword-column-postgres-name-after-a-closing-parenthesis",
+        source_path="matview/sql_frontend.py",
+        original="        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n",
+        replacement=(
+            "        return index > 0 and tokens[index - 1].token_type in "
+            "(SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT, SQLGlotTokenType.R_PAREN)\n"
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
+    ),
 )
 
 

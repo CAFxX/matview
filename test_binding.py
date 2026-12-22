@@ -1945,6 +1945,20 @@ class WindowKeywordClauseTests(unittest.TestCase):
         self.assertFalse(_keyword_is_a_name(_tokenize_sql("x LIMIT 1", read="mysql"), 1, Dialect.MYSQL))
         # PostgreSQL: a keyword that opens the text has no AS or dot before it.
         self.assertFalse(_keyword_is_a_name(_tokenize_sql("OFFSET AS", read="postgres"), 0, Dialect.POSTGRES))
+        # ... and a closing parenthesis before it is not a name position either: it ends an expression, the
+        # keyword that follows starts a clause (PostgreSQL `WHERE g IN (1, 2) WINDOW w AS (...)`).
+        self.assertFalse(_keyword_is_a_name(_tokenize_sql("x IN (1) WINDOW w AS (ORDER BY id)", read="postgres"), 5, Dialect.POSTGRES))
+
+    def test_a_window_clause_after_a_closing_parenthesis_ends_the_where(self) -> None:
+        """`)` is no name position: the WINDOW after `IN (1, 2)` is the clause on every engine."""
+        from matview.sql_frontend import parse_view_definition
+
+        sql = self._definition("id, ROW_NUMBER() OVER w AS r", "g IN (1, 2)", "WINDOW w AS (ORDER BY id)")
+        for dialect in (Dialect.POSTGRES, Dialect.SQLITE, Dialect.MYSQL):
+            with self.subTest(dialect=dialect.name):
+                vs = parse_view_definition(sql, known_tables={"t"}, dialect=dialect)
+                self.assertEqual(vs.where_clause, "g IN (1, 2)")
+                self.assertEqual([it.alias.lower() for it in vs.select_items], ["id", "r"])
 
     def test_postgres_keyword_after_as_or_a_dot_is_a_name(self) -> None:
         from matview.sql_frontend import parse_view_definition
@@ -2187,6 +2201,7 @@ class WindowKeywordClauseTests(unittest.TestCase):
         "SELECT t.{k}, COUNT(*) AS n FROM t GROUP BY t.{k}",
         "SELECT g, MAX(t.{k}) AS m FROM t GROUP BY g",
         "SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
+        "SELECT id, ROW_NUMBER() OVER w AS r FROM t WHERE g IN (1, 2) WINDOW w AS (ORDER BY id)",
         "SELECT id, v FROM t ORDER BY id LIMIT 2 OFFSET 1",
         "SELECT id, v FROM t ORDER BY id OFFSET 1",
         "SELECT id, v FROM t ORDER BY id OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY",
