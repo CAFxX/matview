@@ -79,6 +79,18 @@ class Converted(NamedTuple):
 Carried = Callable[[sqlglot_exp.Column], Optional[CarriedColumn]]
 
 
+def _element(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+    """An element of a row value as the operand of a scalar comparison. ``TRUE`` and ``FALSE`` are the numbers 1 and 0
+    there, but SQLite reads ``x IS [NOT] TRUE`` (parenthesized or not) as the boolean test, which is not the comparison
+    ``x IS [NOT] 1`` that the row value makes of its element."""
+    inner = node
+    while isinstance(inner, sqlglot_exp.Paren):
+        inner = inner.this
+    if isinstance(inner, sqlglot_exp.Boolean):
+        return sqlglot_exp.Literal.number(1 if inner.this else 0)
+    return node
+
+
 def exact_comparisons(expr: str, carried: Carried) -> str:
     """``expr`` with every comparison that has a carried column as an operand rewritten to compare as the original
     view's column does. ``carried(column)`` is ``(original affinity, actual affinity)`` of a column that stands for
@@ -444,7 +456,7 @@ class _Rewriter:
             right.expressions
         ):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
-        pairs = list(zip(left.expressions, right.expressions))
+        pairs = [(_element(a), _element(b)) for a, b in zip(left.expressions, right.expressions)]
         _repeated(*left.expressions, *right.expressions)  # each is repeated in the comparisons of the pairs
         kind = type(node)
         if kind in (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ):

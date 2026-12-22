@@ -398,6 +398,30 @@ class CollationTests(unittest.TestCase):
             if (a, b) != ("'ABC'", "'abc '")
         ])
 
+    def test_a_boolean_element_of_a_row_value_is_the_number_it_stands_for(self) -> None:
+        """TRUE and FALSE are the numbers 1 and 0: rewritten element by element, ``d IS NOT TRUE`` would be the boolean
+        test (false for every non-zero d) instead of the ``d IS NOT 1`` that the row value compares (found by the
+        generated views, round 4: it needs an INTEGER column of a collation other than BINARY, which is rewritten
+        whatever its operand)."""
+        for op in ("IS", "IS NOT"):
+            for value in ("TRUE", "FALSE", "(TRUE)"):
+                select = f"SELECT id FROM t WHERE (c, d) {op} (c, {value})"
+                with self.subTest(select=select):
+                    conn = sqlite3.connect(":memory:", isolation_level=None)
+                    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, c REAL, d INTEGER COLLATE NOCASE)")
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+                            view_sql=f"CREATE VIEW mv AS {select}"
+                        )
+                    conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+                    for n, d in enumerate((5, 1, 0, None, "a", "5"), 1):
+                        conn.execute("INSERT INTO t VALUES (?, 1.5, ?)", (n, d))
+                        self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), f"{select} after the insert of {d!r}")
+                    conn.execute("UPDATE t SET d = 1 - d WHERE id IN (1, 2, 3)")
+                    self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), f"{select} after the update")
+                    conn.close()
+
     def test_every_position_of_a_comparison(self) -> None:
         self.run_all([
             "SELECT id, nc = i AS c FROM t",

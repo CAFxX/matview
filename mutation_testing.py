@@ -5746,6 +5746,20 @@ MUTANTS = (
         target_test='test_sqlite_result_affinity.ResultStorageTests.test_a_real_arm_under_a_numeric_column_and_a_string_arm_under_an_integer_one_are_refused',
     ),
     Mutant(
+        name='sqlite-trigger-a-boolean-element-of-a-row-value-is-kept-as-a-boolean',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='    if isinstance(inner, sqlglot_exp.Boolean):\n',
+        replacement='    if False:\n',
+        target_test='test_sqlite_trigger_affinity.CollationTests.test_a_boolean_element_of_a_row_value_is_the_number_it_stands_for',
+    ),
+    Mutant(
+        name='sqlite-trigger-a-parenthesized-boolean-element-is-kept-as-a-boolean',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='    while isinstance(inner, sqlglot_exp.Paren):\n        inner = inner.this\n',
+        replacement='',
+        target_test='test_sqlite_trigger_affinity.CollationTests.test_a_boolean_element_of_a_row_value_is_the_number_it_stands_for',
+    ),
+    Mutant(
         name='sqlite-trigger-collation-the-conversion-is-not-distributed-over-the-comparison',
         source_path='matview/sqlite_trigger_affinity.py',
         original='        if collated and isinstance((pair.left, pair.right)[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation\n',
