@@ -3994,22 +3994,22 @@ MUTANTS = (
     Mutant(
         name="sqlite-offset-after-operand-position-is-a-clause",
         source_path="matview/sql_frontend.py",
-        original="    return not _starts_trailing_clause(tokens, index)\n",
+        original="    return not _starts_trailing_clause(tokens, index, open_limits)\n",
         replacement="    return False\n",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_keywords_that_sqlite_reads_as_column_names_match_the_live_view",
     ),
     Mutant(
         name="sqlite-group-by-offset-is-a-clause",
         source_path="matview/sql_frontend.py",
-        original="    return after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)\n",
+        original="    return after[0] in _CLAUSE_COUNT_STARTS or open_limits[index]\n",
         replacement="    return True\n",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_keywords_that_sqlite_reads_as_column_names_match_the_live_view",
     ),
     Mutant(
         name="sqlite-keyword-names-left-unquoted",
         source_path="matview/sql_frontend.py",
-        original="        if quote and _keyword_is_a_name(toks, index, dialect):\n",
-        replacement="        if False and _keyword_is_a_name(toks, index, dialect):\n",
+        original="        if quote and _keyword_is_a_name(toks, index, dialect, open_limits):\n",
+        replacement="        if False and _keyword_is_a_name(toks, index, dialect, open_limits):\n",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
     ),
     Mutant(
@@ -4979,7 +4979,7 @@ MUTANTS = (
         source_path="matview/sql_frontend.py",
         original='return len(after) == 3 and after[1] == SQLGlotTokenType.ALIAS and after[2] == SQLGlotTokenType.L_PAREN',
         replacement='return True',
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
     ),
     Mutant(
         name="keyword-column-keyword-at-end-is-a-clause",
@@ -5105,111 +5105,6 @@ MUTANTS = (
         target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
     ),
     Mutant(
-        name="keyword-column-offset-ignores-the-limit",
-        source_path="matview/sql_frontend.py",
-        original='after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)',
-        replacement='after[0] in _CLAUSE_COUNT_STARTS',
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-offset-is-always-a-clause",
-        source_path="matview/sql_frontend.py",
-        original='    return after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)\n',
-        replacement='    return True\n',
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-ignores-closed-parentheses",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '            depth += 1\n'
-            '        elif token_type == SQLGlotTokenType.L_PAREN:'
-        ),
-        replacement=(
-            '            pass\n'
-            '        elif token_type == SQLGlotTokenType.L_PAREN:'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-continues-out-of-parentheses",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '            if depth == 0:\n'
-            '                return False\n'
-            '            depth -= 1'
-        ),
-        replacement=(
-            '            if depth == 0:\n'
-            '                return True\n'
-            '            depth -= 1'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-never-leaves-a-parenthesis",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '                return False\n'
-            '            depth -= 1\n'
-        ),
-        replacement='                return False\n',
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-passes-the-statement-end",
-        source_path="matview/sql_frontend.py",
-        original='elif depth == 0 and token_type == SQLGlotTokenType.SEMICOLON:',
-        replacement='elif depth == 0 and token_type == SQLGlotTokenType.R_BRACKET:',
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-takes-a-limit-in-parentheses",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
-        ),
-        replacement=(
-            '        elif token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-takes-a-qualified-limit",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
-        ),
-        replacement=(
-            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return True\n'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-reads-before-the-text",
-        source_path="matview/sql_frontend.py",
-        original=(
-            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
-        ),
-        replacement=(
-            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
-            '            return tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
-        name="keyword-column-limit-search-skips-the-first-token",
-        source_path="matview/sql_frontend.py",
-        original='range(index - 1, -1, -1)',
-        replacement='range(index - 1, 0, -1)',
-        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
-    ),
-    Mutant(
         name="keyword-column-keyword-guard-removed",
         source_path="matview/sql_frontend.py",
         original=(
@@ -5311,14 +5206,133 @@ MUTANTS = (
         target_test="test_binding.WindowKeywordClauseTests.test_keyword_named_column_stays_in_its_clause",
     ),
     Mutant(
+        name="keyword-column-offset-ignores-the-limit",
+        source_path="matview/sql_frontend.py",
+        original='after[0] in _CLAUSE_COUNT_STARTS or open_limits[index]',
+        replacement='after[0] in _CLAUSE_COUNT_STARTS',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-is-always-a-clause",
+        source_path="matview/sql_frontend.py",
+        original='    return after[0] in _CLAUSE_COUNT_STARTS or open_limits[index]\n',
+        replacement='    return True\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-after-a-limit-is-never-a-clause",
+        source_path="matview/sql_frontend.py",
+        original='after[0] in _CLAUSE_COUNT_STARTS or open_limits[index]',
+        replacement='after[0] in _CLAUSE_COUNT_STARTS or False',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
         name="keyword-column-postgres-name-after-a-closing-parenthesis",
         source_path="matview/sql_frontend.py",
-        original="        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n",
-        replacement=(
-            "        return index > 0 and tokens[index - 1].token_type in "
-            "(SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT, SQLGlotTokenType.R_PAREN)\n"
-        ),
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT, SQLGlotTokenType.R_PAREN)\n',
         target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-never-open",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '            open_limit = True\n'
+            '    return flags'
+        ),
+        replacement=(
+            '            open_limit = False\n'
+            '    return flags'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-open-inside-a-parenthesis-from-outside",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '            enclosing.append(open_limit)\n'
+            '            open_limit = False\n'
+        ),
+        replacement='            enclosing.append(open_limit)\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-lose-the-outer-limit-after-a-parenthesis",
+        source_path="matview/sql_frontend.py",
+        original='            open_limit = enclosing.pop() if enclosing else False\n',
+        replacement='            open_limit = False\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-keep-the-inner-limit-after-a-parenthesis",
+        source_path="matview/sql_frontend.py",
+        original='            open_limit = enclosing.pop() if enclosing else False\n',
+        replacement='            open_limit = (enclosing.pop() or open_limit) if enclosing else False\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-keep-the-state-at-an-unopened-parenthesis",
+        source_path="matview/sql_frontend.py",
+        original='            open_limit = enclosing.pop() if enclosing else False\n',
+        replacement='            open_limit = enclosing.pop() if enclosing else open_limit\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-ignore-the-statement-end",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '        elif token_type == SQLGlotTokenType.SEMICOLON:\n'
+            '            open_limit = False\n'
+        ),
+        replacement=(
+            '        elif token_type == SQLGlotTokenType.SEMICOLON:\n'
+            '            pass\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-take-a-qualified-limit",
+        source_path="matview/sql_frontend.py",
+        original=' and (at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT):',
+        replacement=':',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-read-before-the-text",
+        source_path="matview/sql_frontend.py",
+        original='(at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT)',
+        replacement='(tokens[at - 1].token_type != SQLGlotTokenType.DOT)',
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-after-the-token",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    for at, token in enumerate(tokens):\n'
+            '        flags.append(open_limit)\n'
+        ),
+        replacement=(
+            '    for at, token in enumerate(tokens):\n'
+            '        flags.append(open_limit or token.token_type == SQLGlotTokenType.LIMIT)\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="keyword-column-limit-flags-skip-the-first-token",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    for at, token in enumerate(tokens):\n'
+            '        flags.append(open_limit)\n'
+            '        token_type = token.token_type\n'
+        ),
+        replacement=(
+            '    for at, token in enumerate(tokens):\n'
+            '        flags.append(open_limit)\n'
+            '        token_type = token.token_type\n'
+            '        if at == 0:\n'
+            '            continue\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
     ),
 )
 
