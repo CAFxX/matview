@@ -14,16 +14,62 @@ dialects) plus, natively, every word the server lists. Oracle: the original view
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import unittest
 import warnings
 from typing import List, Optional, Sequence, Tuple
 
 from matview import MaterializedViewManager, generate_materialized_view
-from matview.engines import Dialect
-from matview.sql_frontend import _is_simple_column_expr, parse_sql_ast
+from matview.engines import _SQL_RESERVED_KEYWORDS, Dialect
+from matview.reserved_words import BARE_UNSAFE_NAMES
+from matview.sql_frontend import (
+    _is_simple_column_expr,
+    _split_top_level,
+    parseable_statement_text,
+    _tokenize_column_def,
+    parse_sql_ast,
+    parse_sql_expression_fragment,
+)
+import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
-from test_keyword_column_names import KEYWORDS, KNOWN_BAD, MysqlServerMixin, _chunks, _quote, mysql_dsn
+from sqlglot.tokens import TokenType as SQLGlotTokenType
+from test_keyword_column_names import (
+    KEYWORDS,
+    KNOWN_BAD,
+    MysqlServerMixin,
+    _chunks,
+    _quote,
+    mysql_dsn,
+)
+
+
+STATEMENT_WORDS = (
+    "start",
+    "cache",
+    "merge",
+    "truncate",
+    "execute",
+    "call",
+    "charset",
+    "uncache",
+    "glob",
+    "partitioned_by",
+    "pivot",
+    "unpivot",
+    "copy",
+    "any",
+    "cross",
+    "for",
+)
+# sqlglot reads this Oracle word only as the operator it is there: a name it cannot read in any position.
+UNREADABLE_BY_SQLGLOT = ("connect_by_root",)
+_DIALECT_OF = {
+    "sqlite": Dialect.SQLITE,
+    "postgres": Dialect.POSTGRES,
+    "mysql": Dialect.MYSQL,
+    "mariadb": Dialect.MYSQL,
+}
 
 
 def _registers_group_by(engine: str, names: Sequence[str]) -> Optional[str]:
@@ -45,22 +91,51 @@ def _registers_group_by(engine: str, names: Sequence[str]) -> Optional[str]:
 
 
 def _refused_group_names(engine: str, names: Sequence[str]) -> List[Tuple[str, str]]:
-    """The names a GROUP BY refuses: one registration per batch, one per name only for a batch that fails."""
+    """The names a GROUP BY refuses: one registration per batch, and only a batch that fails is halved until the
+    refused names are alone."""
     refused: List[Tuple[str, str]] = []
-    for batch in _chunks(names, 50):
-        if _registers_group_by(engine, batch) is None:
+    pending = list(_chunks(names, 50))
+    while pending:
+        batch = pending.pop()
+        reason = _registers_group_by(engine, batch)
+        if reason is None:
             continue
-        for name in batch:
-            reason = _registers_group_by(engine, [name])
-            if reason is not None:
-                refused.append((name, reason))
-    return refused
+        if len(batch) == 1:
+            refused.append((batch[0], reason))
+            continue
+        half = len(batch) // 2
+        pending.extend((batch[:half], batch[half:]))
+    return sorted(refused)
+
+
+def _words_read_differently(dialect: Dialect) -> List[str]:
+    """The words a group key can tell from any other name: those the SQL reader tokenizes as keywords, those the
+    generator quotes, and an even spread of the rest (a word that is none of these is read and written exactly as
+    an ordinary name is, and registering one costs ~12 ms)."""
+    special = {
+        *BARE_UNSAFE_NAMES[dialect.value],
+        *(w.lower() for w in _SQL_RESERVED_KEYWORDS),
+        *STATEMENT_WORDS,
+    }
+    special_words: List[str] = []
+    ordinary: List[str] = []
+    for word in sorted({*KEYWORDS, *KNOWN_BAD}):
+        is_keyword = any(
+            t.token_type != SQLGlotTokenType.VAR
+            for t in _tokenize_column_def(word, dialect)
+        )
+        (special_words if is_keyword or word in special else ordinary).append(word)
+    return sorted({*special_words, *ordinary[::20]})
 
 
 class OfflineGroupKeys(unittest.TestCase):
     def _assert_registers(self, engine: str) -> None:
-        refused = _refused_group_names(engine, sorted({*KEYWORDS, *KNOWN_BAD}))
-        self.assertEqual(refused[:8], [], f"{engine}: {len(refused)} keyword name(s) refused")
+        refused = _refused_group_names(
+            engine, _words_read_differently(_DIALECT_OF[engine.split(":")[0]])
+        )
+        self.assertEqual(
+            refused[:8], [], f"{engine}: {len(refused)} keyword name(s) refused"
+        )
 
     def test_sqlite_group_by_on_a_keyword_named_column_is_not_refused(self) -> None:
         self._assert_registers("sqlite")
@@ -71,12 +146,250 @@ class OfflineGroupKeys(unittest.TestCase):
     def test_mysql_group_by_on_a_keyword_named_column_is_not_refused(self) -> None:
         self._assert_registers("mysql:8.4")
 
-    def test_mariadb_group_by_on_a_command_or_statement_word_is_not_refused(self) -> None:
-        self._assert_registers_words("mariadb:11.4", ("start", "merge", "truncate", "charset", "copy", "cache", "pivot", "execute", "begin"))
+    def test_mariadb_group_by_on_a_command_or_statement_word_is_not_refused(
+        self,
+    ) -> None:
+        self._assert_registers_words(
+            "mariadb:11.4",
+            (
+                "start",
+                "merge",
+                "truncate",
+                "charset",
+                "copy",
+                "cache",
+                "pivot",
+                "execute",
+                "begin",
+            ),
+        )
 
     def _assert_registers_words(self, engine: str, words: Sequence[str]) -> None:
-        refused = [(w, r) for w in words if (r := _registers_group_by(engine, [w])) is not None]
+        refused = [
+            (w, r) for w in words if (r := _registers_group_by(engine, [w])) is not None
+        ]
         self.assertEqual(refused, [], engine)
+
+
+def _read(text: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
+    """The expression a fragment is read as, or None when it is not readable (a failed test, not an error)."""
+    try:
+        return parse_sql_ast(text, dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+
+
+class QualifiedKeywordGroupKeys(unittest.TestCase):
+    """A keyword as a table alias is a qualifier of a group key: ``SELECT start.k ... FROM t AS start GROUP BY
+    start.k``. The key is cut out of the view and read again on its own; read as a statement ``start.k`` is
+    nothing (``start`` begins a transaction), and the parser refuses a keyword as a qualifier."""
+
+    ENGINES = {
+        "sqlite": Dialect.SQLITE,
+        "postgres:17": Dialect.POSTGRES,
+        "mysql:8.4": Dialect.MYSQL,
+        "mariadb:11.4": Dialect.MYSQL,
+    }
+    SCHEMA = "CREATE TABLE ta (id INT PRIMARY KEY, k INT, v INT);"
+
+    @staticmethod
+    def _view(word: str, key: str) -> str:
+        return f"SELECT {key.format(w=word)}, COUNT(*) AS n FROM ta AS {word} GROUP BY {key.format(w=word)}"
+
+    def _words(self, dialect: Dialect) -> List[str]:
+        """The words a fragment is misread in: ``<word>.k`` is not a column of that qualifier when read alone."""
+        import sqlglot
+
+        sg = {
+            Dialect.SQLITE: "sqlite",
+            Dialect.POSTGRES: "postgres",
+            Dialect.MYSQL: "mysql",
+        }[dialect]
+        out = []
+        # A word the server itself rejects as a bare name has to be quoted by whoever writes the view.
+        for word in sorted(
+            {*KEYWORDS, *KNOWN_BAD}
+            - set(BARE_UNSAFE_NAMES[dialect.value])
+            - set(UNREADABLE_BY_SQLGLOT)
+        ):
+            try:
+                node = sqlglot.parse_one(f"{word}.k", read=sg)
+            except sqlglot.errors.SqlglotError:
+                node = None
+            if not (isinstance(node, sqlglot_exp.Column) and node.table == word):
+                out.append(word)
+        return out
+
+    def test_a_group_key_qualified_by_a_keyword_alias_is_not_refused_as_underivable(
+        self,
+    ) -> None:
+        for engine, dialect in self.ENGINES.items():
+            words = self._words(dialect)
+            self.assertGreater(len(words), 10, engine)
+            # Registering one view costs ~10 ms: the statement words the reader is for, and an even spread of
+            # the rest (every word is read by the cheaper tests below).
+            words = sorted(
+                {
+                    *(w for w in words if w in STATEMENT_WORDS),
+                    *words[:: max(1, len(words) // 8)],
+                }
+            )
+            refused: List[Tuple[str, str]] = []
+            for word, key, k_type in itertools.product(
+                words, ("{w}.k", "{w}.k + 1"), ("INT", "TEXT")
+            ):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        generate_materialized_view(
+                            self.SCHEMA.replace("k INT", f"k {k_type}"),
+                            f"CREATE VIEW mv AS {self._view(word, key)}",
+                            dialect=engine,
+                            ignore_limitations=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - the refusal text is the result
+                        refused.append((f"{word} / {key} / {k_type}", str(exc)[:100]))
+            self.assertEqual(refused, [], engine)
+
+    def test_a_keyword_qualifier_is_read_at_any_depth_and_in_any_position(self) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            for word in (
+                "start",
+                "cache",
+                "merge",
+                "truncate",
+                "execute",
+                "charset",
+                "uncache",
+                "glob",
+                "current_date",
+            ):
+                for text, depth in (
+                    (f"{word}.k", 1),
+                    (f"d.{word}.k", 2),
+                    (f"c.d.{word}.k", 3),
+                    (f"{word}.k + 1", 1),
+                    (f"c.{word}.{word}", 2),
+                ):
+                    with self.subTest(dialect=dialect.value, text=text):
+                        node = _read(text, dialect)
+                        assert node is not None, text
+                        columns = list(node.find_all(sqlglot_exp.Column))
+                        self.assertEqual(len(columns), 1, text)
+                        parts = [p.name for p in columns[0].parts]
+                        self.assertEqual(
+                            parts, text.replace(" + 1", "").split("."), text
+                        )
+
+    def test_postgres_folds_the_spelling_of_a_keyword_qualifier_it_quotes(self) -> None:
+        node = parse_sql_expression_fragment("Glob.K", Dialect.POSTGRES)
+        assert node is not None
+        # Only the word the reader quotes is folded (a plain `K` is left to the rest of the pipeline).
+        self.assertEqual(node.find(sqlglot_exp.Column).parts[0].name, "glob")  # type: ignore[union-attr]
+
+    def test_a_fragment_that_needs_no_such_reading_is_left_to_the_ordinary_parser(
+        self,
+    ) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            for text in (
+                "t.k",
+                "t.k + 1",
+                "COUNT(*)",
+                "a + b",
+                "x IS NULL",
+                "'start.k'",
+                "`start`.k",
+                "d.t.k",
+            ):
+                with self.subTest(dialect=dialect.value, text=text):
+                    self.assertIsNone(parse_sql_expression_fragment(text, dialect))
+            for text in (
+                "start transaction",
+                "merge into t",
+                "truncate table t",
+                "cache table t",
+                "t.* ",
+            ):
+                with self.subTest(dialect=dialect.value, statement=text):
+                    node = parse_sql_expression_fragment(text, dialect)
+                    self.assertTrue(
+                        node is None or not isinstance(node, sqlglot_exp.Alias), text
+                    )
+
+    def test_a_statement_is_quoted_only_where_sqlglot_cannot_read_it_and_only_next_to_a_dot(
+        self,
+    ) -> None:
+        view = "CREATE VIEW mv AS SELECT {w}.k, COUNT(*) AS n FROM ta AS {w} GROUP BY {w}.k"
+        for dialect, quote in (
+            (Dialect.MYSQL, "`"),
+            (Dialect.SQLITE, '"'),
+            (Dialect.POSTGRES, '"'),
+        ):
+            with self.subTest(dialect=dialect.value):
+                # readable as written: returned as written, whatever the words are
+                plain = view.format(w="x")
+                self.assertEqual(parseable_statement_text(plain, dialect), plain)
+                # not readable (glob.k): the qualifiers are quoted, the alias is left as the user wrote it
+                text = parseable_statement_text(
+                    view.format(
+                        w="charset" if dialect == Dialect.MYSQL else "partitioned_by"
+                    ),
+                    dialect,
+                )
+                word = "charset" if dialect == Dialect.MYSQL else "partitioned_by"
+                self.assertEqual(
+                    text,
+                    f"CREATE VIEW mv AS SELECT {quote}{word}{quote}.k, COUNT(*) AS n FROM ta AS {word} GROUP BY {quote}{word}{quote}.k",
+                )
+        # a word the tokenizer reads as a plain name that the parser reads as a keyword (a MySQL SELECT modifier)
+        modifier = parseable_statement_text(
+            view.format(w="sql_no_cache"), Dialect.MYSQL
+        )
+        self.assertIn("`sql_no_cache`.`k`", modifier)
+        self.assertIn("AS sql_no_cache GROUP BY", modifier)
+        # PostgreSQL folds a word it quotes, as it folds the word it did not
+        self.assertIn(
+            '"partitioned_by".k',
+            parseable_statement_text(view.format(w="Partitioned_By"), Dialect.POSTGRES),
+        )
+        # a statement quoting cannot help is returned as written (its refusal names what the user wrote)
+        for broken in (
+            "CREATE VIEW mv AS SELECT (((",
+            "CREATE VIEW mv AS SELECT charset.k FROM (((",
+        ):
+            self.assertEqual(parseable_statement_text(broken, Dialect.MYSQL), broken)
+        # a keyword next to a dot that the parser reads as it stands is left as written
+        readable = "CREATE VIEW mv AS SELECT t.key, t.year FROM ta AS t"
+        self.assertEqual(parseable_statement_text(readable, Dialect.MYSQL), readable)
+
+    def test_a_list_that_starts_with_a_command_word_is_split_at_its_commas(
+        self,
+    ) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            for word in ("execute", "prepare", "savepoint", "call", "start", "replace"):
+                for head in (word, f"{word}.k"):
+                    with self.subTest(dialect=dialect.value, head=head):
+                        self.assertEqual(
+                            _split_top_level(
+                                f"{head}, COUNT(*) AS n, MAX(v)", ",", dialect=dialect
+                            ),
+                            [head, "COUNT(*) AS n", "MAX(v)"],
+                        )
+
+    def test_a_statement_word_alone_or_in_an_expression_is_a_column(self) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
+            for word in ("start", "cache", "merge", "truncate", "execute"):
+                for text, kind in (
+                    (f"{word} + 1", sqlglot_exp.Add),
+                    (f"{word} IS NULL", sqlglot_exp.Is),
+                    (f"UPPER({word})", sqlglot_exp.Upper),
+                ):
+                    with self.subTest(dialect=dialect.value, text=text):
+                        node = _read(text, dialect)
+                        self.assertIsInstance(node, kind)
+                        self.assertEqual(
+                            [c.name for c in node.find_all(sqlglot_exp.Column)], [word]
+                        )
 
 
 class BareWordTests(unittest.TestCase):
@@ -86,9 +399,20 @@ class BareWordTests(unittest.TestCase):
 
     def test_statement_and_command_words_are_columns(self) -> None:
         for dialect in self.DIALECTS:
-            for word in ("start", "cache", "execute", "merge", "truncate", "copy", "begin", "fetch", "charset", "force"):
+            for word in (
+                "start",
+                "cache",
+                "execute",
+                "merge",
+                "truncate",
+                "copy",
+                "begin",
+                "fetch",
+                "charset",
+                "force",
+            ):
                 with self.subTest(dialect=dialect.value, word=word):
-                    node = parse_sql_ast(word, dialect)
+                    node = _read(word, dialect)
                     self.assertIsInstance(node, sqlglot_exp.Column)
                     self.assertEqual(node.name, word)
                     self.assertTrue(_is_simple_column_expr(word, dialect))
@@ -108,35 +432,56 @@ class BareWordTests(unittest.TestCase):
                     self.assertFalse(_is_simple_column_expr(word, dialect))
 
     def test_a_quoted_word_and_a_qualified_word_stay_columns(self) -> None:
-        self.assertIsInstance(parse_sql_ast("`start`", Dialect.MYSQL), sqlglot_exp.Column)
-        self.assertIsInstance(parse_sql_ast('"cache"', Dialect.POSTGRES), sqlglot_exp.Column)
-        self.assertIsInstance(parse_sql_ast("t.start", Dialect.MYSQL), sqlglot_exp.Column)
+        self.assertIsInstance(
+            parse_sql_ast("`start`", Dialect.MYSQL), sqlglot_exp.Column
+        )
+        self.assertIsInstance(
+            parse_sql_ast('"cache"', Dialect.POSTGRES), sqlglot_exp.Column
+        )
+        self.assertIsInstance(
+            parse_sql_ast("t.start", Dialect.MYSQL), sqlglot_exp.Column
+        )
 
     def test_more_than_one_word_is_still_parsed_as_written(self) -> None:
         node = parse_sql_ast("1 + start", Dialect.MYSQL)
         self.assertIsInstance(node, sqlglot_exp.Add)
         self.assertIsInstance(node.args["expression"], sqlglot_exp.Column)
-        self.assertNotIsInstance(parse_sql_ast("START TRANSACTION", Dialect.MYSQL), sqlglot_exp.Column)
+        self.assertNotIsInstance(
+            parse_sql_ast("START TRANSACTION", Dialect.MYSQL), sqlglot_exp.Column
+        )
 
 
 class NativeSqliteGroupKeys(unittest.TestCase):
     def test_group_keys_named_like_keywords_equal_the_live_view(self) -> None:
-        for chunk_no, chunk in enumerate(_chunks(sorted({*KEYWORDS, *KNOWN_BAD}), 10)):
+        for chunk_no, chunk in enumerate(
+            _chunks(_words_read_differently(Dialect.SQLITE), 10)
+        ):
             conn = sqlite3.connect(":memory:")
             cols = ", ".join(f'"{n}" INTEGER' for n in chunk)
             conn.execute(f"CREATE TABLE t (id INTEGER PRIMARY KEY, {cols}, v INTEGER)")
             conn.commit()
             keys = ", ".join(f'"{n}"' for n in chunk)
-            view = f"SELECT {keys}, COUNT(*) AS n, COUNT(v) AS cv FROM t GROUP BY {keys}"
+            view = (
+                f"SELECT {keys}, COUNT(*) AS n, COUNT(v) AS cv FROM t GROUP BY {keys}"
+            )
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                MaterializedViewManager(conn, dialect=Dialect.SQLITE, ignore_limitations=True).register_view(
-                    f"CREATE VIEW mv AS {view};"
-                )
+                MaterializedViewManager(
+                    conn, dialect=Dialect.SQLITE, ignore_limitations=True
+                ).register_view(f"CREATE VIEW mv AS {view};")
             self._assert_equal(conn, view, f"chunk {chunk_no} empty")
             width = len(chunk)
-            rows = [(i, *[(i + j) % 3 if (i + j) % 7 else None for j in range(width)], i % 4 or None) for i in range(1, 25)]
-            conn.executemany(f"INSERT INTO t VALUES ({', '.join('?' * (width + 2))})", rows)
+            rows = [
+                (
+                    i,
+                    *[(i + j) % 3 if (i + j) % 7 else None for j in range(width)],
+                    i % 4 or None,
+                )
+                for i in range(1, 25)
+            ]
+            conn.executemany(
+                f"INSERT INTO t VALUES ({', '.join('?' * (width + 2))})", rows
+            )
             conn.commit()
             self._assert_equal(conn, view, f"chunk {chunk_no} insert")
             conn.execute(f'UPDATE t SET "{chunk[0]}" = 9 WHERE id % 3 = 0')
@@ -149,6 +494,73 @@ class NativeSqliteGroupKeys(unittest.TestCase):
         got = sorted(conn.execute("SELECT * FROM mv").fetchall(), key=repr)
         want = sorted(conn.execute(view).fetchall(), key=repr)
         self.assertEqual(got, want, tag)
+
+
+class NativeSqliteQualifiedGroupKeys(unittest.TestCase):
+    """A table alias named like a command or statement word (``execute``, ``prepare``, ``savepoint``, ``start``)
+    is a qualifier in the view and in every statement the maintenance writes from it: base-table writes after the
+    registration must keep the view equal to the live view (the qualifier was left as ``execute.k`` in the
+    trigger body of the INSERT, and every write to the base table then failed)."""
+
+    WORDS = (
+        *STATEMENT_WORDS,
+        "execute",
+        "prepare",
+        "savepoint",
+        "show",
+        "fetch",
+        "rename",
+        "replace",
+        "set",
+        "begin",
+        "explain",
+    )
+
+    def test_a_group_key_qualified_by_a_keyword_alias_equals_the_live_view_after_writes(
+        self,
+    ) -> None:
+        tried: List[str] = []
+        failures: List[str] = []
+        for word in sorted(set(self.WORDS)):
+            live = f"SELECT {word}.k, COUNT(*) AS n, MAX({word}.v) AS m FROM t AS {word} GROUP BY {word}.k"
+            conn = sqlite3.connect(":memory:")
+            conn.execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)"
+            )
+            try:
+                conn.execute(live)
+            except sqlite3.OperationalError:
+                continue  # the engine does not read the word bare as an alias either: the user has to quote it
+            tried.append(word)
+            statements = (
+                "INSERT INTO t VALUES (1, 1, 5), (2, 1, 7), (3, NULL, 9), (4, 2, NULL)",
+                "UPDATE t SET k = 2 WHERE id = 1",
+                "UPDATE t SET v = v + 1",
+                "DELETE FROM t WHERE id = 2",
+                "INSERT INTO t VALUES (5, 2, 3)",
+            )
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    MaterializedViewManager(
+                        conn, dialect=Dialect.SQLITE, ignore_limitations=True
+                    ).register_view(f"CREATE VIEW mv AS {live};")
+                for step, statement in enumerate(statements):
+                    conn.execute(statement)
+                    conn.commit()
+                    got = sorted(conn.execute("SELECT * FROM mv").fetchall(), key=repr)
+                    want = sorted(conn.execute(live).fetchall(), key=repr)
+                    if got != want:
+                        failures.append(f"{word}: differs after {statement}")
+                        break
+            except Exception as exc:  # noqa: BLE001 - the failure is the result
+                failures.append(f"{word}: {type(exc).__name__}: {str(exc)[:80]}")
+            finally:
+                conn.close()
+        self.assertEqual(failures, [])
+        self.assertGreater(len(tried), 12, tried)
+        for word in ("execute", "prepare", "savepoint"):
+            self.assertIn(word, tried)
 
 
 @unittest.skipUnless(mysql_dsn(), "MYSQL_DSN not set (native MySQL/MariaDB only)")
@@ -165,19 +577,34 @@ class NativeMysqlGroupKeys(MysqlServerMixin, unittest.TestCase):
             cur = conn.cursor()
             cur.execute("DROP TABLE IF EXISTS kw_t")
             cols = ", ".join(f"`{n}` INT" for n in chunk)
-            cur.execute(f"CREATE TABLE kw_t (id INT PRIMARY KEY, {cols}, v INT) ENGINE=InnoDB")
+            cur.execute(
+                f"CREATE TABLE kw_t (id INT PRIMARY KEY, {cols}, v INT) ENGINE=InnoDB"
+            )
             conn.commit()
             keys = ", ".join(f"`{n}`" for n in chunk)
-            live = f"SELECT {keys}, COUNT(*) AS n, SUM(v) AS s FROM kw_t GROUP BY {keys}"
-            mgr = MaterializedViewManager(conn, dialect=Dialect.MYSQL, ignore_limitations=True)
+            live = (
+                f"SELECT {keys}, COUNT(*) AS n, SUM(v) AS s FROM kw_t GROUP BY {keys}"
+            )
+            mgr = MaterializedViewManager(
+                conn, dialect=Dialect.MYSQL, ignore_limitations=True
+            )
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     mgr.register_view(f"CREATE VIEW kw_v AS {live};")
                 self._equal(cur, "kw_v", live, f"chunk {chunk_no} empty")
                 width = len(chunk)
-                rows = [(i, *[(i + j) % 3 if (i + j) % 7 else None for j in range(width)], i % 4 or None) for i in range(1, 25)]
-                cur.executemany(f"INSERT INTO kw_t VALUES ({', '.join(['%s'] * (width + 2))})", rows)
+                rows = [
+                    (
+                        i,
+                        *[(i + j) % 3 if (i + j) % 7 else None for j in range(width)],
+                        i % 4 or None,
+                    )
+                    for i in range(1, 25)
+                ]
+                cur.executemany(
+                    f"INSERT INTO kw_t VALUES ({', '.join(['%s'] * (width + 2))})", rows
+                )
                 conn.commit()
                 self._equal(cur, "kw_v", live, f"chunk {chunk_no} insert")
                 cur.execute(f"UPDATE kw_t SET `{chunk[0]}` = 9 WHERE id % 3 = 0")
@@ -189,6 +616,60 @@ class NativeMysqlGroupKeys(MysqlServerMixin, unittest.TestCase):
                 self._drop(mgr, cur, "kw_v")
                 conn.commit()
                 conn.close()
+
+
+@unittest.skipUnless(mysql_dsn(), "MYSQL_DSN not set (native MySQL/MariaDB only)")
+class NativeMysqlQualifiedGroupKeys(MysqlServerMixin, unittest.TestCase):
+    """``SELECT start.k, COUNT(*) FROM t AS start GROUP BY start.k``: the server reads the keyword as the alias
+    it is, so the view must register and stay equal to the live view (it was refused as underivable)."""
+
+    def test_a_group_key_qualified_by_a_keyword_alias_equals_the_live_view(
+        self,
+    ) -> None:
+        conn = self._connect()
+        cur = conn.cursor()
+        tried = 0
+        # OLD and NEW are the trigger records: an alias of that name is refused by design (an explicit refusal).
+        for word in sorted({*STATEMENT_WORDS, *self.names[::30]} - {"new", "old"}):
+            live = f"SELECT {word}.k, COUNT(*) AS n, MAX(v) AS m FROM kw_t AS {word} GROUP BY {word}.k"
+            cur.execute("DROP TABLE IF EXISTS kw_t")
+            cur.execute(
+                "CREATE TABLE kw_t (id INT PRIMARY KEY, k INT, v INT) ENGINE=InnoDB"
+            )
+            try:
+                cur.execute(live)
+            except self._pymysql.err.ProgrammingError as exc:
+                if exc.args[0] != 1064:  # the server reads it, or it is a real problem
+                    raise
+                continue  # the server itself does not read the word bare as an alias: it has to be quoted
+            tried += 1
+            mgr = MaterializedViewManager(
+                conn, dialect=Dialect.MYSQL, ignore_limitations=True
+            )
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    mgr.register_view(f"CREATE VIEW kw_v AS {live};")
+                self._equal(cur, "kw_v", live, f"{word}: empty")
+                cur.executemany(
+                    "INSERT INTO kw_t VALUES (%s, %s, %s)",
+                    [
+                        (i, (i % 3) if i % 7 else None, i % 4 or None)
+                        for i in range(1, 25)
+                    ],
+                )
+                conn.commit()
+                self._equal(cur, "kw_v", live, f"{word}: insert")
+                cur.execute("UPDATE kw_t SET k = 9 WHERE id % 3 = 0")
+                cur.execute("DELETE FROM kw_t WHERE id % 5 = 0")
+                conn.commit()
+                self._equal(cur, "kw_v", live, f"{word}: update/delete")
+            finally:
+                conn.rollback()
+                self._drop(mgr, cur, "kw_v")
+                conn.commit()
+        conn.close()
+        self.assertGreater(tried, 20)
 
 
 if __name__ == "__main__":
