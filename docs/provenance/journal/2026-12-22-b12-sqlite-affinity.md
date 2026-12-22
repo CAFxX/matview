@@ -348,3 +348,105 @@ B12b (SQLite result affinity), branch fix/b12b = HEAD(see git log) on origin/mas
 TODO-ready: (a) sqlglot transpiles user CAST types (DATE/DATETIME/TIMESTAMP/TIME/JSON, BOOLEAN->INTEGER, STRING->TEXT, BINARY->BLOB) in generated SQLite SQL; only DECIMAL/NUMERIC fixed. (b) numeric-first mixed compounds refused. (c) SQLite <3.44: mixed compounds refused, BLOB-vs-none relies on the traced source (proof blind), grouped CAST(..AS NUMERIC) key behind a join differs on 3.40.1; <3.26 has no table_xinfo. (d) trigger-row derived table lacks declared affinities on 3.37.2-3.44.0 (LEFT JOIN insert into u does not refresh group '05'; also on master). (e) row-value comparisons over a trigger row and operands only the engine can resolve are refused; hidden group-key/aggregate HAVING compares always read behind unary plus. (f) partial user indexes on a `+col` column are never used by SQLite. (g) live-view quirk: `COUNT(*) IN (SELECT textcol)` returns the count as TEXT; MV returns the integer. (h) 3.37.2 STRICT + BEFORE UPDATE trigger engine bug (tests skip).
 Deleted: worktrees b12b-wt-master, b12b-wt-orig, wt-fix-b12b (after push), snapshots, scratch under ~/.cache/matview-work/b12b-*, stray stash of my own. Kept nothing else; /home/cafxx/matview untouched.
 ```
+
+## Round 3 (agent fix/b12b, 2026-12-22): fixes of the third independent review of 1dcc0efa
+
+### Brief (verbatim)
+
+Third Opus review of fix/b12b 1dcc0efa: FIX-THEN-MERGE (design holds: over 6,000 generated views master was wrong on ~3,200, branch 14 mismatches, 9 also on master, 5 from item 2 below; 2,500 more on 3.54.1 none new). Journal: ~/.cache/matview-work/review-b12b-2026-12-22.md (claims UNVERIFIED until you reproduce each with a failing test first). Continue on fix/b12b (rebase on current origin/master 46118681 or newer first if it moved; --force-with-lease only on your own branch; NO git stash; never touch the shared scratchpad files you did not create). One commit each:
+1. P0 NEW: the rewrite drops the column's collation (`_numeric`/`_text` wrap it in CASE): `t(id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, i INTEGER)`, view `SELECT id FROM t WHERE nc = i`, INSERT (1,'abc','ABC'): live [1], MV []. Same for IS, BETWEEN, CASE, SUM(nc = i); `JOIN u ON t.nc = u.i GROUP BY t.k` keeps a stale group after DELETE FROM u. Fix: preserve the original comparison's collation (resolved column/COLLATE operand rules: explicit COLLATE operand, left operand collation first, then right) by construction; battery over NOCASE/RTRIM/BINARY columns and explicit COLLATE operands in every operator position.
+2. P0 NEW (rare): `likely()`, `unlikely()`, `likelihood()` do not keep the affinity (measured on 3.34.1-3.54.1) but `_TRANSPARENT_FUNCTIONS` says they do: `SELECT id FROM t WHERE likely(g) = 5`, g TEXT '5': live [], MV [1]. Empty that set (and re-derive the set of truly transparent functions by probing every SQLite scalar function on 3.46.1 and 3.54.1: positive allow-list only what you proved; add a test that probes the engine for each member so a future SQLite change fails loudly).
+3. P1 NEW write cost: `_in` never calls `_converts_alike`, emitting `+(u.k) IN (...)` and losing the index: `SELECT t.g, COUNT(*) FROM t JOIN u ON u.k IN (t.lo, t.hi) GROUP BY t.g`, all INTEGER, 10k rows: VM steps INSERT/UPDATE/DELETE on t master 241/411/166, branch 140210/280349/140135. Reviewer prototype (return early when the left operand has its original affinity) restores them with no new mismatch in 1,300 views: implement properly, measure, and correct the claim "write cost unchanged" and the GUIDE sentence on indexes. Also BETWEEN is always split needlessly: apply `_converts_alike` there too; re-measure per-write VM steps at 1k/10k rows on >=30 representative views and report the table master/b12b-before/after (budget: <=5% except where correctness requires conversion; trigger text growth was +18% total, max 2.8x: reduce where unnecessary).
+4. P1 NEW on SQLite before 3.44: `SELECT id, 5.0 AS c FROM t` is refused (any literal with a point or exponent): fix (literals have no affinity; resolved by construction). P2 on 3.34.1/3.40.1 (also on fix/b12; master correct): typeless x, `SELECT id, x AS c FROM t UNION ALL SELECT id, NULL FROM u`, `c IN (SELECT w FROM p)` with x=5 and w TEXT '5': live [], MV [row]. Fix or refuse explicitly on those versions with a remedy (the project supports widely deployed versions; CI pins no SQLite version: find which versions CI actually runs: check .github/workflows and uv/python builds, and record in the journal which versions are covered by CI vs by your manual runs).
+5. NEW refusals of views master accepts: `(i, k) = (5, 1)` and `ON (t.g, t.k) = (u.g, u.k)` (row-value comparisons); `rowid UNION ALL rowid`; `r UNION ALL 0.0`; `i UNION ALL i + 1`; a CTE with a column list beside another arm; an `ANY` column of a non-STRICT table (NUMERIC there, matview says BLOB); `SUM(i COLLATE NOCASE = 5)` refused as "a matview defect". Refusal is the last resort: support each where an exact mechanism exists (row values: rewrite element-wise by construction; literal/rowid arms: resolved affinity), else keep the refusal with a precise remedy and an entry in your TODO-ready list. Report the refusal counts before/after on the repo corpora and the 6,000 generated views.
+6. Tests: the reviewer's own faults against 3 test files left 6 alive: 3 proven real gaps (BETWEEN upper bound `<`, COLLATE operand not peeled, float literal taken as integer), 1 is item 2, 2 undecided (USING, rowid in a join): kill them all (add tests + curated mutants) and decide the undecided ones with evidence; run the FULL curated mutant list once at the end (--jobs 2).
+7. Provenance: all 10 commit SHAs in the branch journal's Round 2 section are missing from the branch (rebased): correct them; append a "Round 3" section (this brief verbatim, probes, decisions with alternatives rejected, final report verbatim) in a separate last commit.
+Do NOT fix (master-too, record as TODO-ready text only, repros from the review): P0 text with an embedded NUL merges groups (`GROUP BY g`, rows '' and char(0): live 2 groups, MV 1); P0 `SELECT t.i, u.w, COUNT(*) FROM t LEFT JOIN u ON t.g = 5 GROUP BY t.i, u.w`: DELETE FROM t leaves the group; P1 non-STRICT `a ANY`, `WHERE a = '5'`: MV [], live [1]; P2 HAVING on an aggregate with FILTER fails with raw "no such column: k0". Gates as before (ruff, pyright 0 errors, presubmit, readme, showcase --check, no-regex, SQLite pool, query_ast, 3.54 subset, full mutants once). Report <=12 lines: per item DONE/BLOCKED with SHAs, reproduced yes/no, perf table, refusal counts, TODO-ready text, branch head (git ls-remote).
+
+### Work log, per item (claims of the review were UNVERIFIED until each was reproduced by a failing test)
+
+1. P0 collation, commit 128ebe92. REPRODUCED on 1dcc0efa: `nc = i`, `nc IS i`, BETWEEN, CASE, SUM(nc = i), and `JOIN u ON t.nc = u.i GROUP BY t.k` (stale group after DELETE FROM u):
+   16 failures of the new battery (9 pair comparisons, 5 positions, 2 joins) on the previous head, 0 now on 3.46.1 and 3.54.1. By construction: `carried(column)`
+   returns `CarriedColumn(original, actual, collation)`; the rewrite names the collation (`COLLATE "<name>"`) on the converted operand when the comparison's
+   collation (explicit COLLATE operand, else the left operand's, else the right's, else BINARY, seen through parentheses, unary plus and CAST) is not BINARY;
+   a collation nested in another expression or in an IN list is not resolvable and is refused with a remedy. Battery: 360 comparisons over NOCASE/RTRIM/BINARY
+   columns and explicit COLLATE operands in every position, joins, HAVING. 13 mutants.
+2. P0 likely()/unlikely()/likelihood(), commit b1c6fbd9. REPRODUCED (`likely(g) = 5`, g TEXT '5': live [], MV [1]). `_TRANSPARENT_FUNCTIONS` is gone: probing every scalar
+   function of `pragma_function_list` on 3.46.1 and 3.54.1 found none that keeps the affinity or the collation of its argument (also ifnull, coalesce, nullif, iif),
+   so the allow-list is empty and a test asserts it for the whole engine list (a future SQLite that adds one fails loudly). Failing first: 6 failures on the old tree.
+3. P1 write cost, commit 5e0c20bd. REPRODUCED: the IN-join `t JOIN u ON u.k IN (t.lo, t.hi)` costs 140,234 / 280,397 / 140,189 VM steps per t-side INSERT/UPDATE/DELETE at
+   10k rows on 1dcc0efa against master 315 / 515 / 268; now 315 / 515 / 268 (equal to master). `_in` and `_between` keep the operand when the engine converts as the original
+   does (`_value_converts_alike`), a BETWEEN is rebuilt only if a bound is rewritten, literals fold (5 -> '5', '5' -> 5, plain integers below 2**53 only). CORRECTION of the
+   earlier claim "write cost unchanged": it was false for IN/BETWEEN comparisons; the GUIDE sentence on indexes now says which comparisons keep their index.
+   Measured on 36 views, 150 writes per size (1k and 10k rows): total VM steps at 10k rows master 48,617,347 / b12b-before 49,958,516 (+2.8%) / after 48,917,676 (+0.6%);
+   writes within 5% of master 130/150 -> 143/150; the 7 remaining are correctness-required conversions (g = 5, SUM(CASE ... '5'), nc = i, join u.n = t.g NUMERIC vs TEXT:
+   1.6x-2.0x of a 150k-step write). Trigger bytes of the 36 views: master 326,073 / before 362,433 (+11.1%, max 1.48x) / after 330,281 (+1.3%, max 1.21x).
+4. P1 `5.0 AS c` before 3.44, commit 9f846f7f. REPRODUCED on 3.37.2/3.40.1 (refused; 3.44+ accepted): a number with a point or exponent is a REAL leaf.
+   P2 `x UNION ALL NULL` with `c IN (SELECT w FROM p)`: REPRODUCED on 3.37.2 and 3.40.1 (live [], MV [row]; 3.44+ correct). Cause: before 3.44 the column of a compound has
+   the affinity of its FIRST arm (probe below) and the engine reports no type for BLOB columns and expressions alike. Fix by resolved source: the first arm decides (a BLOB base column
+   is stored as is, anything else stripped); an untraced first arm is refused with the reason. (3.34.1 cannot be loaded by the repo python: it lacks sqlite3_deserialize.)
+   SQLite versions: CI runs only what the runners bundle (ci.yml: CPython 3.12 with its bundled SQLite; ci-deferred.yml: CPython 3.13 on uv's managed 3.13.18 with SQLite >= 3.53
+   (checked by MIN_BUNDLED_SQLITE) and CPython 3.14, plus the sqlite3mc and sqlean builds); no workflow pins an older SQLite. Covered by CI: >= 3.53 (3.53.1/3.54.1 here).
+   Covered only by my manual runs (repo venv python + LD_LIBRARY_PATH): 3.37.2, 3.40.1, 3.44.0 (result_affinity, trigger_affinity), 3.46.1 (the whole gate set), 3.54.1 (uv python 3.13).
+5. Refusals, commits 9f846f7f, 51458f4f, a59600d5. Supported by construction: row values (`(a, b) = / <> / < / <= / > / >= / IS / IS NOT (c, d)` and `IN ((..), ..)` element by element,
+   lexicographic for ordering, NULL result identical; against a subquery or of unequal size: refused with remedy), `r UNION ALL 0.0` (REAL leaf kept by a REAL column;
+   `i UNION ALL 5.0` stays refused: an INTEGER/NUMERIC column converts it), `rowid UNION ALL rowid` (implicit rowid of a base table without such a column is an INTEGER leaf; a
+   column called oid is the column), CTE column lists, `ANY` outside a STRICT table (NUMERIC: `_sqlite_column_affinity(declared, strict)`; this also fixes the "do not fix" item
+   `a ANY`, `WHERE a = '5'`: MV [], live [1], which was the same root cause), `SUM(i COLLATE NOCASE = 5)` (the reader named no collation on an expression column;
+   `_sqlite_collate_projection`). Still refused with a remedy: `i UNION ALL i + 1` (an expression arm under an INTEGER column is not provably stable). Regression found by the pool in my own change
+   and fixed in 51458f4f: recursive CTEs (see decisions). Refusal counts: repo corpora (626 trigger-comparison selects, 387 collation selects, 24 loose and 7 strict shapes, 1,044 views): master 0,
+   b12b-before 19 (13 + 6), after 0; the 12 views of the review's refusal list: master 0, before 8, after 1 (`i UNION ALL i + 1`). The reviewer's 6,000 generated views are not available to me: not measured.
+6. Tests/mutants, commit 4da38bf0 (and the fixes above): BETWEEN upper and lower bound, COLLATE operand peel, float literal (INTEGER/NUMERIC), likely (item 2), USING, rowid:
+   the three real gaps were masked by OR-ing two predicates in one select (the second hid the first): one predicate per select now. Decided with evidence: USING and rowid, see decisions.
+   Full curated mutant list run once at the end.
+7. This section; the 16 stale commit ids of the journal (10 of Round 2, 6 of Round 1/the reviewed head) were corrected in a separate commit by mapping each old id through its commit subject.
+
+### Decisions (who: this agent; alternatives rejected)
+
+* Row values: rewritten element-wise instead of refused. Rejected: keep refusing (the exact mechanism exists: SQLite compares each pair with its own affinity and collation).
+* Recursive CTE: least fixed point of the leaves of its arms (own reference = leaves found so far, bounded at 6 rounds, else unknown). Rejected: exempt recursive CTEs (the earlier "unknown whole CTE"
+  was accepted only by the single-leaf shortcut and diverged on 3.40.1: anchor INTEGER, recursive arm `t.g` TEXT); refuse every recursive CTE (master accepts them; suite 8 has 30).
+* `||` is a STRING leaf (text whatever the operands). Rejected: EXPR (refuses `path || '/' || label` under a TEXT column).
+* USING: first source for INNER/LEFT/NATURAL, every source behind RIGHT/FULL (found on 3.54.1 by the gates; my first decision, first source always, was measured on 3.46.1 only and was wrong
+  there). Rejected: every source always (refuses `u JOIN t USING (k)` for nothing), first source always (diverges on 3.54.1).
+* A single BASE leaf of another affinity than the column's is no longer "the column": rejected keeping the shortcut (it is what made the USING divergence possible).
+* `rowid` in a join: qualified only (unqualified is ambiguous in SQLite); the implicit rowid is the fallback when the table has no column of that name.
+* Old SQLite first arm (item 4): resolved source, not a text check on the SQL (no-regex rule).
+
+### Probes (scratch in `~/.cache/matview-work/b12c-probe/`, deleted at the end)
+
+* coll1.py: collation precedence of 360 operand pairs against the live view (3.46.1, 3.54.1). funcs.py: every `pragma_function_list` scalar function with the affinity and the collation of its argument.
+* p3.py (3.37.2, 3.40.1, 3.44.0, 3.46.1): pairs of arms of a compound (`x`, `NULL`, `x + 0`, `i` INTEGER, `g` TEXT, x typeless) counting `c IN (SELECT w FROM p)` with x = 5, w TEXT '5'. On 3.37.2
+  and 3.40.1 the column takes the affinity of its FIRST arm (`i | x` = 2 matches, `x | i` = 0, `NULL | x` = 1); on 3.44.0 `i | x` is already 0 and on 3.46.1 `NULL | x` and `x + 0 | x` are 0 too:
+  the observation behind the fix of item 4.
+* refs.py: the 12 refusal cases on master/before/after and on 3.37.2/3.40.1/3.44.0. corpus.py: refusal counts over the corpora. perf.py/perftable.py/bytes.py/trig.py: VM steps and trigger bytes.
+* rc.py/rc2.py: the recursive and USING views on 3.40.1/3.46.1/3.54.1 against the live view.
+
+### Lesson (retrospective)
+
+Three of my own regressions were found by gates and not by the focused tests: a CTE column list (pool, suite 8), USING behind a FULL JOIN (3.54.1 subset), and the all-sources USING decision. Pattern: a
+change in the tracer is validated on the focused tests only. Action taken: every tracer/storage commit is now followed by `test_matview_sync.py --suites 2-8` (1 min) and the 3.54.1 run of the two affinity
+modules (35 s) before the commit, and engine-dependent decisions are measured on 3.46.1 and 3.54.1 before they are written down. Proposed for the project memory.
+
+### Gates (real numbers)
+
+On a fresh snapshot of the tree after a59600d5 (the later commit changes tests only; the two files it touches were re-run on every engine): ruff clean; pyright 0 errors;
+scripts/test_presubmit.py 6 s; test_readme_examples 14 s; test_sql_construct_showcase 10 s; `sql_showcase.py --check` exit 0; no-regex guard 1 s; test_query_ast_fuzzer OK (1280 executed);
+the SQLite pool (CI sqlite job step 12 command, 77 tasks) all ok, 571 s wall at `--jobs 2` (1141 s of task time; it failed twice on the way: suite 2-8 on my CTE column list, fixed in 51458f4f; the pytest tasks
+failed with exit 127 only because my launcher lacked the venv on PATH, a harness mistake, not a test result); SQLite 3.54.1 (uv python 3.13): result_affinity 21 s, trigger_affinity 15 s, p1_user_view_indexes,
+implicit_rowid, table_shapes OK; 3.37.2/3.40.1/3.44.0: result_affinity and trigger_affinity OK; full curated mutants 614/615 in about 12 minutes, then the survivor killed and re-run alone (1 mutant, 1 minute).
+No test was re-run to get green: each failure was reproduced and fixed at its cause.
+
+### Final report (verbatim)
+
+```
+Round 3 of fix/b12b: all 7 items DONE, one commit each (reproduced on the old tree by a failing test first: yes for 1-5; item 6 by the mutant harness).
+1 DONE 128ebe92 collation kept by construction (explicit COLLATE operand, left, right, BINARY); 360-pair battery + positions + joins: 16 failures before, 0 after (3.46.1, 3.54.1). 2 DONE b1c6fbd9 no scalar function keeps affinity/collation (probed every pragma_function_list function on 3.46.1 and 3.54.1; allow-list empty, engine test).
+3 DONE 5e0c20bd IN/BETWEEN/literals keep the original conversion: IN-join t-writes (10k rows) 140,234/280,397/140,189 -> 315/515/268 (master 315/515/268). 36 views x 150 writes: total VM steps at 10k master 48.62M / before 49.96M (+2.8%) / after 48.92M (+0.6%); writes within 5% of master 130 -> 143 of 150, the other 7 need the conversion (1.6-2.0x); trigger bytes before +11.1% (max 1.48x) -> after +1.3% (max 1.21x); the "write cost unchanged" claim was false for IN/BETWEEN and is corrected (journal, GUIDE).
+4 DONE 9f846f7f `5.0 AS c` before 3.44 (REAL leaf; reproduced on 3.37.2/3.40.1) and P2 `x UNION ALL NULL` (before 3.44 the column has the first arm's affinity: resolved by the first arm's source, else refused with the reason; reproduced on 3.37.2/3.40.1). CI runs only bundled SQLite >= 3.53 (+ sqlite3mc, sqlean); 3.37.2/3.40.1/3.44.0 (both affinity modules), 3.46.1 (all gates), 3.54.1 (subset) are my manual runs.
+5 DONE 9f846f7f, regressions of mine found by the gates fixed: 51458f4f (recursive CTE: leaf fixpoint; `||` is text) and a59600d5 (USING behind RIGHT/FULL JOIN diverged on 3.54.1). Now supported: row values (element-wise), `r UNION ALL 0.0`, `rowid UNION ALL rowid`, CTE column list, non-STRICT ANY (NUMERIC; also fixes the "do not fix" `a ANY WHERE a = '5'`), SUM(i COLLATE NOCASE = 5). Still refused with a remedy: `i UNION ALL i + 1`. Refusals on 1,044 corpus views: master 0, before 19, after 0; the review's 12 cases: master 0, before 8, after 1; the 6,000 generated views are not available to me (not measured).
+6 DONE 4da38bf0, d2b350c1: BETWEEN bounds, COLLATE peel, float literal, likely killed (OR-ed predicates masked them: one predicate per select); USING = first source, every source behind RIGHT/FULL; rowid: a column named oid is the column. Full curated mutants (--jobs 2, 12 min): 614/615, the survivor (numeric-conversion guard, unreachable after literal folding) killed by a new test, re-run alone.
+7 DONE d7b0eae2 maps 16 stale ids (10 of Round 2 and 6 more) through their commit subjects; Round 3 journal in the last commit. Gates: ruff, pyright 0, presubmit 6 s, readme, showcase --check, construct showcase, no-regex, query_ast fuzzer (1280), SQLite pool 77/77 ok in 571 s, 3.54.1 and 3.37.2/3.40.1/3.44.0 subsets: all green.
+TODO-ready (master too, not fixed): (a) text with an embedded NUL merges groups (`GROUP BY g`, '' and char(0): live 2, MV 1); (b) `SELECT t.i, u.w, COUNT(*) FROM t LEFT JOIN u ON t.g = 5 GROUP BY t.i, u.w`: DELETE FROM t leaves the group; (c) HAVING on an aggregate with FILTER fails with raw "no such column: k0"; (d) `i UNION ALL i + 1` refused; explicit COLLATE nested in an expression or an IN list refused; (e) before 3.44 a computed CTE column and a RIGHT/FULL USING column are refused (type not reported); (f) SQLite < 3.53 is not in CI.
+Lesson: three regressions of mine came from gates, not focused tests: run test_matview_sync --suites 2-8 and the 3.54.1 affinity modules before committing any tracer change.
+```
