@@ -5384,7 +5384,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-compound-integer-column-is-always-declared',
         source_path='matview/sqlite_affinity.py',
-        original='    if klass in ("INTEGER", "TEXT") and len(leaves) == 1:\n',
+        original='    if klass in ("INTEGER", "TEXT") and len(leaves) == 1 and not (leaves[0].kind == "BASE" and leaves[0].affinity != klass):\n',
         replacement='    if klass in ("INTEGER", "TEXT"):\n',
         target_test='test_sqlite_result_affinity.ResultColumnTests.test_numeric_arms_a_stored_column_would_convert_are_refused_with_a_remedy',
     ),
@@ -5947,6 +5947,20 @@ MUTANTS = (
         original='            return [Leaf("STRING")]  # ``a || b``',
         replacement='            return [Leaf("EXPR")]  # ``a || b``',
         target_test='test_sqlite_result_affinity.ResultStorageTests.test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms',
+    ),
+    Mutant(
+        name='sqlite-affinity-one-leaf-of-another-affinity-is-the-column-itself',
+        source_path='matview/sqlite_affinity.py',
+        original='    if klass in ("INTEGER", "TEXT") and len(leaves) == 1 and not (leaves[0].kind == "BASE" and leaves[0].affinity != klass):',
+        replacement='    if klass in ("INTEGER", "TEXT") and len(leaves) == 1:',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_one_column_of_another_affinity_than_the_view_column_is_not_stored_as_the_view_column',
+    ),
+    Mutant(
+        name='sqlite-affinity-a-using-column-behind-an-outer-join-is-the-first-source-only',
+        source_path='matview/sqlite_affinity.py',
+        original='        if len(candidates) > 1 and any(join.args.get("side") in ("RIGHT", "FULL") for join in arm.args.get("joins") or []):',
+        replacement='        if False:',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_a_using_column_behind_an_outer_join_has_the_leaves_of_both_tables',
     ),
 )
 

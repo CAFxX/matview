@@ -296,10 +296,13 @@ class _Tracer:
             if not found and wanted in _ROWID_NAMES and self._is_base_table(source):
                 found = [[Leaf("BASE", "INTEGER")]]  # the implicit rowid of a table that has no column of that name
             candidates.extend(found)
-        # An unqualified column that more than one source has can only be a ``USING`` (or ``NATURAL``) column, and that
-        # is the one of the first source that has it; in a RIGHT or FULL JOIN it is a COALESCE of them, which the engine
-        # reports without a type (the class says so, whatever the leaf is). Measured on 3.46.1 against the live view
-        # with INTEGER and TEXT columns joined by USING in the four join kinds.
+        # An unqualified column that more than one source has can only be a ``USING`` (or ``NATURAL``) column. It is the
+        # column of the first source that has it, except behind a RIGHT or FULL JOIN, where it is a COALESCE of them
+        # (SQLite 3.39 and later; the engine reports its type as that of the first on 3.54 and as none on 3.46): every
+        # source counts then. Measured against the live view with INTEGER and TEXT columns joined by USING in the four
+        # join kinds on 3.46.1 and 3.54.1 (a first-source-only reading diverged for FULL JOIN on 3.54.1).
+        if len(candidates) > 1 and any(join.args.get("side") in ("RIGHT", "FULL") for join in arm.args.get("joins") or []):
+            return [leaf for leaves in candidates for leaf in leaves]
         return list(candidates[0]) if candidates else [_OTHER]
 
 
@@ -339,7 +342,7 @@ def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bo
     kinds = {leaf.kind for leaf in leaves}
     if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"} and (reports_blob or len(leaves) == 1):
         return Stored.CAST, ""
-    if klass in ("INTEGER", "TEXT") and len(leaves) == 1:
+    if klass in ("INTEGER", "TEXT") and len(leaves) == 1 and not (leaves[0].kind == "BASE" and leaves[0].affinity != klass):
         # one arm: an expression has one of these affinities only as a column, a CAST or a scalar subquery of one,
         # which return what a column of that affinity holds
         return Stored.DECLARED, ""

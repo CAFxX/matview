@@ -854,6 +854,7 @@ class ResultColumnTests(unittest.TestCase):
         schema = (
             "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, p TEXT);"
             "CREATE TABLE u (id INTEGER PRIMARY KEY, k TEXT, q, oid TEXT);"
+            "CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER);"
         )
         rows = [(1, {"k": 5, "p": "5"}), (2, {"k": 7, "p": "a"})]
         other = [(1, "5", 5), (2, "x", "5"), (3, "5", None)]
@@ -871,14 +872,22 @@ class ResultColumnTests(unittest.TestCase):
         ]
         if sqlite3.sqlite_version_info >= (3, 44, 0):  # before it a compound takes the affinity of its first arm
             selects.append("SELECT rowid AS r FROM t UNION ALL SELECT k FROM u")
+        outer = []  # SQLite 3.39: the column is a COALESCE of both, typed as one of them: exact or refused
         if sqlite3.sqlite_version_info >= (3, 39, 0):
-            selects += ["SELECT u.id, k FROM t RIGHT JOIN u USING (k)", "SELECT k FROM t FULL JOIN u USING (k)"]
-        for select in selects:
+            outer += ["SELECT u.id, k FROM t RIGHT JOIN u USING (k)", "SELECT k FROM t FULL JOIN u USING (k)"]
+            # of one type in both tables: exact; before 3.44 the type of a COALESCE is not reported at all (refused)
+            (outer if BEFORE_3_44 else selects).extend(["SELECT w.id, k FROM t RIGHT JOIN w USING (k)", "SELECT k FROM t FULL JOIN w USING (k)"])
+        for select in selects + outer:
             with self.subTest(select=select):
-                fixture = Fixture(select, schema=schema, rows=rows)
+                try:
+                    fixture = Fixture(select, schema=schema, rows=rows, refusal_ok=select in outer)
+                except UnsupportedMaterializedViewError as exc:
+                    self.assertIn("Remedy", str(exc))
+                    continue
                 try:
                     for key, value, extra in other:
                         fixture.conn.execute("INSERT INTO u (id, k, q) VALUES (?, ?, ?)", (key, value, extra))
+                        fixture.conn.execute("INSERT INTO w (id, k) VALUES (?, ?)", (key, key + 4))
                         self.assertEqual(fixture.differences(), [], f"{select}: after insert {key}")
                     fixture.conn.execute("UPDATE t SET k = 8 WHERE id = 1")
                     fixture.conn.execute("DELETE FROM u WHERE id = 1")
@@ -1137,6 +1146,29 @@ class ResultStorageTests(unittest.TestCase):
     def storage(self, select: str, klass: str, reports_blob: bool) -> Any:
         stored, problems = result_storage(select, [klass], lambda table: self.COLUMNS.get(table.lower()), reports_blob)
         return problems if problems else stored[0]
+
+    def test_one_column_of_another_affinity_than_the_view_column_is_not_stored_as_the_view_column(self) -> None:
+        # a USING column behind a RIGHT or FULL JOIN is typed as one table's column and holds the other's values too
+        self.assertEqual(self.storage("SELECT gi FROM t", "INTEGER", True), Stored.DECLARED)
+        self.assertEqual(self.storage("SELECT gt FROM t", "TEXT", True), Stored.DECLARED)
+        for klass, select in (("TEXT", "SELECT gi FROM t"), ("INTEGER", "SELECT gt FROM t")):
+            problems = self.storage(select, klass, True)
+            self.assertIsInstance(problems, list, select)
+            self.assertIn("would change", problems[0])
+
+    def test_a_using_column_behind_an_outer_join_has_the_leaves_of_both_tables(self) -> None:
+        columns = {"t": {"k": "INTEGER"}, "u": {"k": "TEXT"}}
+        def kinds(select: str) -> List[Tuple[str, str]]:
+            traced = output_leaves(select, lambda table: columns.get(table.lower()))
+            assert traced is not None
+            return sorted({(leaf.kind, leaf.affinity) for leaf in traced[0]})
+
+        # the column of the first table (the one the inner and the left join read) ...
+        self.assertEqual(kinds("SELECT k FROM t JOIN u USING (k)"), [("BASE", "INTEGER")])
+        self.assertEqual(kinds("SELECT k FROM u LEFT JOIN t USING (k)"), [("BASE", "TEXT")])
+        # ... and a COALESCE of both behind a RIGHT or FULL join
+        for join in ("RIGHT JOIN", "FULL JOIN"):
+            self.assertEqual(kinds(f"SELECT k FROM t {join} u USING (k)"), [("BASE", "INTEGER"), ("BASE", "TEXT")])
 
     def test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms(self) -> None:
         """Engine independent (SQLite 3.46 gives such a column no affinity, 3.40 the one of its anchor arm): a column of
