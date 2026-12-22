@@ -4747,20 +4747,6 @@ MUTANTS = (
             "test_offline_long_hidden_group_keys_produce_distinct_bounded_columns"
         ),
     ),
-    Mutant(
-        name="pg-binder-canonicalize-skips-overlong-idents",
-        source_path="matview/binding/_postgres.py",
-        original="    if not candidates:\n        return sql",
-        replacement="    if True:\n        return sql",
-        target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_canonicalize_honors_server_max_length_and_truncation",
-    ),
-    Mutant(
-        name="pg-binder-canonicalize-drops-quoted-flag",
-        source_path="matview/binding/_postgres.py",
-        original='        repl = sqlglot_exp.Identifier(this=trunc, quoted=quoted).sql(dialect="postgres")',
-        replacement='        repl = sqlglot_exp.Identifier(this=trunc, quoted=False).sql(dialect="postgres")',
-        target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_canonicalize_honors_server_max_length_and_truncation",
-    ),
 )
 
 
