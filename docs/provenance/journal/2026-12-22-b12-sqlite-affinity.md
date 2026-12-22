@@ -451,3 +451,156 @@ Round 3 of fix/b12b: all 7 items DONE, one commit each (reproduced on the old tr
 TODO-ready (master too, not fixed): (a) text with an embedded NUL merges groups (`GROUP BY g`, '' and char(0): live 2, MV 1); (b) `SELECT t.i, u.w, COUNT(*) FROM t LEFT JOIN u ON t.g = 5 GROUP BY t.i, u.w`: DELETE FROM t leaves the group; (c) HAVING on an aggregate with FILTER fails with raw "no such column: k0"; (d) `i UNION ALL i + 1` refused; explicit COLLATE nested in an expression or an IN list refused; (e) before 3.44 a computed CTE column and a RIGHT/FULL USING column are refused (type not reported); (f) SQLite < 3.53 is not in the deferred CI and < 3.46 not in the per-PR one [corrected in round 4: this said < 3.53 for all of CI].
 Lesson: three regressions of mine came from gates, not focused tests: run test_matview_sync --suites 2-8 and the 3.54.1 affinity modules before committing any tracer change.
 ```
+
+## Round 4 (agent fix/b12b, 2026-12-22): fixes of the fourth independent review of 687eb9c0
+
+### Brief (verbatim)
+
+Fourth Opus review of fix/b12b 687eb9c0: SEND-BACK for 3 NEW wrong-result defects (the design still holds: generated views with wrong rows master 373, branch 22 of 12,000; claim 3 cost holds: IN/BETWEEN joins equal master, writes +3.6%, trigger bytes +2.3%, max 1.22x). Journal ~/.cache/matview-work/review-b12c-2026-12-22.md; scripts in ~/.cache/matview-work/review-b12c-scripts/ (generator + repros: reuse them as your regression battery). Reproduce each with a failing test first; continue on fix/b12b (rebase on current origin/master if moved; --force-with-lease only on your branch; NO git stash; touch no shared scratchpad files you did not create); one commit each:
+1. P0 NEW (from 128ebe92): the COLLATE added to a rewritten comparison leaks into the enclosing expression. `t(id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, i INTEGER, g TEXT)`, rows (1,'a','a','abc'),(2,'a','a','ABC'): `SELECT CASE WHEN nc = i THEN g ELSE 'x' END AS c, COUNT(*) AS n FROM t GROUP BY 1`: live 2 groups, MV ('abc',2); `SELECT id FROM t WHERE iif(nc = i, g, 'x') = 'ABC'`: live [2], MV [1,2]; DISTINCT and NULLIF too; `iif(nc = i, 1, 0) = k` is now refused naming a COLLATE the user never wrote. Fix by construction: a rewritten comparison must produce a boolean-valued term whose collation cannot propagate to or from its surroundings (resolve how SQLite assigns collation to expressions: only operands that are column refs/COLLATE; wrap so the comparison result is not a collating operand, e.g. parenthesised CASE/IIF producing an integer), prove with a battery over CASE/iif/NULLIF/DISTINCT/GROUP BY/ORDER BY/IN/comparison-of-comparison positions on 3.46.1 and 3.54.1.
+2. P0 NEW: once one comparison is rewritten the whole expression is re-printed by sqlglot, changing other parts. `t(id INTEGER PRIMARY KEY, g TEXT, x)`, INSERT (1,'abc','2024-01-02'): `SELECT id FROM t WHERE CAST(x AS DATE) = 2024 OR g = 5`: live [1], MV []. Affected: CAST to DATE, DATETIME, TIMESTAMP, TIME, BOOLEAN, BINARY, VARBINARY, STRING, BYTEA, JSON (JSON makes the user's INSERT fail), and log10, log2, mod. Root cause class (also recorded as pending TODO (a) 'sqlglot transpiles user CAST types in generated SQLite SQL'): the generated SQLite text must be FAITHFUL to the user's SQLite expression. Fix by construction: rewrite only the comparison nodes' text and print everything else via the SQLite dialect faithfully (use the original SQL text spans/the SQLite dialect round trip as the source of truth, never a transpiling printer) and test with a generated battery over every sqlglot-transpiled function/type (all types in CAST, log/mod/any function whose sqlglot SQLite spelling differs) combined with a rewritten comparison and without one; the reviewer's prototype ('replace only the rewritten text') passes all 9 mismatches.
+3. P0 NEW (from 9f846f7f): `t(id INTEGER PRIMARY KEY, r REAL)`, `SELECT id, r AS c FROM t UNION ALL SELECT id, -0.0 FROM t`, INSERT (1,5.0): live -0.0, MV 0.0 (a signed literal arm). P2 NEW: a comparison nested as an operand of another multiplies trigger text ~5x per level (6 levels: 1.03 MB vs master 2.8 kB): bound it by construction (no duplication of operand text; use a CASE/WITH-free single-evaluation form or refuse beyond a bounded depth with a remedy).
+4. Tests: 6 of the reviewer's 53 faults survive; real gaps: BETWEEN rewritten after another comparison (`i BETWEEN '1' AND '9' AND g = 5`), REAL arm under NUMERIC (`n UNION ALL r`), collation of a HAVING key (`GROUP BY nc, i HAVING nc = i`), and, before 3.44 only, a string arm under INTEGER; of the other two one is equivalent by reading, one undecided: kill the real gaps (test + curated mutant), decide the undecided with evidence. 1 master mutant is gone with its removed line (`sqlite-sargable-in-coalesce-dropped`): confirm it is truly equivalent now (state why in the commit body).
+5. Docs/journal corrections: CI part of the SQLite-versions claim is wrong: the per-PR SQLite job logs 3.46.1 (run 51059309094); only the deferred Python 3.13 row requires >= 3.53: correct the journal and GUIDE; GUIDE still says row values `(a, b) = (1, 2)` are refused (they are supported now): fix.
+6. Same-family findings from the review (master too; B12's P0 is only partly fixed): (a) ON conditions in the Tier 2 join key probe are not converted: `t(id INTEGER PRIMARY KEY, c INTEGER, b)`, `u(id INTEGER PRIMARY KEY, a REAL, b TEXT, d INTEGER)`, t (1,5,5), `SELECT t.b AS k, COUNT(DISTINCT u.d) AS n FROM t JOIN u ON t.c = u.d AND u.b = 5 GROUP BY t.b`, INSERT INTO u (1,5,'5',5): live (5,1), MV []; (b) row values in BETWEEN and CASE are neither rewritten nor refused: `(g, i) BETWEEN (5, 1) AND (5, 9)`, g TEXT '5', i 5: live [1], MV []; (c) generated column without a type, `g GENERATED ALWAYS AS (d) VIRTUAL`: `SELECT id, g || '' AS c` stays stale after UPDATE of d; `quote(g)` makes the UPDATE fail. Fix (a) and (b) by construction if they follow from the same mechanism (same battery, failing-first); (c) record as TODO-ready text unless trivial.
+7. Provenance: append a "Round 4" section (this brief verbatim, probes, decisions with alternatives rejected, final report verbatim) in a separate last commit.
+LESSON to apply this time (three rounds each found NEW defects in the rewrite): before reporting, run the reviewer's generator from review-b12c-scripts/ over >= 12,000 views x 18 steps on 3.46.1 and 3.54.1 (plus 1,500 on 3.40.1/3.37.2) and report new-vs-master mismatches = 0; run `test_matview_sync --suites 2-8`, the query_ast fuzzer and the full curated mutant list once. Gates as before (ruff, pyright 0 errors, presubmit, readme, showcase --check, no-regex, SQLite pool). Report <=12 lines: per item DONE/BLOCKED with SHAs, reproduced yes/no, generated-differential numbers (new vs master), perf deltas, TODO-ready text, branch head (git ls-remote).
+
+### Work log, per item (claims of the review were UNVERIFIED until each was reproduced by a failing test)
+
+Commits are in the order they were made, on 687eb9c0 (origin/master was 46118681 throughout: no rebase).
+
+1. P0 collation leak, REPRODUCED (LEAK battery, 13 comparisons x 8 positions, failed before): fb2bb291. Resolved how SQLite assigns collation
+   (`sqlite3ExprCollSeq`): an explicit COLLATE flags the node (EP_Collate) and the flag propagates to every ancestor (binary operators, function
+   arguments, CASE lists, NOT); CAST and a unary plus pass the collation of their operand; only a scalar subquery stops it. So no wrapper of
+   the comparison can hide a COLLATE that sits inside it. The rewrite therefore never names a collation of its own: the comparison is
+   distributed over the conversion (`CASE WHEN c THEN +(a) = y ELSE x = y END`, the unary plus keeps the column's implicit collation and
+   drops its affinity), and where both operands carry an explicit COLLATE the right one, which SQLite ignores, is dropped because a CASE would
+   find it first.
+2. P0 re-printing, REPRODUCED (22 groups of the reviewer's regeneration corpus differ with the old printer, 11+ views failed): 6b0efa0a. New
+   module `matview/sqlite_expression.py`: a SQLite dialect for sqlglot whose parser keeps every call anonymous (`FUNCTIONS = {}`) and the CAST
+   type as the user's tokens, and whose printer is the SQLite generator, so parse then print is the identity on what the rewrite does not
+   touch. The reviewer's corpus: 16,463 expressions evaluated on 3.46.1, 0 differences (old printer 22 groups).
+3. P0 -0.0, REPRODUCED: 3d636b23. A REAL column stores -0.0 as the integer 0 and reads +0.0, so the literal arm `-0.0` has no stable
+   storage: its leaf is now an expression leaf (refused with the remedy of the other unstable arms); the integer `-0` stays an integer.
+   P2 size, REPRODUCED (depth 1..6: 48 / 267 / 1,362 / 6,837 / 34,212 / 171,087 output nodes, 608 kB and 5 s at depth 6): 8a1a4ad9. A
+   rewritten comparison repeats an operand 5 times, so nesting multiplies by 5. Bound: an operand of more than 400 nodes that the conversion would
+   repeat is refused with a remedy (move it into a generated column or a subquery column). Depth 3 passes (operand 267 nodes), depth 4 is
+   refused; 300 ANDs, 300 CASE branches and a 300-value IN list are not affected (they repeat nothing).
+4. Tests: c88b6919. The four real gaps have a test and a curated mutant (killed): BETWEEN after another rewritten comparison, REAL arm under
+   NUMERIC, collation of a HAVING key, string arm under INTEGER (both before and from 3.44: the unit test passes reports_blob). `coll-on-wrong-
+   operand` is equivalent by reading and its line is gone since fb2bb291. `int-under-real` (undecided): an INTEGER arm under REAL is equivalent
+   on 3.46.1 and 3.54.1 (`SELECT r FROM t UNION ALL SELECT 5` reads 5.0 from the live view, typeof real, and a REAL column stores 5.0), kept
+   refused because the pairs were established only from 3.44; no test is added for a conservatism that is not required. The master mutant
+   `sqlite-sargable-in-coalesce-dropped` is equivalent now: the COALESCE((key), NULL) existed because the store's key columns had no
+   affinity; they have the view's, which is the probe key's; checked by putting the COALESCE back (the O(1) test and 40 trigger tests pass).
+5. Docs: d0f31a41 (and da8c8505 wires the new test module into `make test` and the per-PR job: the readme guard `MakefileCoverage` failed
+   without it). The CI part of the Round 3 versions claim was wrong (corrected in place above, marked): the per-PR SQLite job logs 3.46.1,
+   only the deferred CPython 3.13 row requires >= 3.53 (MIN_BUNDLED_SQLITE), nothing in CI covers 3.37-3.44. GUIDE: row values are
+   rewritten element by element, in comparisons, IN, BETWEEN and CASE; what the rewrite changes and what it refuses.
+6a. ON conditions of the Tier 2 probe, REPRODUCED (reviewer's repro: live (5, 1), MV []; 3 of the 12 views failed before): f0d0313c. The
+   trigger row is a derived table; measured on 3.46.1 and 3.54.1 inside a trigger, `j.b = 5` is false for a TEXT column b of
+   `(SELECT NEW.b AS b UNION ALL SELECT b FROM u WHERE rowid = NULL) j` in either arm order. The ON conditions of the probe graph are now
+   rewritten with the same mechanism (`_sqlite_exact_qualified_comparisons`, one core for the Tier 1 alias path and the Tier 2 probe). A
+   condition that cannot be rewritten leaves the probe unscoped (all groups recomputed: exact). Four curated mutants, all killed (each builder
+   reached by a different view shape, checked with a spy: the group probe by composite keys, the others by single keys).
+6b. Row values in BETWEEN and CASE, REPRODUCED (6 selects failed): 5a95cee3. `_involves_row` now includes a tuple that holds a carried column, so
+   the existing element-wise rewrite applies; a subquery bound is refused.
+6c. Generated column without a declared type: TODO-ready (not trivial): see the final report.
+7. This journal section, in the last commit.
+8. FOUND BY THE LESSON BATTERY (not in the review), all REPRODUCED by a failing test first:
+   - d82bc203: `(c, d) IS NOT (c, TRUE)` with `d INTEGER COLLATE NOCASE`: the element pair `d IS NOT TRUE` is the boolean test in SQLite
+     (parenthesized or not: `5 IS NOT (TRUE)` is 0, `5 IS NOT 1` is 1), not the comparison with 1 that a row value makes. gen2 seed 45758
+     (3.46.1; master was right). Elements TRUE/FALSE are now the numbers 1/0.
+   - f19b60fc: the full mutant run found a mutant whose target test was deleted in fb2bb291 (the harness said "baseline did not pass"): a new
+     test, and all mutants naming a test_sqlite_* target now resolve.
+   - 335603b5: group keys evaluated on the trigger row were not converted: `CASE WHEN t.gt = 5 THEN u.k ELSE t.id END` (TEXT gt) on 3.54.1 seed
+     21497 after the arm below was removed, and on master. Three places: the direct comparison of the key with OLD/NEW, the group probe, the
+     update probe; one helper `_tier2_probe_sql` (which also does the ON conditions). The self-join probe needs none (its key is one bare
+     BINARY column by an allow-list).
+   - 3d37d233 -> 9237ae68 -> reapplied: the UNION ALL arm of the trigger row's derived table was removed (a mutant of it survived after 6a),
+     the generator found the removal wrong on 3.54.1 seed 21497 (the arm gave INTEGER/NUMERIC columns their affinity, which hid the
+     unconverted key above), the removal was reverted, the key fixed, and the arm removed again only after the full battery of both heads was
+     identical (33,000 views, 0 differences). The first removal rested on 3,000 + 3 x 1,500 views that did not contain seed 21497: the lesson is
+     that a sample of that size does not prove equivalence.
+
+### Decisions (who: this agent; alternatives rejected)
+
+* Collation of a rewritten comparison: never name one; distribute the comparison over the conversion. Rejected: an explicit COLLATE on the
+  operand inside a wrapper (CASE, IIF, parentheses: the EP_Collate flag propagates through binary operators, function arguments, CASE
+  branch lists and NOT, measured by the leak battery, so the wrapper does not stop it; only a scalar subquery does, which costs a subquery per
+  row and per comparison); keep naming the collation and refuse the enclosing expressions that would see it (refuses valid views).
+* Faithful text: a local SQLite dialect (parser keeps calls anonymous and CAST types as written, SQLite printer). Rejected: splicing the rewritten
+  text into the original SQL by source spans (sqlglot nodes of this version carry no spans, and a span splice needs a second parser); fixing
+  sqlglot's transpilation case by case (log, mod, every type: an open list, the review's own TODO (a)); keep printing with the transpiling
+  generator and test a list of functions (a list is not a proof).
+* Size: bound the operand that is repeated (400 nodes) and refuse above with a remedy. Rejected: a CASE/WITH single-evaluation form (a WITH
+  or a subquery per comparison costs a row source per row in a trigger, and SQLite has no scalar let); a global cap on the text (refuses wide
+  but harmless expressions, 300-value IN); a depth cap (the size of the operand, not the depth, is what grows).
+* `-0.0` literal arm: not a stable value, so refused (an expression leaf). Rejected: storing the column without affinity (a REAL arm next to an
+  INTEGER one would then lose its storage class on other values).
+* Group probe ON conditions and keys: rewrite with the mechanism that exists; unresolvable means unscoped. Rejected: refuse the view
+  (the live view's own evaluation is the exact fallback, and it costs only the recompute of the groups, not a refusal).
+* The UNION ALL arm: removed twice, see 8. Final decision by comparing the full generated battery of both heads, not a sample.
+
+### Probes (scratch in `~/.cache/matview-work/b12d-*`, deleted at the end)
+
+* Nested comparison depth d (view chars / output chars / output nodes) on the Round 3 head: 1: 36/164/48, 2: 66/943/267, 3: 96/4,838/1,362, 4:
+  126/24,313/6,837, 5: 156/121,688/34,212, 6: 186/608,563/171,087 (5.0 s). After the bound: depth 1-3 as above, 4 and more refused.
+* Trigger row derived table (3.46.1 and 3.54.1): `(SELECT NEW.b AS b UNION ALL SELECT b FROM u WHERE rowid = NULL) j`, `j.b = 5` false for TEXT b
+  in either arm order; plain derived/compound columns outside a trigger keep the TEXT affinity. For an INTEGER or NUMERIC column the arm did give
+  the affinity (seed 21497).
+* `5 IS NOT TRUE` 0, `5 IS NOT (TRUE)` 0, `5 IS NOT 1` 1, `(5,2) IS NOT (5, TRUE)` 1 (3.46.1, 3.54.1).
+* Old SQLite: amalgamations 3.40.1 and 3.37.2 from sqlite.org, gcc -O1, LD_LIBRARY_PATH (3.54.1: uv Python 3.13).
+
+### Lesson (retrospective)
+
+Three rounds had each found NEW defects in the rewrite; this round the generator found two more after every focused test was green (the TRUE
+element of a row value, the group keys of the Tier 2 probes), and one removal of mine (the UNION ALL arm) was wrong although a 3,000 + 3 x
+1,500 view sample showed no difference. Rules kept: (1) a claim of equivalence needs the full battery of both heads compared view by view, not
+a sample; (2) run the generator on the FINAL head after every change to the rewrite or to the trigger text, not once; (3) a mutant harness
+that edits the tree in place must never run in the tree being edited (a concurrent run corrupted nothing here because it was noticed and
+killed, but the full mutant run is now taken in a snapshot); (4) check that every mutant's target test still exists (a rename silently
+turned a mutant into "baseline failed"); (5) a conversion by construction is applied at EVERY place the view's expressions are evaluated on
+the trigger row (WHERE, ON, projections, group keys, probes), not at the ones that were found first.
+
+### Gates (real numbers; head e6e3a163 for the code, the journal commit adds only this file)
+
+* Generated differential (reviewer's generator, 18 steps per view, one process): master vs the final code, rows+error views / new rows or error
+  vs master. 3.46.1, 12,000 views (seeds 1000-12999): master 479 (373 rows, 106 error) -> 121 (19 rows, 102 error), new 0; second generator,
+  6,000 (40000-45999): 251 -> 65, new 0; 3.54.1, 12,000 (20000-31999): 485 (385 rows) -> 122 (22 rows), new 0; 3.40.1, 1,500: 56 -> 13, new 0;
+  3.37.2, 1,500: 89 -> 53, new 0. "Any mismatch on a view clean on master": 3 filterplan on 3.46.1 (seeds 1710, 4537, 6869) and 1 on 3.40.1
+  (1710): a compound with an INTEGER literal arm filtered by a text: the live view itself returns different rows with the filter pushed into the
+  arms and behind a barrier, the MV equals the barrier plan (master equalled the pushed plan); the plan dependence is announced at registration
+  (SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT) and the policy is the open one of a3274fdb. Newly refused views: 450 / 240 / 464 / 181 / 160, 90%
+  of them "a table column cannot hold what the view returns" (the compound arms of Round 2, with the remedy). The remaining rows (19, 9, 22, 3, 4) are wrong on
+  master too; the five examined (3.46.1 seeds 3282, 9456, 12214, 12967, 3489) are embedded NUL in text, MIN of equal 5 and 5.0 (which one the engine
+  returns depends on the scan order) and the spelling of a NOCASE group key; the others were not examined one by one (FULL JOIN USING and
+  aggregates among them).
+* The head with and without the UNION ALL arm: identical status and mismatch kinds on all 33,000 views above.
+* Curated mutants, full list once, in a snapshot: 629/629 killed (the first full run on this tree found two not killed: the stale target and the
+  arm mutant, both handled above).
+* test_matview_sync --suites 2-8: 1,261 views, 15,492 assertions, 63 s. test_query_ast_fuzzer: OK. SQLite pool (the 78 tasks of the per-PR
+  job, --jobs 1): 78 ok, 1,212 s. ruff, pyright 0 errors, presubmit, readme (with the Makefile guard), construct showcase, `sql_showcase --check`
+  (regenerated: the lines of the arm leave docs/sql-showcase/06-customer_totals.md), no-regex guard: green.
+* The three affinity modules and test_p2_window_partition_scoping on 3.54.1 (uv Python 3.13): OK; on 3.40.1 and 3.37.2 the affinity modules are OK
+  (3.37.2: 4 skips for engine facts) and test_p2_window_partition_scoping fails the same tests as on the Round 3 head (pre-existing: the
+  trigger-row derived table on those versions, TODO-ready below).
+* Performance, final head vs master, 52 views x 1,000 and 10,000 rows (insert/update/delete of each table, VM steps): trigger text 1,133,332 ->
+  1,156,548 bytes (+2.0%), write steps 34,630,184 -> 35,885,486 (+3.6%), 0 newly refused. One shape is O(rows) per write on the joined table:
+  `t JOIN u ON t.g = u.k` (TEXT against INTEGER): u-write 220/470/230 steps (master, 10,000 rows) -> 280,190/420,430/140,220; same on the Round 3
+  head. The conversion the original makes (the TEXT column compared as a number) cannot use an index on the TEXT column; master's O(1) was a wrong
+  answer for '05' = 5. TODO-ready below.
+
+### Final report (verbatim)
+
+```
+Round 4 of fix/b12b: items 1-6a/6b, 4, 5, 7 DONE, one commit each (all reproduced by a failing test first: yes; 6c TODO-ready). Head: see `git ls-remote origin fix/b12b` (journal commit last, on 687eb9c0; origin/master unchanged at 46118681, no rebase).
+1 DONE fb2bb291 collation leak fixed by construction: the rewrite never names a COLLATE (comparison distributed over the conversion; SQLite propagates EP_Collate through operators/args/CASE/NOT, only a scalar subquery stops it); 13 comparisons x 8 positions battery failed before, 0 after on 3.46.1/3.54.1. 2 DONE 6b0efa0a faithful SQLite dialect (calls anonymous, CAST types as written): 16,463 expressions of the reviewer's corpus 0 differences (old printer 22 groups). 3 DONE 3d636b23 (-0.0 arm refused with remedy) + 8a1a4ad9 (operand >400 nodes refused with remedy; depth 1-6 growth 48->171,087 nodes, now depth>=4 refused, wide expressions unaffected).
+4 DONE c88b6919 (4 real gaps: test + mutant, killed; int-under-real equivalent on 3.46.1/3.54.1, coll-on-wrong-operand gone; sargable-in-coalesce equivalent: re-added COALESCE passes) + f19b60fc (stale mutant target found by the full run). 5 DONE d0f31a41 (journal+GUIDE) + da8c8505 (new test module wired into make test/per-PR job). 6a DONE f0d0313c (ON conditions) + 335603b5 (group keys of the probes/direct OLD/NEW compare: same mechanism, found by the generator); 6b DONE 5a95cee3.
+Found by the lesson battery, also fixed failing-first: d82bc203 `(c, d) IS NOT (c, TRUE)` (TRUE in a row element is the number 1, not the boolean test; gen2 seed 45758); 3d37d233/9237ae68/e6e3a163 the UNION ALL arm of the trigger-row derived table removed, reverted when seed 21497 failed, removed again once group keys were converted and the full battery of both heads matched (33,000 views, 0 differences).
+Generated differential, final code, new rows/error vs master = 0 everywhere: 3.46.1 12,000 views master 479 -> 121 (rows 373 -> 19), gen2 6,000: 251 -> 65, 3.54.1 12,000: 485 -> 122 (rows 385 -> 22), 3.40.1 1,500: 56 -> 13, 3.37.2 1,500: 89 -> 53; 3 plan-dependent filterplan flips on 3.46.1 (seeds 1710, 4537, 6869; 1710 also on 3.40.1; compound with INTEGER literal arm, MV = barrier plan, master = pushed plan; policy open). Newly refused 450/12,000 (90% compound-arm affinity, with remedy).
+Gates: mutants 629/629, sync suites 2-8 15,492 assertions, query_ast fuzzer, SQLite pool 78/78 (1,212 s at --jobs 1), ruff, pyright 0, presubmit, readme, showcase --check (regenerated 06-customer_totals), no-regex, affinity modules on 3.54.1/3.40.1/3.37.2.
+Perf vs master (52 views x 1k/10k rows): trigger bytes +2.0%, write steps +3.6%, 0 newly refused; one shape O(rows) on the joined table: `t JOIN u ON t.g = u.k` TEXT=INTEGER u-writes 220/470/230 -> 280,190/420,430/140,220 steps at 10k (same on Round 3 head; master was wrong for '05' = 5).
+TODO-ready: (6c) `t(id INTEGER PRIMARY KEY, d TEXT, g GENERATED ALWAYS AS (d) VIRTUAL)`, `SELECT id, g || '' AS c FROM t` (and quote(g)) stays stale after UPDATE of d (typed `g TEXT GENERATED ...` and `g AS (d)` are fine: the untyped GENERATED form is not recognized as generated by the introspection); the TEXT=INTEGER join cost above (needs an index on the converted expression); text with embedded NUL merges groups; MIN/MAX of equal 5 and 5.0 differs by scan order; NOCASE group key spelling after update; `LEFT JOIN u ON t.g = 5` DELETE leaves group; HAVING on FILTER aggregate "no such column: k0"; `i UNION ALL i + 1` and explicit COLLATE nested in expression/IN list refused; before 3.44 computed CTE column and RIGHT/FULL USING refused; trigger-row derived table and test_p2 random join key mix on 3.37.2-3.44.0; multi-word CAST type names (`UNSIGNED BIG INT`, `DOUBLE PRECISION`) rejected by the view parser; Postgres `_pg_group_scope_keys` ON/keys not examined; SQLite < 3.53 not in deferred CI and < 3.46 not in per-PR CI.
+```
