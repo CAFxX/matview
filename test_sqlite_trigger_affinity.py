@@ -11,6 +11,7 @@ rolled-back transaction.
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import unittest
 import warnings
@@ -148,6 +149,11 @@ class ComparisonTests(unittest.TestCase):
                 f"SELECT id FROM t WHERE {column} = +5",
                 f"SELECT id FROM t WHERE {column} IN (gt, 5)",
                 f"SELECT id FROM t WHERE {column} IN (gi, gr)",
+                # no function keeps the affinity of its argument, likely() included (EngineFactTests)
+                f"SELECT id FROM t WHERE likely({column}) = 5",
+                f"SELECT id FROM t WHERE unlikely({column}) = '5'",
+                f"SELECT id FROM t WHERE 5 = likelihood({column}, 0.5)",
+                f"SELECT id FROM t WHERE coalesce({column}, 0) >= '5'",
             ]
         self.run_all(selects)
 
@@ -290,6 +296,42 @@ class PointedTests(unittest.TestCase):
                     f"SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.g HAVING {having}",
                     statements,
                 )
+
+
+class EngineFactTests(unittest.TestCase):
+    """What the rewrite relies on of the engine, probed on the engine in use so that a change of SQLite fails loudly."""
+
+    def test_no_scalar_function_keeps_the_affinity_or_the_collation_of_its_argument(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (g TEXT, nc TEXT COLLATE NOCASE)")
+        conn.execute("INSERT INTO t VALUES ('5', 'ABC')")
+        functions = sorted(set(conn.execute("SELECT name, narg FROM pragma_function_list WHERE type = 's' AND builtin = 1")))
+        keeps_affinity, keeps_collation, identity = set(), set(), set()
+        for name, narg in functions:
+            for arity in (1, 2, 3) if narg == -1 else (narg,):
+                if arity < 1:
+                    continue
+                for first in ("g", "nc"):
+                    for rest in itertools.islice(itertools.product(("1", "'x'", "g", "0.5", "NULL"), repeat=arity - 1), 12):
+                        call = f"{name}({', '.join((first,) + rest)})"
+                        try:
+                            kind, is_five, is_abc, value = conn.execute(
+                                f"SELECT typeof({call}), {call} = 5, {call} = 'abc', {call} FROM t"
+                            ).fetchone()
+                        except sqlite3.Error:
+                            continue
+                        # g is the text '5': equal to the number 5 only if the call has the affinity of g;
+                        # nc is 'ABC': equal to 'abc' only if the call has the collation of nc
+                        if first == "g" and kind == "text" and is_five:
+                            keeps_affinity.add(name)
+                        if first == "nc" and value == "ABC":
+                            identity.add(name)
+                            if is_abc:
+                                keeps_collation.add(name)
+        self.assertEqual(keeps_affinity, set())
+        self.assertEqual(keeps_collation, set())
+        # the probe reaches the functions that return their argument (a probe that tried none would prove nothing)
+        self.assertLessEqual({"likely", "unlikely", "likelihood", "ifnull"}, identity)
 
 
 class RewriteTests(unittest.TestCase):

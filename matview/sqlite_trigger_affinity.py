@@ -39,8 +39,6 @@ _COMPARISONS = (
     sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
     sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ,
 )
-#: Functions that return the affinity of their first argument unchanged.
-_TRANSPARENT_FUNCTIONS = frozenset({"likely", "unlikely", "likelihood"})
 
 
 class AffinityUnresolved(Exception):
@@ -78,14 +76,12 @@ class _Rewriter:
     # -- affinity of an operand ------------------------------------------------------------------
 
     def _peel(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
-        """``node`` without the parentheses, collation and ``likely()`` around it, none of which changes its affinity."""
-        while True:
-            if isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Collate)):
-                node = node.this
-            elif isinstance(node, sqlglot_exp.Anonymous) and str(node.this).lower() in _TRANSPARENT_FUNCTIONS and node.expressions:
-                node = node.expressions[0]
-            else:
-                return node
+        """``node`` without the parentheses and collation around it, neither of which changes its affinity. No function
+        keeps the affinity of its argument (``likely(g) = 5`` is false for a TEXT ``g`` holding '5': measured on every
+        scalar function of 3.46 and 3.54, test_sqlite_trigger_affinity.EngineFactTests)."""
+        while isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Collate)):
+            node = node.this
+        return node
 
     def _is_carried(self, node: sqlglot_exp.Expr) -> bool:
         node = self._peel(node)
