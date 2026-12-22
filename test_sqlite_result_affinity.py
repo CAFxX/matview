@@ -491,6 +491,31 @@ class ResultColumnTests(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT * FROM mv WHERE s = '3'").fetchall(), [])
         self.assertEqual(conn.execute("SELECT * FROM mv WHERE c = 3 AND s = 3").fetchall(), [(3, 3.0)])
 
+    def test_indexes_serve_the_reads_of_columns_the_reader_reads_through_an_expression(self) -> None:
+        # The reader reads COUNT(*) behind a unary plus and a CAST column through CAST(c AS NUMERIC), so a filter or an
+        # ordering on the materialized view is one on that expression, which only an index on the expression serves.
+        # The answers are the live view's; the plans are what keeps the reads from scanning the table.
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, g TEXT);")
+        conn.executemany("INSERT INTO t (ts, g) VALUES (?, ?)", [(i * 7, f"g{i % 50}") for i in range(2000)])
+        conn.commit()
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        select = "SELECT ts / 60 AS m, CAST(g AS NUMERIC) AS k, COUNT(*) AS c FROM t GROUP BY ts / 60, CAST(g AS NUMERIC)"
+        register(manager, select + "; CREATE INDEX ixc ON mv (c DESC)")
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        reads = {
+            "SELECT * FROM {} WHERE m = 77 ORDER BY k": "__grp",
+            "SELECT * FROM {} WHERE m BETWEEN 40 AND 50 ORDER BY m, k": "__grp",
+            "SELECT c FROM {} ORDER BY c DESC LIMIT 10": "ixc",
+            "SELECT * FROM {} WHERE c = 7 ORDER BY m, k": "ixc",
+        }
+        for sql, index in reads.items():
+            with self.subTest(sql=sql):
+                self.assertEqual(conn.execute(sql.format("mv")).fetchall(), conn.execute(sql.format("lv")).fetchall())
+                plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql.format("mv")))
+                self.assertIn(index, plan)
+                self.assertNotIn("SCAN __matview_store_mv", plan.replace("SCAN __matview_store_mv USING INDEX", ""))
+
     def test_shapes_over_loosely_typed_tables(self) -> None:
         for label, select in LOOSE_SHAPES.items():
             with self.subTest(shape=label):

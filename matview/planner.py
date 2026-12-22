@@ -4504,6 +4504,15 @@ class PlannerMixin(MixinHost):
                             _add_candidate(part_e.sql())
         return candidates
 
+    def _index_key(self, column: str, quoted: str) -> str:
+        """The key part of an index on the stored column ``column`` (``quoted`` is its quoted name). On SQLite a column
+        the reader reads other than as stored (``_sqlite_read_as``) is indexed as that expression: a filter or an
+        ordering on the reader view is one on ``+c`` or ``CAST(c AS REAL)``, which the index of the bare column cannot
+        serve and an index on the expression serves for ``=``, ranges, ``ORDER BY`` and ``MIN``/``MAX`` (measured,
+        SQLite 3.46 and 3.54)."""
+        read_as = self._sqlite_read_as(column, quoted) if self.dialect == Dialect.SQLITE else None
+        return quoted if read_as is None else f"({read_as})"
+
     def _build_all_index_ddls(
         self,
         mv_table: str,
@@ -4530,7 +4539,8 @@ class PlannerMixin(MixinHost):
                     self._extract_index_col_base_ident(idx_spec.columns[0]).lower()
                 )
 
-        q_auto_group_cols = [self._q(c) for c in auto_group_cols]
+        index_key = self._index_key
+        q_auto_group_cols = [index_key(c, self._q(c)) for c in auto_group_cols]
         if q_auto_group_cols and not has_pk_on_group_cols:
             idx_name = self._bounded_ident(f"{p}idx_", log_vname, "__grp")
             use_nnd = bool(unique_group_nulls_not_distinct and self.engine_version.supports_pg_nulls_not_distinct)
@@ -4562,7 +4572,7 @@ class PlannerMixin(MixinHost):
                         build_create_index_sql(
                             sub_idx_name,
                             mv_table,
-                            [self._q(g_col)],
+                            [index_key(g_col, self._q(g_col))],
                             dialect=self.dialect,
                             allow_qualified=False,
                         )
@@ -4584,7 +4594,7 @@ class PlannerMixin(MixinHost):
                     build_create_index_sql(
                         extra_idx_name,
                         mv_table,
-                        [self._q(extra_col)],
+                        [index_key(extra_col, self._q(extra_col))],
                         dialect=self.dialect,
                         allow_qualified=False,
                     )
@@ -4676,7 +4686,7 @@ class PlannerMixin(MixinHost):
                         elif desc_val is False:
                             dir_s = " ASC"
                         nulls_s = explicit_nulls
-                    q_col = quote_sql_identifier(simple_col, self.dialect, allow_qualified=False)
+                    q_col = index_key(simple_col, quote_sql_identifier(simple_col, self.dialect, allow_qualified=False))
                     c_mod = f"{q_col}{collate_s}{dir_s}{nulls_s}"
                 elif self.dialect == Dialect.MYSQL:
                     ord_node = parsed_col if isinstance(parsed_col, sqlglot_exp.Ordered) else None
