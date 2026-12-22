@@ -1823,6 +1823,13 @@ class WindowKeywordClauseTests(unittest.TestCase):
         ("id, g AS {k}", ("id", "{k}"), None, None),
         ("id, g + 1 {k}", ("id", "{k}"), None, None),
         ("id, g + 1 {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, COUNT(*) {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, COALESCE({k}, 0) {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, {k} - 1 AS x", ("id", "x"), None, None),
+        ("{k} - 1 AS x", ("x",), None, None),
+        ("g, COUNT(*) AS n", ("g", "n"), None, "GROUP BY {k} - 1"),
+        ("id, g AS {K}", ("id", "{K}"), None, None),
+        ("id, {K}", ("id", "{K}"), "{K} > 1", None),
         ("id, {k} x", ("id", "x"), None, None),
         ("id, {k} x, v", ("id", "x", "v"), None, None),
         ("id, {k} AS x, v", ("id", "x", "v"), None, None),
@@ -1893,6 +1900,7 @@ class WindowKeywordClauseTests(unittest.TestCase):
             # The LIMIT is closed (parenthesis, SELECT or statement ends) or is not a clause (a qualified name).
             "(SELECT 1 LIMIT 1) OFFSET - 1", "LIMIT 1) OFFSET - 1", "SELECT 1 LIMIT 1; SELECT OFFSET - 1",
             "(SELECT 1 LIMIT 1) UNION SELECT OFFSET - 1", "SELECT (SELECT 1 LIMIT 1) OFFSET, 2", "t.LIMIT OFFSET - 1",
+            "SELECT 1 LIMIT 1; ALTER TABLE t ADD OFFSET - 1", "LIMIT 1 (OFFSET - 1",
         ):
             with self.subTest(name=name):
                 self.assertFalse(starts(name))
@@ -1935,6 +1943,8 @@ class WindowKeywordClauseTests(unittest.TestCase):
                 self.assertEqual(_keyword_is_a_name(_tokenize_sql(fetch_clause, read=read), 1, dialect), is_name)
         # Only the three keywords can be names: any other token is not.
         self.assertFalse(_keyword_is_a_name(_tokenize_sql("x LIMIT 1", read="mysql"), 1, Dialect.MYSQL))
+        # PostgreSQL: a keyword that opens the text has no AS or dot before it.
+        self.assertFalse(_keyword_is_a_name(_tokenize_sql("OFFSET AS", read="postgres"), 0, Dialect.POSTGRES))
 
     def test_postgres_keyword_after_as_or_a_dot_is_a_name(self) -> None:
         from matview.sql_frontend import parse_view_definition
@@ -1957,11 +1967,13 @@ class WindowKeywordClauseTests(unittest.TestCase):
             cases = list(self._NAME_CASES) + [("id", ("id",), w, None) for w in self._NAME_OPERATOR_CASES[dialect]]
             for k in keywords:
                 for select, names, where, tail in cases:
-                    sql = self._definition(select.format(k=k), where and where.format(k=k), tail and tail.format(k=k))
+                    names_in = {"k": k, "K": k.capitalize()}
+                    sql = self._definition(select.format(**names_in), where and where.format(**names_in), tail and tail.format(**names_in))
                     with self.subTest(dialect=dialect.name, sql=sql):
                         vs = parse_view_definition(sql, known_tables={"t"}, dialect=dialect)
-                        self.assertEqual([it.alias.lower() for it in vs.select_items], [n.format(k=k) for n in names])
-                        expected_where = where and where.format(k=k)
+                        # The label keeps the case it was written in (MySQL and SQLite show it so).
+                        self.assertEqual([it.alias for it in vs.select_items], [n.format(**names_in) for n in names])
+                        expected_where = where and where.format(**names_in)
                         # The keyword is read quoted ("window", `window`), which names the same column.
                         got_where = vs.where_clause and vs.where_clause.replace('"', "").replace("`", "")
                         self.assertEqual(got_where, expected_where)
@@ -2068,7 +2080,12 @@ class WindowKeywordClauseTests(unittest.TestCase):
     _NATIVE_NAME_SHAPES = (
         "SELECT id, g {k} FROM t",
         "SELECT id, g {k}, v FROM t",
+        "SELECT id, g AS {K}, v FROM t",
+        "SELECT id, {K} FROM t",
+        "SELECT id, COUNT(*) {k}, v FROM t GROUP BY id, v",
         "SELECT id, g + 1 {k}, v FROM t",
+        "SELECT id, {k} - 1 AS x FROM t",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g, {k} - 1",
         "SELECT id, {k} x, v FROM t",
         "SELECT {k}, COUNT(*) AS n FROM t GROUP BY {k}",
         "SELECT g, MAX({k}) AS m FROM t GROUP BY g",
@@ -2089,7 +2106,7 @@ class WindowKeywordClauseTests(unittest.TestCase):
     def _native_keyword_views(self, engine: str) -> List[Tuple[str, str]]:
         bare, qualified = self._NATIVE_KEYWORD_COLUMNS[engine]
         selects = [shape.format(e=k) for k in bare for shape in self._NATIVE_EXPRESSION_SHAPES]
-        selects += [shape.format(k=k) for k in bare for shape in self._NATIVE_NAME_SHAPES]
+        selects += [shape.format(k=k, K=k.capitalize()) for k in bare for shape in self._NATIVE_NAME_SHAPES]
         selects += [shape.format(e=f"t.{k}") for k in qualified for shape in self._NATIVE_QUALIFIED_SHAPES]
         selects += [shape.format(k=bare[0]) for shape in self._NATIVE_CLAUSE_SHAPES]
         return [(f"v{i}", select) for i, select in enumerate(selects)]
@@ -2123,10 +2140,10 @@ class WindowKeywordClauseTests(unittest.TestCase):
                 for name, select in views:
                     cur.execute(f"SELECT * FROM {name}")
                     mv_rows = sorted(cur.fetchall(), key=_key)
-                    mv_cols = [(d[0].lower(), d[1]) for d in cur.description]
+                    mv_cols = [(d[0], d[1]) for d in cur.description]  # labels compared in the case written
                     cur.execute(f"SELECT * FROM live_{name}")
                     live_rows = sorted(cur.fetchall(), key=_key)
-                    live_cols = [(d[0].lower(), d[1]) for d in cur.description]
+                    live_cols = [(d[0], d[1]) for d in cur.description]
                     self.assertEqual(mv_cols, live_cols, f"{step} {select}: column names and types")
                     self.assertEqual(mv_rows, live_rows, f"{step} {select}: rows")
 
