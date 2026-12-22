@@ -486,33 +486,38 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
-_STATEMENT_ONLY_NODES = (
-    sqlglot_exp.Command,
-    sqlglot_exp.Transaction,
-    sqlglot_exp.Commit,
-    sqlglot_exp.Rollback,
-    sqlglot_exp.Set,
-    sqlglot_exp.Analyze,
-)
+def starts_with_statement_keyword(sql: str, dialect: Dialect) -> bool:
+    """Whether the first token of ``sql`` starts a statement in ``dialect``.
 
-
-def _starts_with_statement_keyword(sql: str, sg_d: str) -> bool:
-    """Whether the first token of ``sql`` starts a statement in dialect ``sg_d``.
-
-    Only such fragments (MySQL's ``start + 1`` reads as ``START TRANSACTION``)
-    may be re-read in expression position after a ``ParseError``; any other
-    unparsable text stays an error, because ``SELECT <text>`` is lenient and
-    would accept garbage such as ``, a`` or ``AS x`` as a different expression.
+    The answer comes from the sqlglot dialect's own tables (its statement parsers and its command
+    tokens), so every keyword the library reads as the start of a statement is covered, today and
+    after an upgrade: sqlglot reads such a fragment as a statement (``cache.k`` is ``CACHE TABLE``,
+    ``copy IS NULL`` is ``COPY``, MySQL's ``start + 1`` is ``START TRANSACTION``) or raises.
     """
-    dialect = sqlglot.Dialect.get_or_raise(sg_d)
+    sg_d = _sqlglot_dialect(dialect)
+    sg_dialect = sqlglot.Dialect.get_or_raise(sg_d)
     try:
-        tokens = dialect.tokenize(sql)
+        tokens = sg_dialect.tokenize(sql)
     except sqlglot.errors.SqlglotError:
         return False
     if not tokens:
         return False
     first = tokens[0].token_type
-    return first in dialect.parser_class.STATEMENT_PARSERS or first in dialect.tokenizer_class.COMMANDS
+    return first in sg_dialect.parser_class.STATEMENT_PARSERS or first in sg_dialect.tokenizer_class.COMMANDS
+
+
+def _statement_keyword_fragment_as_expression(sql: str, sg_d: str) -> Optional[sqlglot_exp.Expr]:
+    """The expression a fragment that starts with a statement keyword means, or None.
+
+    Only such fragments (`starts_with_statement_keyword`) may be re-read in expression position:
+    ``SELECT <text>`` is lenient and would accept garbage such as ``, a`` or ``AS x`` as a different
+    expression. A keyword followed by one more word (``start x``, ``analyze x``, ``use x``) reads as
+    an alias of a column, but it is a statement, not an expression: it is never re-read.
+    """
+    expr = _parse_as_select_expr(sql, sg_d)
+    if isinstance(expr, (sqlglot_exp.Alias, sqlglot_exp.Aliases)) and isinstance(expr.this, sqlglot_exp.Column):
+        return None
+    return expr
 
 
 def _parse_as_select_expr(sql: str, sg_d: str) -> Optional[sqlglot_exp.Expr]:
@@ -545,13 +550,11 @@ def parse_sql_ast(
 ) -> sqlglot_exp.Expr:
     """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST.
 
-    Expression fragments that begin with a statement keyword (for example
-    ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
-    ``Command`` at statement level, or MySQL's unreserved ``start`` column,
-    which sqlglot parses as a ``Transaction`` statement or raises a
-    ``ParseError`` in ``start + 1`` / ``start > 10``) are re-parsed in
-    expression position via ``SELECT <sql>`` before checking for unparsed
-    ``Command`` nodes.
+    Expression fragments whose first token starts a statement in the dialect (`starts_with_statement_keyword`:
+    ``replace(s, 'a', 'b')`` is a ``REPLACE INTO`` ``Command``, ``cache.k`` is ``CACHE TABLE``, MySQL's ``start + 1``
+    is ``START TRANSACTION`` or a ``ParseError``) are re-read in expression position via ``SELECT <sql>`` before
+    checking for unparsed ``Command`` nodes. A statement keyword and one more word (``start x``) is a
+    statement, not an aliased column: it is not re-read.
 
     Unless ``allow_command=True`` (used only when scanning schema DDL for
     ``CREATE TABLE`` / ``CREATE INDEX`` statements while skipping unrelated DDL
@@ -562,19 +565,19 @@ def parse_sql_ast(
     try:
         ast = sqlglot.parse_one(sql, read=sg_d)
     except sqlglot.errors.ParseError:
-        if not allow_command and _starts_with_statement_keyword(sql, sg_d):
-            expr = _parse_as_select_expr(sql, sg_d)
-            if expr is not None and not isinstance(expr, (sqlglot_exp.Alias, sqlglot_exp.Aliases)):
+        if not allow_command and starts_with_statement_keyword(sql, dialect):
+            expr = _statement_keyword_fragment_as_expression(sql, sg_d)
+            if expr is not None:
                 return expr
         raise
     if not allow_command:
-        if isinstance(ast, _STATEMENT_ONLY_NODES):
+        if starts_with_statement_keyword(sql, dialect):
             # A fragment that is one bare word is a column reference, even when
             # the word also starts a statement (SQLite's unreserved ``fetch``,
             # MySQL/MariaDB's ``start``, PostgreSQL's ``set``/``end``).
             if sql.strip().isidentifier():
                 return sqlglot_exp.column(sql.strip())
-            expr = _parse_as_select_expr(sql, sg_d)
+            expr = _statement_keyword_fragment_as_expression(sql, sg_d)
             if expr is not None:
                 return expr
         cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)

@@ -39,7 +39,7 @@ from sqlglot import exp as E
 
 from .engines import Dialect, UnsupportedMaterializedViewError
 from .logical_ir import ColumnDef
-from .sql_frontend import parse_sql_ast
+from .sql_frontend import parse_sql_ast, starts_with_statement_keyword
 from .sql_type_text import parse_type_text, type_head_word
 
 # Resolves a column reference to its declared column, or None when it is not a
@@ -99,6 +99,27 @@ def _child_expressions(node: E.Expr):
         yield child
 
 
+def _held_back_statement_keyword_key(key: KeyClass, sql: str, dialect: Dialect) -> KeyClass:
+    """``key``, or UNKNOWN when it is a character-valued key read from a fragment that starts a statement.
+
+    sqlglot reads such a fragment (``REPLACE(s, 'a', 'b')``, ``cache.k``) as a statement, so before
+    `parse_sql_ast` re-read it as an expression it was always UNKNOWN: a full refresh, exact by
+    construction. Character-valued keys under a case-insensitive collation are not yet maintained
+    exactly by an algebraic delta (the open P0 in TODO.md, group keys keep a stale representative), so
+    the re-read must not move them there: they stay on the full refresh until that is fixed. Keys
+    that carry no character collation (``start + 1``) and SQLite's BINARY keys are exact, and one bare
+    word is a column name (``start``), classified like any other column.
+    """
+    character_valued = key.kind == KeyKind.TEXT and (dialect != Dialect.SQLITE or key.collation != "BINARY")
+    if character_valued and not sql.strip().isidentifier() and starts_with_statement_keyword(sql, dialect):
+        return _unknown(
+            f"it is a character-valued expression ({sql.strip()!r}) that starts with a statement keyword; "
+            "its group key is kept on the full refresh until character keys under a case-insensitive "
+            "collation are maintained exactly (open P0 in TODO.md)"
+        )
+    return key
+
+
 def classify_sqlite_key(sql: str, resolve: ColumnResolver) -> KeyClass:
     """Collation a SQLite key expression compares under (see module docstring)."""
     try:
@@ -107,7 +128,7 @@ def classify_sqlite_key(sql: str, resolve: ColumnResolver) -> KeyClass:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
-    return _sqlite_derive(root, resolve)
+    return _held_back_statement_keyword_key(_sqlite_derive(root, resolve), sql, Dialect.SQLITE)
 
 
 def _sqlite_derive(node: E.Expr, resolve: ColumnResolver) -> KeyClass:
@@ -268,7 +289,7 @@ def classify_mysql_key(sql: str, resolve: ColumnResolver, dialect: Dialect = Dia
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
-    return _mysql_derive(root, resolve)
+    return _held_back_statement_keyword_key(_mysql_derive(root, resolve), sql, dialect)
 
 
 def _combine(parts: "list[KeyClass]") -> KeyClass:

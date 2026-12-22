@@ -1713,6 +1713,304 @@ class StatementKeywordColumnTests(unittest.TestCase):
                         conn.close()
 
 
+def _run_reread(wrapped: Any) -> Any:
+    """What ``_parse_as_select_expr`` returns when sqlglot reads ``SELECT <fragment>`` as ``wrapped``."""
+    from matview.sql_frontend import _parse_as_select_expr
+
+    with mock.patch("sqlglot.parse", return_value=[wrapped]):
+        return _parse_as_select_expr("(a)", "mysql")
+
+
+class StatementKeywordFragmentTests(unittest.TestCase):
+    """PR 499 review: which fragments are re-read as expressions, what they mean, and which keys they
+    may move to an algebraic delta."""
+
+    # Shapes in which one word is used as a column name or as a function name.
+    _SHAPES = (
+        "{w}", "{w} + 1", "{w} IS NULL", "{w} = 1", "{w}.k", "-{w}", "NOT {w}", "({w})", "{w}(a)",
+        "{w} BETWEEN 1 AND 2", "{w} + k * 2", "COALESCE({w}, 0)", "{w} > 1 AND k", "CASE WHEN {w} THEN 1 END",
+    )
+
+    @staticmethod
+    def _statement_start_words(dialect: Dialect) -> List[str]:
+        """Every single-word keyword the sqlglot dialect reads as the start of a statement."""
+        from matview.engines import _sqlglot_dialect
+
+        sg = SqlglotDialect.get_or_raise(_sqlglot_dialect(dialect))
+        starts = set(sg.parser_class.STATEMENT_PARSERS) | set(sg.tokenizer_class.COMMANDS)
+        return sorted(w.lower() for w, tt in sg.tokenizer_class.KEYWORDS.items() if tt in starts and w.isidentifier())
+
+    def test_every_statement_start_keyword_fragment_is_one_expression_or_an_error(self) -> None:
+        """Over every statement-start keyword of each dialect and every shape: when ``SELECT <fragment>``
+        reads as one expression, ``parse_sql_ast`` returns exactly that expression (``cache.k``,
+        ``copy IS NULL``, ``truncate.k``, ``use IS NULL``, ``desc + 1``, ``pragma.k``, ...); otherwise it
+        never invents an aliased column (``use(a)`` is ``use AS (a)`` there). (One bare word is a column
+        name: test_keyword_column_names covers it.)"""
+        import sqlglot
+        from sqlglot import exp as sg_exp
+        from matview.engines import _sqlglot_dialect
+        from matview.sql_frontend import parse_sql_ast, starts_with_statement_keyword
+
+        checked = 0
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL, Dialect.POSTGRES):
+            sg_name = _sqlglot_dialect(dialect)
+            words = self._statement_start_words(dialect)
+            self.assertGreater(len(words), 25, (dialect, words))
+            for word in words:
+                self.assertTrue(starts_with_statement_keyword(word, dialect), (dialect, word))
+                for shape in self._SHAPES[1:]:
+                    sql = shape.format(w=word)
+                    with self.subTest(dialect=dialect.name, sql=sql):
+                        try:
+                            selects = sqlglot.parse(f"SELECT {sql}", read=sg_name)
+                        except sqlglot.errors.SqlglotError:
+                            selects = []
+                        oracle = None
+                        if len(selects) == 1 and isinstance(selects[0], sg_exp.Select):
+                            clauses = {k for k, v in selects[0].args.items() if v}
+                            if clauses == {"expressions"} and len(selects[0].expressions) == 1:
+                                oracle = selects[0].expressions[0]
+                        if isinstance(oracle, (sg_exp.Alias, sg_exp.Aliases)):
+                            oracle = None
+                        try:
+                            got = parse_sql_ast(sql, dialect=dialect)
+                        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
+                            self.assertIsNone(oracle, f"{sql!r} is the expression {oracle!r}, but was refused")
+                            continue
+                        if oracle is None:
+                            self.assertNotIsInstance(got, (sg_exp.Alias, sg_exp.Aliases), sql)
+                            continue
+                        checked += 1
+                        self.assertEqual(got.sql(dialect=sg_name), oracle.sql(dialect=sg_name))
+        self.assertGreater(checked, 500)
+
+    def test_statement_start_detection_follows_the_first_token_only(self) -> None:
+        from matview.sql_frontend import starts_with_statement_keyword
+
+        for sql in ("", "   ", "a", "a + start", "(start)", "1 + replace(a, 'x', 'y')", "'start'", '"start"', "`start`"):
+            with self.subTest(sql=sql):
+                self.assertFalse(starts_with_statement_keyword(sql, Dialect.MYSQL), sql)
+        for sql in ("start", " START + 1", "replace(a, 'x', 'y')", "cache.k", "copy IS NULL", "use", "describe x"):
+            with self.subTest(sql=sql):
+                self.assertTrue(starts_with_statement_keyword(sql, Dialect.MYSQL), sql)
+        self.assertFalse(starts_with_statement_keyword("'unterminated", Dialect.MYSQL))
+
+    def test_a_statement_keyword_and_a_word_is_a_statement_not_an_aliased_column(self) -> None:
+        import sqlglot.errors
+        from sqlglot import exp as sg_exp
+        from matview.sql_frontend import parse_sql_ast
+
+        for dialect, sql in (
+            (Dialect.MYSQL, "start x"), (Dialect.MYSQL, "analyze x"), (Dialect.MYSQL, "use x"),
+            (Dialect.POSTGRES, "set x"), (Dialect.SQLITE, "show x"), (Dialect.SQLITE, "analyze x"),
+        ):
+            with self.subTest(dialect=dialect.name, sql=sql):
+                try:
+                    node = parse_sql_ast(sql, dialect=dialect)
+                except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
+                    continue
+                self.assertNotIsInstance(node, (sg_exp.Alias, sg_exp.Aliases), sql)
+        # An aliased call is still an aliased expression, as before the re-read existed.
+        try:
+            node = parse_sql_ast("replace(a, 'x', 'y') AS z", dialect=Dialect.MYSQL)
+        except UnsupportedMaterializedViewError as exc:
+            self.fail(f"an aliased call is an aliased expression: {exc}")
+        self.assertIsInstance(node, sg_exp.Alias)
+
+    def test_a_reread_that_holds_an_unparsed_command_or_more_than_one_item_is_not_an_expression(self) -> None:
+        """``SELECT <fragment>`` is one expression only when the SELECT has one item, no clause and no
+        unparsed Command anywhere in it (sqlglot keeps what it cannot parse as a Command node)."""
+        import sqlglot
+        from sqlglot import exp as sg_exp
+        from matview.sql_frontend import _parse_as_select_expr
+
+        item = sg_exp.Paren(this=sg_exp.column("a"))
+        clean = sg_exp.select(item)
+        self.assertIs(_run_reread(clean), item)
+        with_command = sg_exp.select(sg_exp.Paren(this=sg_exp.Command(this="SHOW", expression="x")))
+        self.assertIsNone(_run_reread(with_command))
+        self.assertIsNone(_run_reread(sg_exp.select(sg_exp.column("a"), sg_exp.column("b"))))
+        self.assertIsNone(_run_reread(sg_exp.select(sg_exp.column("a")).from_("t")))
+        self.assertIsNone(_run_reread(sg_exp.Command(this="SHOW", expression="x")))
+        with mock.patch("sqlglot.parse", return_value=[clean, clean]):
+            self.assertIsNone(_parse_as_select_expr("(a)", "mysql"))
+        with mock.patch("sqlglot.parse", side_effect=sqlglot.errors.ParseError("no")):
+            self.assertIsNone(_parse_as_select_expr("(a)", "mysql"))
+
+    def test_operand_parenthesizes_what_the_reread_reads_and_what_it_cannot_read(self) -> None:
+        import types
+
+        host = types.SimpleNamespace(dialect=Dialect.MYSQL)
+        operand = DialectBaseMixin._operand
+        self.assertEqual(operand(cast(Any, host), "replace(a, 'x', 'y') + 1"), "(replace(a, 'x', 'y') + 1)")
+        self.assertEqual(operand(cast(Any, host), "replace(a, 'x', 'y')"), "replace(a, 'x', 'y')")
+        # sqlglot keeps `execute foo bar` as an unparsed Command: refused by parse_sql_ast, so parenthesized.
+        try:
+            wrapped = operand(cast(Any, host), "execute foo bar")
+        except UnsupportedMaterializedViewError as exc:
+            self.fail(f"text sqlglot cannot read is parenthesized, not refused: {exc}")
+        self.assertEqual(wrapped, "(execute foo bar)")
+
+    def test_unparsable_statement_text_is_an_unknown_key(self) -> None:
+        from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_key
+
+        resolve = lambda c: None  # noqa: E731  (no column is declared)
+        for classify in (classify_sqlite_key, classify_mysql_key):
+            with self.subTest(classify=classify.__name__):
+                try:
+                    kc = classify("execute foo bar", resolve)
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"text sqlglot cannot read is an unknown key, not a refusal: {exc}")
+                self.assertEqual(kc.kind, KeyKind.UNKNOWN, kc)
+                self.assertIn("cannot be parsed", kc.reason)
+                self.assertIn("UnsupportedMaterializedViewError", kc.reason)
+
+    def test_character_valued_statement_keyword_keys_stay_on_the_full_refresh(self) -> None:
+        """TODO.md open P0: character group keys under a case-insensitive collation are not maintained
+        exactly by an algebraic delta. A key that sqlglot reads as a statement was always on the full
+        refresh; the re-read must not move it (PR 499 review: ``REPLACE(s, 'a', 'b')``)."""
+        from matview.engines import MaintenanceStrategy
+        from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_key
+        from matview.logical_ir import ColumnDef
+
+        text_col = ColumnDef(name="s", data_type="VARCHAR(20)")
+        int_col = ColumnDef(name="start", data_type="INT")
+
+        def resolve(c: Any) -> Any:
+            return {"s": text_col, "start": int_col}.get(c.name.lower())
+
+        dialect = Dialect.MYSQL
+        for key in ("REPLACE(s, 'a', 'b')", "replace(s,'a','b')", "REPLACE(s, 'a', 'b') COLLATE utf8mb4_bin"):
+            with self.subTest(key=key):
+                kc = classify_mysql_key(key, resolve, dialect)
+                self.assertEqual(kc.kind, KeyKind.UNKNOWN, kc)
+                self.assertIn("statement keyword", kc.reason)
+        # Not character-valued, or not a statement-start fragment: classified as before.
+        self.assertEqual(classify_mysql_key("start + 1", resolve, dialect).kind, KeyKind.PLAIN)
+        self.assertEqual(classify_mysql_key("start", resolve, dialect).kind, KeyKind.PLAIN)
+        self.assertEqual(classify_mysql_key("UPPER(REPLACE(s, 'a', 'b'))", resolve, dialect).kind, KeyKind.TEXT)
+        nocase = ColumnDef(name="s", data_type="TEXT COLLATE NOCASE")
+        self.assertEqual(classify_sqlite_key("REPLACE(s, 'a', 'b') COLLATE NOCASE", lambda c: nocase).kind, KeyKind.UNKNOWN)
+        binary = classify_sqlite_key("REPLACE(s, 'a', 'b')", lambda c: nocase)
+        self.assertEqual((binary.kind, binary.collation), (KeyKind.TEXT, "BINARY"))
+        bare = classify_sqlite_key("begin", lambda c: ColumnDef(name="begin", data_type="TEXT COLLATE NOCASE"))
+        self.assertEqual((bare.kind, bare.collation), (KeyKind.TEXT, "NOCASE"))
+
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), start INT);"
+        expectations = (
+            ("REPLACE(s,'a','b')", MaintenanceStrategy.ATOMIC_QUERY_SYNC),
+            ("start + 1", MaintenanceStrategy.ALGEBRAIC_DELTA),
+        )
+        for engine_version in ("mysql:8.4", "mariadb:11.8"):
+            for key, strategy in expectations:
+                with self.subTest(engine=engine_version, key=key), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    plan = generate_materialized_view(
+                        schema,
+                        f"CREATE VIEW v AS SELECT {key} AS x, COUNT(*) AS n FROM t GROUP BY {key};",
+                        dialect=Dialect.MYSQL,
+                        engine_version=engine_version,
+                        accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+                    )
+                    self.assertEqual(plan.strategy, strategy)
+                    fallbacks = [d for d in plan.strategy_diagnostics if d.code == "COLLATION_KEY_FALLBACK"]
+                    if strategy == MaintenanceStrategy.ATOMIC_QUERY_SYNC:
+                        self.assertEqual(len(fallbacks), 1, plan.strategy_diagnostics)
+                        self.assertTrue(fallbacks[0].message.startswith("exact result required: falling back to strategy"))
+                    else:
+                        self.assertEqual(fallbacks, [])
+
+    def test_sqlite_statement_keyword_collated_key_matches_live_view(self) -> None:
+        """SQLite, native: ``REPLACE(s, 'a', 'b') COLLATE NOCASE`` merges 'CC' and 'cc' in the live view;
+        a key that only the re-read made classifiable must not keep a stale spelling."""
+        sel = "SELECT REPLACE(s, 'a', 'b') COLLATE NOCASE AS x, COUNT(*) AS n FROM t GROUP BY REPLACE(s, 'a', 'b') COLLATE NOCASE"
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE) STRICT")
+            conn.execute("INSERT INTO t VALUES (1, 'q'), (2, 'cc')")
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {sel}")
+            conn.execute(f"CREATE VIEW live AS {sel}")
+
+            def check(step: str) -> None:
+                self.assertEqual(
+                    conn.execute("SELECT * FROM mv ORDER BY 1, 2").fetchall(),
+                    conn.execute("SELECT * FROM live ORDER BY 1, 2").fetchall(),
+                    step,
+                )
+
+            check("initial")
+            conn.execute("INSERT INTO t VALUES (0, 'CC')")
+            check("insert")
+            conn.execute("UPDATE t SET s = 'Cc' WHERE id = 2")
+            check("update")
+            conn.execute("DELETE FROM t WHERE id = 0")
+            check("delete")
+        finally:
+            conn.close()
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    def test_native_replace_group_key_matches_live_view(self) -> None:
+        """MySQL 8.4 / MariaDB 11.8, default options: ``GROUP BY REPLACE(s, 'a', 'b')`` over a
+        case-insensitive column. Rows (1,'q'),(2,'cc') then (0,'CC'): the live view reads ('CC', 2).
+        ``REPLACE(...) = 'cc'`` is not character-valued (0, 1 or NULL): its key is exact, so the re-read
+        may move it to the algebraic delta."""
+        from matview.engines import MaintenanceStrategy
+        from matview_sync import MaterializedViewManager
+
+        views = {
+            "v_key": ("SELECT REPLACE(s, 'a', 'b') AS x, COUNT(*) AS n FROM t GROUP BY REPLACE(s, 'a', 'b')", MaintenanceStrategy.ATOMIC_QUERY_SYNC),
+            "v_eq": ("SELECT REPLACE(s, 'a', 'b') = 'cc' AS x, COUNT(*) AS n FROM t GROUP BY REPLACE(s, 'a', 'b') = 'cc'", MaintenanceStrategy.ALGEBRAIC_DELTA),
+        }
+        for h in _native("mysql", "mariadb"):
+            with self.subTest(engine=h.label):
+                conn = h.connect()
+                database = f"p499_{uuid.uuid4().hex[:8]}"
+                try:
+                    cur = conn.cursor()
+                    cur.execute(f"CREATE DATABASE {database}")
+                    cur.execute(f"USE {database}")
+                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20))")
+                    cur.execute("INSERT INTO t VALUES (1, 'q'), (2, 'cc')")
+                    conn.commit()
+                    manager = MaterializedViewManager(conn)
+                    for name, (sel, strategy) in views.items():
+                        plan = manager.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+                        self.assertEqual(plan.strategy, strategy, name)
+                        cur.execute(f"CREATE VIEW live_{name} AS {sel}")
+                    conn.commit()
+
+                    def check(step: str) -> None:
+                        for name in views:
+                            cur.execute(f"SELECT * FROM {name}")
+                            mv_rows = sorted(cur.fetchall())
+                            cur.execute(f"SELECT * FROM live_{name}")
+                            self.assertEqual(mv_rows, sorted(cur.fetchall()), f"{step} {name}")
+
+                    check("initial")
+                    cur.execute("INSERT INTO t VALUES (0, 'CC')")
+                    conn.commit()
+                    check("insert")
+                    cur.execute("UPDATE t SET s = 'Cc' WHERE id = 2")
+                    conn.commit()
+                    check("update")
+                    cur.execute("UPDATE t SET s = 'CC' WHERE id = 1")
+                    conn.commit()
+                    check("update to the compared value")
+                    cur.execute("DELETE FROM t WHERE id = 0")
+                    conn.commit()
+                    check("delete")
+                    cur.execute("INSERT INTO t VALUES (9, 'zz')")
+                    conn.rollback()
+                    check("rollback")
+                finally:
+                    try:
+                        conn.rollback()
+                        conn.cursor().execute(f"DROP DATABASE IF EXISTS {database}")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:
         names = binding._common
