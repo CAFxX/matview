@@ -55,6 +55,8 @@ COPIED_FILES: Tuple[str, ...] = (
     "scripts/ci_lookup.py",
     "mixed_case_sweep.py",
 )
+# Data the copied tests read (copied as they are: no bytecode).
+COPIED_DATA_FILES: Tuple[str, ...] = ("fixtures/bare_unsafe_words.json",)
 TARGET_TEST = (
     "test_matview_sync.TestGeneratorAndManagerCodePaths."
     "test_25_join_aggregate_decrement_and_group_key_invariants"
@@ -1455,8 +1457,8 @@ MUTANTS = (
     Mutant(
         name="pg-registered-view-replaced-under-another-truncated-name",
         source_path="matview/manager.py",
-        original="            if recorded != asked:\n",
-        replacement="            if False:\n",
+        original="        if recorded != asked:\n",
+        replacement="        if False:\n",
         target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_two_requested_names_with_one_truncated_form_are_refused",
     ),
     Mutant(
@@ -3720,21 +3722,11 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="parse-sql-ast-skips-select-reparse",
-        source_path="matview/sql_frontend.py",
-        original='                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)\n',
-        replacement="                wrapped_stmts = []\n",
-        target_test=(
-            "test_generated_code_environment.TestUnparsedCommandRefusal."
-            "test_sqlite_replace_projection_where_aggregate_and_command_refusal"
-        ),
-    ),
-    Mutant(
         name="parse-sql-ast-bare-word-read-as-command",
         source_path="matview/sql_frontend.py",
-        original="    if not allow_command and sql.strip().isidentifier():\n        return _parse_bare_word(sql.strip(), sg_d)\n",
+        original="        if sql.strip().isidentifier():\n            return _parse_bare_word(sql.strip(), sg_d)\n",
         replacement="",
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_unquoted_fetch_is_a_column_name",
+        target_test="test_keyword_group_keys.BareWordTests.test_statement_and_command_words_are_columns",
     ),
     Mutant(
         name="pg-numeric-underscores-drops-leading-dot",
@@ -5586,6 +5578,254 @@ MUTANTS = (
         ),
         target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
     ),
+    Mutant(
+        name="fragment-statement-words-ignored",
+        source_path="matview/sql_frontend.py",
+        original='    starts_statement = _is_bare_word(sql, tokens[0]) and tokens[0].text.lower() in _statement_words(sg_dialect)\n',
+        replacement='    starts_statement = False\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_statement_word_alone_or_in_an_expression_is_a_column"
+        ),
+    ),
+    Mutant(
+        name="fragment-keyword-qualifier-not-quoted",
+        source_path="matview/sql_frontend.py",
+        original='    for text in dict.fromkeys((quoted_text, sql)):\n',
+        replacement='    for text in dict.fromkeys((sql,)):\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_keyword_qualifier_is_read_at_any_depth_and_in_any_position"
+        ),
+    ),
+    Mutant(
+        name="fragment-quoted-reading-not-first",
+        source_path="matview/sql_frontend.py",
+        original='    for text in dict.fromkeys((quoted_text, sql)):\n',
+        replacement='    for text in dict.fromkeys((sql, quoted_text)):\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_keyword_qualifier_is_read_at_any_depth_and_in_any_position"
+        ),
+    ),
+    Mutant(
+        name="fragment-postgres-keeps-spelling",
+        source_path="matview/sql_frontend.py",
+        original='            name = ascii_fold(token.text) if dialect == Dialect.POSTGRES else token.text\n',
+        replacement='            name = token.text\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_postgres_folds_the_spelling_of_a_keyword_qualifier_it_quotes"
+        ),
+    ),
+    Mutant(
+        name="fragment-plain-words-quoted-too",
+        source_path="matview/sql_frontend.py",
+        original='        if (token.token_type == SQLGlotTokenType.VAR and not every_word) or not _is_bare_word(sql, token):\n',
+        replacement='        if not _is_bare_word(sql, token):\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_fragment_that_needs_no_such_reading_is_left_to_the_ordinary_parser"
+        ),
+    ),
+    Mutant(
+        name="fragment-alias-of-statement-word-kept",
+        source_path="matview/sql_frontend.py",
+        original='            and not (starts_statement and isinstance(projections[0], sqlglot_exp.Alias))\n',
+        replacement='',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_fragment_that_needs_no_such_reading_is_left_to_the_ordinary_parser"
+        ),
+    ),
+    Mutant(
+        name="split-top-level-lists-keep-commands",
+        source_path="matview/sql_frontend.py",
+        original='    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect), commands=sep == ";")',
+        replacement='    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect), commands=True)',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_list_that_starts_with_a_command_word_is_split_at_its_commas"
+        ),
+    ),
+    Mutant(
+        name="bare-unsafe-lookup-case-sensitive",
+        source_path="matview/sql_frontend.py",
+        original='        or raw.lower() in BARE_UNSAFE_NAMES.get(dialect.value, ())\n',
+        replacement='        or raw in BARE_UNSAFE_NAMES.get(dialect.value, ())\n',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="mysql-words-lose-deny",
+        source_path="matview/reserved_words.py",
+        original='"dense_rank", "deny", "desc",',
+        replacement='"dense_rank", "desc",',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="mysql-words-lose-ref",
+        source_path="matview/reserved_words.py",
+        original='"ref", "references", "regexp"',
+        replacement='"references", "regexp"',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="mysql-words-lose-delete-domain-id",
+        source_path="matview/reserved_words.py",
+        original='"delete", "delete_domain_id", "dense_rank"',
+        replacement='"delete", "dense_rank"',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="sqlite-words-lose-raise",
+        source_path="matview/reserved_words.py",
+        original='"primary", "raise",\n',
+        replacement='"primary",\n',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="postgres-words-lose-overlaps",
+        source_path="matview/reserved_words.py",
+        original='"outer", "overlaps", "placing"',
+        replacement='"outer", "placing"',
+        target_test=(
+            "test_keyword_column_names.MeasuredBareUnsafeWords."
+            "test_every_word_a_server_rejected_is_quoted_in_every_spelling"
+        ),
+    ),
+    Mutant(
+        name="register-single-view-skips-collision-check",
+        source_path="matview/manager.py",
+        original='        self._refuse_renamed_view(v_spec.view_name, catalog.get(v_spec.view_name), requested_name)\n',
+        replacement='',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_registration_asks_the_catalog_it_reads_itself_before_it_compiles_anything"
+        ),
+    ),
+    Mutant(
+        name="requested-views-skip-up-front-refusal",
+        source_path="matview/manager.py",
+        original='        self._refuse_renamed_views(specs, catalog, requested)\n        return specs, requested\n',
+        replacement='        return specs, requested\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_a_call_is_refused_before_any_of_its_views_when_one_name_collides_with_a_registered_view"
+        ),
+    ),
+    Mutant(
+        name="refusal-of-registered-view-loses-its-remedy",
+        source_path="matview/manager.py",
+        original='            raise _view_name_collision(view_name, recorded, asked, registered=True)\n',
+        replacement='            raise _view_name_collision(view_name, recorded, asked)\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_the_refusal_of_a_registered_view_names_the_remedy_that_works"
+        ),
+    ),
+    Mutant(
+        name="refusal-of-registered-view-inverted",
+        source_path="matview/manager.py",
+        original='        if recorded != asked:\n            raise _view_name_collision(view_name, recorded, asked, registered=True)\n',
+        replacement='        if recorded == asked:\n            raise _view_name_collision(view_name, recorded, asked, registered=True)\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_the_refusal_of_a_registered_view_names_the_remedy_that_works"
+        ),
+    ),
+    Mutant(
+        name="catalog-requested-names-keeps-every-view",
+        source_path="matview/manager.py",
+        original='entry["requested_name"] for name, entry in catalog.items() if entry.get("requested_name")}',
+        replacement='entry.get("requested_name") or name for name, entry in catalog.items()}',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_the_requested_names_of_the_registered_views_are_those_that_differ_from_the_registered_name"
+        ),
+    ),
+    Mutant(
+        name="schema-ddl-resync-drops-requested-names",
+        source_path="matview/manager.py",
+        original="                requested_names=self._catalog_requested_names(catalog),\n            )\n        except UnsafeReplacementError as exc:",
+        replacement="            )\n        except UnsafeReplacementError as exc:",
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_schema_ddl_re_registers_a_view_by_the_name_it_was_requested_by"
+        ),
+    ),
+    Mutant(
+        name="pg-lifecycle-refusal-reads-as-a-same-call-refusal",
+        source_path="matview/manager.py",
+        original="raise _view_name_collision(trunc, recorded, name, registered=True)",
+        replacement="raise _view_name_collision(trunc, recorded, name)",
+        target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_two_requested_names_with_one_truncated_form_are_refused",
+    ),
+    Mutant(
+        name="mysql-key-fragment-reader-unused",
+        source_path="matview/key_collation.py",
+        original='        root = parse_sql_expression_fragment(sql, dialect) or sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))\n',
+        replacement='        root = sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_group_key_qualified_by_a_keyword_alias_is_not_refused_as_underivable"
+        ),
+    ),
+    Mutant(
+        name="statement-text-quoting-skipped",
+        source_path="matview/sql_frontend.py",
+        original='    clean = parseable_statement_text(clean, dialect)\n',
+        replacement='',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_group_key_qualified_by_a_keyword_alias_is_not_refused_as_underivable"
+        ),
+    ),
+    Mutant(
+        name="statement-text-quoting-always-unquotes-nothing",
+        source_path="matview/sql_frontend.py",
+        original="            if quoted != sql and sqlglot.parse_one(quoted, read=_sqlglot_dialect(dialect)).find(sqlglot_exp.Command) is None:\n                return quoted\n",
+        replacement="            if quoted != sql:\n                return quoted\n",
+        target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_statement_is_quoted_only_where_sqlglot_cannot_read_it_and_only_next_to_a_dot",
+    ),
+    Mutant(
+        name="statement-text-readable-text-is-requoted",
+        source_path="matview/sql_frontend.py",
+        original="        if sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect)).find(sqlglot_exp.Command) is None:\n            return sql\n",
+        replacement="        if False:\n            return sql\n",
+        target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_statement_is_quoted_only_where_sqlglot_cannot_read_it_and_only_next_to_a_dot",
+    ),
+    Mutant(
+        name="command-word-qualifier-tokenized-as-a-statement",
+        source_path="matview/sql_frontend.py",
+        original='            and toks[1].text.lstrip()[:1] in ("(", ".")\n',
+        replacement='            and toks[1].text.lstrip()[:1] in ("(",)\n',
+        target_test=(
+            "test_keyword_group_keys.NativeSqliteQualifiedGroupKeys."
+            "test_a_group_key_qualified_by_a_keyword_alias_equals_the_live_view_after_writes"
+        ),
+    ),
+    Mutant(
+        name="statement-text-quotes-only-tokenized-keywords",
+        source_path="matview/sql_frontend.py",
+        original="        for every_word in (False, True):\n",
+        replacement="        for every_word in (False,):\n",
+        target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_statement_is_quoted_only_where_sqlglot_cannot_read_it_and_only_next_to_a_dot",
+    ),
 )
 
 
@@ -5693,7 +5933,7 @@ def _copy_tree(worktree: Path, target_module: str) -> None:
     target_file = _module_file(target_module)
     if target_file not in files_to_copy:
         files_to_copy.append(target_file)
-    for filename in files_to_copy:
+    for filename in [*files_to_copy, *COPIED_DATA_FILES]:
         (worktree / filename).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / filename, worktree / filename)
     sources = [p.relative_to(worktree) for p in sorted((worktree / PACKAGE_DIR).rglob("*.py"))]
