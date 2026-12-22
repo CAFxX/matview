@@ -283,6 +283,15 @@ class ComparisonTests(unittest.TestCase):
             "SELECT t.gt, COUNT(*) AS c FROM t JOIN u ON (t.gt, t.gn) = (u.w, u.n) GROUP BY t.gt",
         ])
 
+    def test_a_between_is_rewritten_next_to_a_comparison_that_is_too(self) -> None:
+        """A BETWEEN whose bounds are converted, in an expression where another comparison was converted before it."""
+        self.run_all([
+            "SELECT id FROM t WHERE gi BETWEEN '1' AND '9' AND gt = 5",
+            "SELECT id FROM t WHERE gt = 5 AND gi BETWEEN '1' AND '9'",
+            "SELECT id FROM t WHERE gt = 5 OR gi NOT BETWEEN '1' AND '9'",
+            "SELECT id, gt = 5 AS a, gi BETWEEN '1' AND '9' AS b FROM t",
+        ])
+
     def test_row_values_in_between_and_case_are_compared_element_by_element(self) -> None:
         self.run_all([
             "SELECT id FROM t WHERE (gt, gi) BETWEEN (5, 1) AND (5, 9)",
@@ -426,6 +435,10 @@ class CollationTests(unittest.TestCase):
             "SELECT i, MAX(nc) AS m FROM t GROUP BY i HAVING i = m",
             "SELECT i, MAX(nc) AS m FROM t GROUP BY i HAVING m = i",
             "SELECT bn, COUNT(*) AS n FROM t GROUP BY bn HAVING COUNT(*) = bn",
+            # group keys the view does not output, compared in HAVING by the collation of their column
+            "SELECT COUNT(*) AS n FROM t GROUP BY nc, i HAVING nc = i",
+            "SELECT COUNT(*) AS n FROM t GROUP BY rt, i HAVING rt = i",
+            "SELECT COUNT(*) AS n FROM t GROUP BY nc, bn HAVING nc = bn",
         ])
 
 

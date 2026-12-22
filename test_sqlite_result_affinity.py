@@ -1160,7 +1160,7 @@ class ResultStorageTests(unittest.TestCase):
     """``result_storage`` for the reports of SQLite before 3.44 (``reports_blob=False``) and from it, on a schema that
     is a dictionary: what is decided from the source of a column when the engine's report cannot tell."""
 
-    COLUMNS = {"t": {"id": "INTEGER", "gi": "INTEGER", "gr": "REAL", "gt": "TEXT", "gx": "BLOB"}}
+    COLUMNS = {"t": {"id": "INTEGER", "gi": "INTEGER", "gr": "REAL", "gt": "TEXT", "gx": "BLOB", "gn": "NUMERIC"}}
 
     def storage(self, select: str, klass: str, reports_blob: bool) -> Any:
         stored, problems = result_storage(select, [klass], lambda table: self.COLUMNS.get(table.lower()), reports_blob)
@@ -1253,6 +1253,18 @@ class ResultStorageTests(unittest.TestCase):
         self.assertEqual(self.storage("SELECT gr FROM t UNION ALL SELECT gr FROM t", "REAL", False), Stored.DECLARED)
         self.assertIsInstance(self.storage("SELECT CAST(gi AS REAL) FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t", "REAL", False), list)
         self.assertEqual(self.storage("SELECT CAST(gi AS REAL) FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t", "REAL", True), Stored.CAST)
+
+    def test_a_real_arm_under_a_numeric_column_and_a_string_arm_under_an_integer_one_are_refused(self) -> None:
+        """A NUMERIC column stores the REAL 5.0 as the integer 5 and an INTEGER column keeps the text 'a' as text, which
+        the live column does not (a REAL arm under REAL, an INTEGER arm under NUMERIC and a string arm under TEXT are
+        what such a column keeps). For every version the engine reports, before 3.44 and from it."""
+        for reports_blob in (False, True):
+            with self.subTest(reports_blob=reports_blob):
+                self.assertIsInstance(self.storage("SELECT gn FROM t UNION ALL SELECT gr FROM t", "NUMERIC", reports_blob), list)
+                self.assertIsInstance(self.storage("SELECT gi FROM t UNION ALL SELECT 'a'", "INTEGER", reports_blob), list)
+                self.assertEqual(self.storage("SELECT gt FROM t UNION ALL SELECT 'a'", "TEXT", reports_blob), Stored.DECLARED)
+        # (from 3.44 the pairs of arms that agree are known: before it only arms of the same affinity are kept)
+        self.assertEqual(self.storage("SELECT gn FROM t UNION ALL SELECT gi FROM t", "NUMERIC", True), Stored.DECLARED)
 
 
 if __name__ == "__main__":
