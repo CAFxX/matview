@@ -338,7 +338,10 @@ class RowOracle:
             rewritten = exact_comparisons(expression, self.carried)
         except (AffinityUnresolved, UnfaithfulReading):
             return "refused"
-        found = self.values(self.trigger_row, rewritten)
+        try:
+            found = self.values(self.trigger_row, rewritten)
+        except sqlite3.Error as error:
+            return f"{expression}  ->  {rewritten}: the engine rejects it ({error})"
         if wanted == found:
             return "same"
         row = next(i for i, (w, f) in enumerate(zip(wanted, found)) if w != f)
