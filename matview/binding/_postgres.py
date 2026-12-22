@@ -692,7 +692,8 @@ def _server_identifier_spellings(
     ``None`` so the caller fails open to its original text without aborting
     the caller's transaction."""
     raw = _common._innermost(conn)
-    guarded = getattr(raw, "autocommit", False) is not True
+    # An autocommit connection may still hold the caller's explicit BEGIN.
+    guarded = getattr(raw, "autocommit", False) is not True or _common.dbapi_transaction_state(conn) is True
     with _common.restoring_idle_caller(conn):
         cur = raw.cursor()
         try:
@@ -722,7 +723,8 @@ def _server_max_identifier_length(conn: Any) -> Optional[int]:
     """Read ``max_identifier_length`` from the live PostgreSQL connection,
     savepoint-protected when not autocommit; returns ``None`` on error."""
     raw = _common._innermost(conn)
-    guarded = getattr(raw, "autocommit", False) is not True
+    # An autocommit connection may still hold the caller's explicit BEGIN.
+    guarded = getattr(raw, "autocommit", False) is not True or _common.dbapi_transaction_state(conn) is True
     with _common.restoring_idle_caller(conn):
         cur = raw.cursor()
         try:
