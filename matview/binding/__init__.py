@@ -311,9 +311,8 @@ class RegistrationSession:
     identity: Tuple[str, ...]
     settings: Tuple[Tuple[str, str], ...]
     default_schema: Optional[str]
-    # Folded names of the caller session's temporary relations (lower case;
-    # ASCII-only folding on SQLite to match SQLite's identifier folding); None
-    # when the engine cannot list them (MySQL, MariaDB < 11.2).
+    # Lower-case names of the caller session's temporary relations; None when
+    # the engine cannot list them (MySQL, MariaDB < 11.2).
     temp_relations: Optional[FrozenSet[str]]
     schema_ddl: Tuple[str, ...] = ()
     # SQLite: the CREATE statements of the caller's temporary tables and
