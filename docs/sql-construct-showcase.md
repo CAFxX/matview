@@ -99,7 +99,8 @@ CREATE TABLE __matview_catalog (
     backfill_owner VARCHAR(64) DEFAULT NULL,
     accepted_limitations_json TEXT DEFAULT NULL,
     partitions_json TEXT DEFAULT NULL,
-    session_pins_json TEXT DEFAULT NULL
+    session_pins_json TEXT DEFAULT NULL,
+    requested_name VARCHAR(255) DEFAULT NULL
 );
 ```
 

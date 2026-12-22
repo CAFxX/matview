@@ -4693,6 +4693,32 @@ def _parse_single_create_view_stmt(
     )
 
 
+def create_view_names(sql: str, dialect: Dialect) -> List[str]:
+    """The name each ``CREATE VIEW`` statement of a script gives its view, in order, read the way
+    `parse_view_definitions` reads it (comments stripped, PostgreSQL unquoted names folded, a schema
+    qualifier dropped). Statements that are not a CREATE VIEW are skipped; they are refused later, by the
+    parse of the whole script."""
+    clean = _strip_sql_comments(sql, dialect=dialect).strip()
+    names: List[str] = []
+    for stmt in _split_top_level(clean, ";", dialect=dialect):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        if dialect == Dialect.POSTGRES:
+            stmt = fold_postgres_unquoted_identifiers(stmt)
+        try:
+            ast = parse_sql_ast(stmt, dialect=dialect, allow_command=True)
+        except sqlglot.errors.SqlglotError:
+            continue
+        if isinstance(ast, sqlglot_exp.Create) and (ast.kind or "").upper() == "VIEW":
+            target = ast.this
+            if isinstance(target, sqlglot_exp.Schema):
+                target = target.this
+            if isinstance(target, sqlglot_exp.Table) and target.name:
+                names.append(target.name)
+    return names
+
+
 def parse_view_definitions(
     view_sql_or_list: Sequence[ViewSpec | str] | ViewSpec | str,
     known_tables: Optional[Set[str]] = None,
