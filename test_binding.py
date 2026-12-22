@@ -1919,7 +1919,12 @@ class WindowKeywordClauseTests(unittest.TestCase):
             _strip_sql_comments(name_text, Dialect.SQLITE),
             'SELECT id, g "window", "offset", t."fetch" FROM t WHERE "offset" > 1 GROUP BY "window"',
         )
-        self.assertEqual(_strip_sql_comments(name_text, Dialect.POSTGRES), name_text)
+        # PostgreSQL reserves the words: names only after AS and a dot, quoted in the lower case it folds to.
+        self.assertEqual(
+            _strip_sql_comments("SELECT id, g AS Window, t.OFFSET, g AS fetch FROM t WHERE t.fetch > 1", Dialect.POSTGRES),
+            'SELECT id, g AS "window", t."offset", g AS "fetch" FROM t WHERE t."fetch" > 1',
+        )
+        self.assertEqual(_strip_sql_comments("SELECT g AS \"Window\" FROM t OFFSET 1", Dialect.POSTGRES), 'SELECT g AS "Window" FROM t OFFSET 1')
         for dialect in (Dialect.MYSQL, Dialect.SQLITE, Dialect.POSTGRES):
             self.assertEqual(_strip_sql_comments(clause_text, dialect), clause_text)
 
@@ -1930,6 +1935,16 @@ class WindowKeywordClauseTests(unittest.TestCase):
                 self.assertEqual(_keyword_is_a_name(_tokenize_sql(fetch_clause, read=read), 1, dialect), is_name)
         # Only the three keywords can be names: any other token is not.
         self.assertFalse(_keyword_is_a_name(_tokenize_sql("x LIMIT 1", read="mysql"), 1, Dialect.MYSQL))
+
+    def test_postgres_keyword_after_as_or_a_dot_is_a_name(self) -> None:
+        from matview.sql_frontend import parse_view_definition
+
+        for k in ("window", "offset", "fetch"):
+            sql = f"CREATE VIEW v AS SELECT id, g AS {k}, v FROM t WHERE g > 0 AND t.{k} - 1 > 0 ORDER BY id LIMIT 2 OFFSET 1"
+            with self.subTest(k=k):
+                vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.POSTGRES)
+                self.assertEqual([it.alias.lower() for it in vs.select_items], ["id", k, "v"])
+                self.assertEqual((vs.where_clause or "").replace('"', ""), f"g > 0 AND t.{k} - 1 > 0")
 
     @staticmethod
     def _definition(select: str, where: Optional[str], tail: Optional[str]) -> str:
@@ -2140,6 +2155,92 @@ class WindowKeywordClauseTests(unittest.TestCase):
                 conn.commit()
             finally:
                 conn.close()
+
+    # PostgreSQL reserves the three words as names, except after AS and after a dot.
+    _POSTGRES_SHAPES = (
+        "SELECT id, g AS {k} FROM t",
+        "SELECT id, g AS {k}, v FROM t",
+        "SELECT id, g AS {k} FROM t ORDER BY id LIMIT 2",
+        "SELECT id, g AS {K} FROM t",
+        "SELECT id, t.{k} FROM t",
+        "SELECT t.{k} FROM t",
+        "SELECT id, t.{k} AS {k} FROM t",
+        "SELECT id FROM t WHERE g > 0 AND t.{k} - 1 > 0",
+        "SELECT id FROM t WHERE t.{k} IS NULL",
+        "SELECT t.{k}, COUNT(*) AS n FROM t GROUP BY t.{k}",
+        "SELECT g, MAX(t.{k}) AS m FROM t GROUP BY g",
+        "SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
+        "SELECT id, v FROM t ORDER BY id LIMIT 2 OFFSET 1",
+        "SELECT id, v FROM t ORDER BY id OFFSET 1",
+        "SELECT id, v FROM t ORDER BY id OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY",
+        "SELECT id, v FROM t ORDER BY id FETCH NEXT ROW ONLY",
+    )
+
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_postgres_keyword_aliases_and_qualified_names_match_the_live_view(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        harnesses = _native("postgres")
+        if not harnesses:
+            self.skipTest("no PostgreSQL server")
+        selects = []
+        for shape in self._POSTGRES_SHAPES:
+            for k in ("window", "offset", "fetch") if "{k}" in shape or "{K}" in shape else ("",):
+                selects.append(shape.format(k=k, K=k.capitalize()))
+        views = [(f"v{i}", select) for i, select in enumerate(selects)]
+        for h in harnesses:
+            tag = uuid.uuid4().hex[:8]
+            conn = h.connect()
+            try:
+                cur = conn.cursor()
+                cur.execute(f"CREATE SCHEMA h2202_{tag}")
+                cur.execute(f"SET search_path TO h2202_{tag}")
+                cur.execute('CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, "window" INT, "offset" INT, "fetch" INT)')
+                cur.execute("INSERT INTO t VALUES (1, 1, 10, 1, 1, 2), (2, 1, 20, 2, 2, 1), (3, 2, 30, NULL, NULL, 3)")
+                conn.commit()
+                mgr = MaterializedViewManager(conn)
+                for name, select in views:
+                    mgr.register_view(f"CREATE VIEW {name} AS {select}")
+                for name, select in views:
+                    cur.execute(f"CREATE VIEW live_{name} AS {select}")
+                conn.commit()
+
+                def _key(row: Tuple[Any, ...]) -> Tuple[Tuple[bool, Any], ...]:
+                    return tuple((x is None, x) for x in row)
+
+                def _check(step: str) -> None:
+                    for name, select in views:
+                        cur.execute(f"SELECT * FROM {name}")
+                        mv_rows = sorted(cur.fetchall(), key=_key)
+                        mv_cols = [(d[0], d[1]) for d in cur.description]
+                        cur.execute(f"SELECT * FROM live_{name}")
+                        live_rows = sorted(cur.fetchall(), key=_key)
+                        live_cols = [(d[0], d[1]) for d in cur.description]
+                        self.assertEqual(mv_cols, live_cols, f"{h.label} {step} {select}: column names and types")
+                        self.assertEqual(mv_rows, live_rows, f"{h.label} {step} {select}: rows")
+
+                _check("initial")
+                cur.execute("INSERT INTO t VALUES (4, 2, 40, 3, 3, 4), (5, 2, 50, 4, 4, 5)")
+                conn.commit()
+                _check("insert")
+                cur.execute('UPDATE t SET "window" = 5, "offset" = 5, v = 11 WHERE id = 1')
+                cur.execute('UPDATE t SET "window" = 7, "offset" = 1, g = 2 WHERE id = 2')
+                conn.commit()
+                _check("update")
+                cur.execute("DELETE FROM t WHERE id = 5")
+                conn.commit()
+                _check("delete")
+                cur.execute("INSERT INTO t VALUES (9, 9, 99, 99, 99, 99)")
+                conn.rollback()
+                _check("rollback")
+            finally:
+                try:
+                    conn.rollback()
+                    cur = conn.cursor()
+                    cur.execute(f"DROP SCHEMA IF EXISTS h2202_{tag} CASCADE")
+                    conn.commit()
+                finally:
+                    conn.close()
 
     @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
     def test_native_keyword_named_columns_match_the_live_view(self) -> None:
