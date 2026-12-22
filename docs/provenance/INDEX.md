@@ -93,6 +93,17 @@ Each journal holds the brief and every follow-up verbatim, the final report(s) v
 - [Fix batch B12 SQLite result affinity](journal/2026-12-18-fix-batch-b12-sqlite-result-affinity-aed87727.md): `aed87727`, sonnet, depth 1, 0 report(s), 1 follow-up(s)
 - [Adversarial review of SQLite affinity fix](journal/2026-12-18-adversarial-review-of-sqlite-affinity-fix-aafff1b5.md): `aafff1b5`, opus, depth 2, 1 report(s), 0 follow-up(s)
 
+### 2026-12-22
+
+Agent ids are not recorded in the saved files below (the runs wrote their own journals); entries say so instead of inventing one. The reviews of `fix/b12`, `fix/b12b` and `fix/b13` are the record of reviews of work that is not in merge train 6; they are kept because their findings drive the open TODO items.
+
+- [Periodic tidy and quality branches](journal/2026-12-22-periodic-tidy-quality.md): sonnet, depth 1, journal written by the agent itself (agent id not recorded)
+- [Post-merge adversarial audit of the PRs landed by the maintainer (beb29b56..0ea9a65b)](journal/2026-12-22-post-merge-audit-of-landed-prs.md): model not recorded, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of fix/b12 (SQLite result affinity), first look](journal/2026-12-22-review-of-fix-b12-sqlite-affinity.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of fix/b12b @1dcc0efa, third look](journal/2026-12-22-review-of-fix-b12b-third-look.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of fix/b12b @687eb9c0, fourth look (b12c)](journal/2026-12-22-review-of-fix-b12b-fourth-look.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of fix/b13 @a0321ca7 (regressions found by the audit)](journal/2026-12-22-review-of-fix-b13.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+
 ## PROVENANCE MISSING
 
 Entries use the form `PROVENANCE MISSING: <what>, re-derived on <date> by <who>`.
@@ -106,5 +117,5 @@ Entries use the form `PROVENANCE MISSING: <what>, re-derived on <date> by <who>`
 - PROVENANCE MISSING: a final report for B12 (SQLite result affinity, agent `aed8772714cf05b7d`): the run had not handed back when the session ended (it was resumed by a follow-up on 2026-12-22 06:37 UTC; no hand-back is in the saved transcript), and `fix/b12` was not on `origin` when this index was written. Re-derived on: not yet.
 - PROVENANCE MISSING: a report for the zero-token maintainer gate agent (`a559f2a5e39d0d85b`): stopped at the owner's instruction, nothing pushed.
 - PROVENANCE MISSING: work logs of agents that never compacted their context: only their briefs, follow-ups and reports exist (their tool calls are in transcripts outside the repo).
-- PROVENANCE MISSING: the per-batch item lists (`fixqueue.md`, `fixqueue-items.tsv`) and the TODO-ready notes (`train4-todo-notes.md`, `train5-todo-notes.md`, `train6-todo-notes.md`, `fixb11-todo.txt`) used by the lead and the assemblers, which live in `~/.cache/matview-work` outside the repo; the resulting TODO entries are in `TODO.md` and `TODO-DONE.md` history.
+- PROVENANCE MISSING: the per-batch item lists (`fixqueue.md`, `fixqueue-items.tsv`) and the TODO-ready notes (`train4-todo-notes.md`, `train5-todo-notes.md`, `train6-todo-notes.md`, `fixb11-todo.txt`) used by the lead and the assemblers, which live in `~/.cache/matview-work` outside the repo; the resulting TODO entries are in `TODO.md` and `TODO-DONE.md` history. Update 2026-12-22: the content of `train6-todo-notes.md` and `fixb11-todo.txt` was applied to `TODO.md`/`TODO-DONE.md` by the `docs(todo)` commit of merge train 6; the files themselves are still not in the repository.
 - PROVENANCE MISSING: this provenance-building run itself (agent `acc4f8c31c9e4bd51`) is not journaled; its purpose and scope are stated in the commit body of the `docs/provenance` branch.
