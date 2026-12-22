@@ -22,6 +22,7 @@ from ..engines import (
 )
 from ..logical_ir import SelectItem
 from ..sqlite_affinity import Stored, result_storage, sqlite_result_affinity
+from ..sqlite_trigger_affinity import original_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
     _sqlite_type_affinity,
@@ -125,6 +126,58 @@ class SQLiteDialectMixin(MixinHost):
         if how == Stored.CAST:
             return f"CAST({stored} AS {klass})"
         return None
+
+    def _sqlite_exact_alias_comparisons(self, expr: str, target_alias: str, rec_prefix: str) -> str:
+        """``expr`` of a join, in which the columns of the alias ``target_alias`` were replaced by the trigger row
+        ``rec_prefix``, with its comparisons rewritten to compare as the original's do: the row has no affinity and
+        the columns of the other tables have their own."""
+        affinities: Dict[str, Dict[str, str]] = {}
+        for join in self.view.joins:
+            schema = self._schemas_lower.get(join.table_name.lower())
+            if schema is not None:
+                affinities[join.alias.lower()] = {
+                    name.lower(): _sqlite_type_affinity(col.data_type) for name, col in schema.columns.items()
+                }
+        target = affinities.get(target_alias.lower(), {})
+        prefix = rec_prefix.lower()
+
+        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+            name = column.name.lower()
+            if column.table.lower() == prefix:
+                found = target.get(name) or ("INTEGER" if self._is_implicit_sqlite_rowid(name) else None)
+                return None if found is None else (found, "NONE")
+            found = affinities.get(column.table.lower(), {}).get(name)
+            if found is None and self._is_implicit_sqlite_rowid(name) and column.table.lower() in affinities:
+                found = "INTEGER"
+            return None if found is None else (found, found)
+
+        return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table")
+
+    def _sqlite_exact_reader_filter(self, filter_sql: str) -> str:
+        """The filter the reader view applies to the store (a HAVING over the store's columns) with its comparisons
+        rewritten to compare as the original's HAVING does (``sqlite_trigger_affinity``). The store's column has the
+        affinity of the original's for a column stored as declared, none for one stored to be read through a cast and
+        its declared type's for an aggregate, where the original's has none: ``HAVING COUNT(*) > '1'`` must stay
+        false for any count."""
+        outputs = self._sqlite_result_columns_by_name()
+        hidden_keys = {self._group_col_alias(g).lower(): g for g in self._effective_group_by_exprs}
+
+        def key_affinity(group_expr: str) -> str:
+            c_def = self._lookup_col_def(group_expr)
+            return _sqlite_type_affinity(c_def.data_type) if c_def is not None else original_affinity(group_expr)
+
+        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+            name = column.name.lower()
+            output = outputs.get(name)
+            if output is not None:
+                klass, _, how = output
+                if how in (Stored.DECLARED, Stored.RAW):
+                    return klass, klass
+                return (klass, "NONE") if how == Stored.CAST else ("NONE", "STORED")
+            # a group key that is not an output (an aggregate's own column: its original has no affinity)
+            return (key_affinity(hidden_keys[name]) if name in hidden_keys else "NONE"), "STORED"
+
+        return self._exact_comparisons_or_refusal(filter_sql, carried, "a stored column")
 
     def _sqlite_declare_result_columns(self, col_defs_sql: List[str]) -> List[str]:
         """``col_defs_sql`` of the backing table with every stored output column declared as ``Stored`` says: with the

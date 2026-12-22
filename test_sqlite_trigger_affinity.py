@@ -1,0 +1,266 @@
+"""A comparison in a view is evaluated by SQLite on the columns it names, which gives each operand its affinity: ``g = 5``
+on a TEXT column ``g`` holding '5' is true (5 is converted to the text '5'). The maintenance evaluates the same
+comparison on the trigger row (``NEW.g``, ``OLD.g``), which has no affinity, and on stored columns, which have another
+one than the aggregate they hold (``HAVING COUNT(*) > '1'`` is false: a count has none). A materialized view must
+select the rows its view selects: the view is the oracle, row for row and type for type.
+
+Every comparison operator, every position an expression can stand in, every column affinity and a spread of operands
+(integers, text, reals, numeric-looking text, NULL) run through INSERT, UPDATE, DELETE, UPSERT, bulk statements and a
+rolled-back transaction.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import unittest
+import warnings
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from matview import Dialect, MaterializedViewManager
+from matview.engines import UnsupportedMaterializedViewError
+from matview.sqlite_trigger_affinity import AffinityUnresolved, exact_comparisons
+
+SCHEMA = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, gx, v INTEGER);
+CREATE TABLE u (id INTEGER PRIMARY KEY, k, w TEXT, n NUMERIC);
+"""
+# Per column: what a row can hold (the stored values are what the column's affinity made of them): numbers, numeric
+# text, text, NULL, a BLOB. Which of these a column converts on its own is the point.
+VALUES: Dict[str, Tuple[Any, ...]] = {
+    "gi": (5, "5", "05", 5.5, "a", None, 0),
+    "gt": ("5", 5, "05", 5.0, "a", None, b"5"),
+    "gr": (5.0, 5, "5", "5.5", "a", None, -0.0),
+    "gn": ("5", 5, "05", 5.5, "a", None, "1e1"),
+    "gb": (b"5", "5", 5, 5.5, "a", None, "05"),
+    "gx": ("5", 5, "05", 5.5, "a", None, b"5"),
+}
+U_ROWS = [(5, "5", 5), ("5", 5, "5"), ("05", "a", "05"), (None, "5", None), ("a", None, "a"), (5.0, "05", 5.0)]
+COLUMNS = tuple(VALUES)
+OPERANDS = ("5", "'5'", "5.0", "'a'", "NULL")
+OPERATORS = ("=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT")
+ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
+
+
+def rows(conn: sqlite3.Connection, relation: str) -> List[str]:
+    """The rows of ``relation`` with their storage classes, in a canonical order."""
+    return sorted(repr(row) for row in conn.execute(f"SELECT * FROM {relation}"))
+
+
+class Case:
+    """``select`` registered as ``mv`` next to the live view ``lv``, compared after each statement of ``script``."""
+
+    def __init__(self, test: unittest.TestCase, select: str) -> None:
+        self.test = test
+        self.select = select
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.conn.executescript(SCHEMA)
+        self.manager = MaterializedViewManager(self.conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        self.next_id = 1
+
+    def check(self, stage: str) -> None:
+        mv, lv = rows(self.conn, "mv"), rows(self.conn, "lv")
+        self.test.assertEqual(mv, lv, f"{self.select}\n  after {stage}")
+
+    def insert_t(self, column: str, value: Any) -> None:
+        self.conn.execute(f"INSERT INTO t (id, {column}, v) VALUES (?, ?, 1)", (self.next_id, value))
+        self.next_id += 1
+
+    def run(self) -> None:
+        self.check("registration")
+        for column, pool in VALUES.items():
+            for value in pool:
+                self.insert_t(column, value)
+        for i, (k, w, n) in enumerate(U_ROWS, 1):
+            self.conn.execute("INSERT INTO u VALUES (?, ?, ?, ?)", (i, k, w, n))
+        self.check("insert")
+        for column, pool in VALUES.items():
+            for i, value in enumerate(pool[:4]):
+                self.conn.execute(f"UPDATE t SET {column} = ? WHERE id = ?", (value, 1 + (i + len(column)) % self.next_id))
+        self.check("update t")
+        for i, (k, w, n) in enumerate([("5", 5, "5"), (5, "a", 5), (None, None, None)], 1):
+            self.conn.execute("UPDATE u SET k = ?, w = ?, n = ? WHERE id = ?", (k, w, n, i))
+        self.check("update u")
+        self.conn.execute("BEGIN")
+        self.insert_t("gt", "5")
+        self.conn.execute("DELETE FROM t WHERE id % 3 = 0")
+        self.conn.execute("ROLLBACK")
+        self.check("rollback")
+        self.conn.execute("DELETE FROM t WHERE id % 2 = 0")
+        self.conn.execute("DELETE FROM u WHERE id % 2 = 1")
+        self.check("delete")
+        for values in (("5", 5, "5", 5), (5, "5", 5, "5")):
+            self.conn.execute(
+                "INSERT INTO t (id, gt, gi, gn, gr, v) VALUES (1000, ?, ?, ?, ?, 1) "
+                "ON CONFLICT (id) DO UPDATE SET gt = excluded.gt, gi = excluded.gi, gn = excluded.gn",
+                values,
+            )
+            self.check("upsert")
+        self.conn.executemany(
+            "INSERT INTO t (gt, gi, gn, gr, v) VALUES (?, ?, ?, ?, 2)", [(str(i), str(i), i, i) for i in range(3, 9)]
+        )
+        self.conn.execute("UPDATE t SET gi = gi + 0, gt = gt || '' WHERE v = 2")
+        self.check("bulk")
+        self.conn.execute("DELETE FROM t WHERE v = 2")
+        self.check("bulk delete")
+        self.conn.close()
+
+
+class ComparisonTests(unittest.TestCase):
+    def run_all(self, selects: Sequence[str]) -> None:
+        for select in selects:
+            with self.subTest(select=select):
+                Case(self, select).run()
+
+    def test_every_operator_on_every_column_against_every_operand(self) -> None:
+        self.run_all([
+            f"SELECT id FROM t WHERE {column} {op} {operand}"
+            for column in COLUMNS for op in OPERATORS for operand in OPERANDS
+        ])
+
+    def test_the_operand_on_the_left(self) -> None:
+        self.run_all([f"SELECT id FROM t WHERE {operand} {op} {column}" for column in COLUMNS for op in ("=", "<", ">=") for operand in OPERANDS])
+
+    def test_two_columns_of_different_affinities(self) -> None:
+        self.run_all([
+            f"SELECT id FROM t WHERE {a} {op} {b}"
+            for a in COLUMNS for b in COLUMNS if a != b for op in ("=", "<")
+        ])
+
+    def test_in_between_and_case(self) -> None:
+        selects = []
+        for column in COLUMNS:
+            selects += [
+                f"SELECT id FROM t WHERE {column} IN (5, 'a')",
+                f"SELECT id FROM t WHERE {column} NOT IN ('5', 5.0)",
+                f"SELECT id FROM t WHERE {column} BETWEEN 1 AND '9'",
+                f"SELECT id FROM t WHERE {column} NOT BETWEEN '1' AND 9",
+                f"SELECT id, CASE {column} WHEN 5 THEN 'x' WHEN '5' THEN 'y' ELSE 'z' END AS c FROM t",
+                f"SELECT id, CASE WHEN {column} = 5 THEN 1 ELSE 0 END AS c FROM t",
+                f"SELECT id FROM t WHERE NOT ({column} = '5') OR {column} IS NULL",
+                f"SELECT id FROM t WHERE ({column}) = (5)",
+                f"SELECT id FROM t WHERE {column} COLLATE NOCASE = 'A'",
+                f"SELECT id FROM t WHERE {column} = CAST('5' AS INTEGER)",
+                f"SELECT id FROM t WHERE {column} = CAST(5 AS TEXT)",
+                f"SELECT id FROM t WHERE {column} = +5",
+                f"SELECT id FROM t WHERE {column} IN (gt, 5)",
+                f"SELECT id FROM t WHERE {column} IN (gi, gr)",
+            ]
+        self.run_all(selects)
+
+    def test_every_position_of_an_expression(self) -> None:
+        self.run_all([
+            "SELECT id, gt = 5 AS c FROM t",
+            "SELECT id, gi = '5' AS c, gn = 5 AS d FROM t",
+            "SELECT gi = '5' AS k, COUNT(*) AS n FROM t GROUP BY gi = '5'",
+            "SELECT gt, SUM(CASE WHEN gi = '5' THEN 1 ELSE 0 END) AS s FROM t GROUP BY gt",
+            "SELECT gt, SUM(gi = '5') AS s FROM t GROUP BY gt",
+            "SELECT gt, COUNT(*) FILTER (WHERE gi = '5') AS c FROM t GROUP BY gt",
+            "SELECT gt, MAX(v) AS m FROM t WHERE gr = '5' GROUP BY gt",
+            "SELECT COUNT(*) AS c FROM t WHERE gn = 5",
+            "SELECT gt, SUM(v) AS s, COUNT(*) AS c FROM t WHERE gi = gt GROUP BY gt",
+            "SELECT DISTINCT gi FROM t WHERE gi = '5'",
+            "SELECT gi, MIN(gt) AS m FROM t WHERE gt >= 5 GROUP BY gi",
+            "SELECT id FROM t WHERE gx = 5 OR gn = '5'",
+            "SELECT id FROM t WHERE gt = 5 AND (gi = '5' OR gr = '5')",
+        ])
+
+    def test_having_compares_aggregates_without_an_affinity_and_keys_with_the_one_of_their_column(self) -> None:
+        self.run_all([
+            "SELECT gt, COUNT(*) AS n FROM t GROUP BY gt HAVING COUNT(*) > '1'",
+            "SELECT gi, COUNT(*) AS n FROM t GROUP BY gi HAVING COUNT(*) > '1'",
+            "SELECT gi, COUNT(*) AS n FROM t GROUP BY gi HAVING n > '1'",
+            "SELECT gt, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY gt HAVING SUM(v) > '1' AND n < '3'",
+            "SELECT gt, COUNT(*) AS n FROM t GROUP BY gt HAVING gt = 5",
+            "SELECT gi, COUNT(*) AS n FROM t WHERE gt = 5 GROUP BY gi HAVING gi = '5'",
+            "SELECT gn, COUNT(*) AS n FROM t GROUP BY gn HAVING gn = '5' OR COUNT(*) = 1",
+            "SELECT gt, MAX(gi) AS m FROM t GROUP BY gt HAVING MAX(gi) = '5'",
+            "SELECT gt, COUNT(*) AS n FROM t GROUP BY gt HAVING COUNT(*) IN ('1', 2)",
+            "SELECT gi, COUNT(*) AS n FROM t GROUP BY gi HAVING gi IN (SELECT k FROM u)",
+            "WITH w AS (SELECT gt AS c, gi AS a FROM t UNION ALL SELECT gt, gi FROM t WHERE v > 1) "
+            "SELECT c, COUNT(*) AS cnt, SUM(a) AS sa FROM w WHERE c IS NOT NULL GROUP BY c HAVING COUNT(*) >= 1",
+            "WITH w AS (SELECT gt AS c, gi AS a FROM t) SELECT COUNT(*) AS cnt FROM w GROUP BY c HAVING c = 5",
+            "SELECT COUNT(*) AS cnt FROM t GROUP BY gt HAVING gt = 5",
+            "SELECT COUNT(*) AS cnt FROM t GROUP BY gi + 0 HAVING COUNT(*) > '1'",
+        ])
+
+    def test_joins(self) -> None:
+        self.run_all([
+            "SELECT t.id, u.w FROM t JOIN u ON u.k = t.gi WHERE t.gt = 5",
+            "SELECT t.id, u.w FROM t JOIN u ON u.w = t.gi",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON u.n = t.gt",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON t.gx = u.k",
+            "SELECT t.gt, COUNT(*) AS c FROM t JOIN u ON u.k = t.gt GROUP BY t.gt",
+            "SELECT t.gt, SUM(t.v) AS s FROM t JOIN u ON u.n = t.gt WHERE u.w = 5 GROUP BY t.gt",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON u.k = t.gn AND t.gb = u.w",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON 5 = t.gt WHERE u.n = '5'",
+        ])
+
+
+    def test_other_shapes_of_view(self) -> None:
+        self.run_all([
+            "SELECT t.id, u.w FROM t LEFT JOIN u ON u.k = t.gi",
+            "SELECT t.id, u.w FROM t LEFT JOIN u ON u.k = t.gt WHERE u.id IS NULL",
+            "SELECT t.gt, COUNT(u.id) AS c FROM t LEFT JOIN u ON u.n = t.gt GROUP BY t.gt",
+            "SELECT t.id, u.id AS uid FROM t, u WHERE u.k = t.gt",
+            "SELECT id FROM t WHERE gi = '5' UNION ALL SELECT id FROM u WHERE k = 5",
+            "SELECT id FROM t WHERE gt = 5 UNION SELECT id FROM u WHERE w = 5",
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY gi ORDER BY id) AS rn FROM t WHERE gt = 5",
+            "SELECT gi, SUM(v) OVER (PARTITION BY gt) AS s FROM t WHERE gi = '5'",
+            "SELECT id FROM t WHERE gt = 5 ORDER BY id LIMIT 3",
+            "SELECT id, IIF(gt = 5, 1, 0) AS f FROM t",
+            "SELECT id, gt = gi AS e FROM t",
+            "SELECT gt, COUNT(DISTINCT gi) AS c FROM t WHERE gi = '5' GROUP BY gt",
+            "SELECT gt, AVG(v) AS a FROM t WHERE gt = 5 GROUP BY gt",
+            "SELECT gt, GROUP_CONCAT(gi) AS g FROM t WHERE gt = 5 GROUP BY gt",
+            "SELECT id FROM t WHERE gi IN (SELECT k FROM u)",
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.gi)",
+            "SELECT id FROM t WHERE gt = (SELECT MAX(k) FROM u)",
+        ])
+
+    def test_a_row_value_comparison_is_refused_with_a_remedy(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+            manager.register_view(view_sql="CREATE VIEW mv AS SELECT id FROM t WHERE (gt, gi) = (5, '5')")
+        self.assertIn("Remedy", str(raised.exception))
+
+
+class RewriteTests(unittest.TestCase):
+    """The rewrite itself, for what the databases above cannot reach."""
+
+    @staticmethod
+    def columns(column: Any) -> Optional[Tuple[str, str]]:
+        return ({"gt": "TEXT", "gi": "INTEGER", "gb": "BLOB"}.get(column.name.lower()) or "NONE", "NONE") if column.table == "NEW" else None
+
+    def test_a_comparison_without_a_trigger_row_is_left_as_it_is(self) -> None:
+        self.assertEqual(exact_comparisons("a = 5 AND lower(b) = 'x'", self.columns), "a = 5 AND lower(b) = 'x'")
+
+    def test_the_row_of_a_text_column_is_compared_as_text(self) -> None:
+        out = exact_comparisons("NEW.gt = 5", self.columns)
+        self.assertIn("CAST(5 AS TEXT)", out)
+        self.assertNotEqual(out, "NEW.gt = 5")
+
+    def test_a_literal_that_the_conversion_would_not_change_is_not_wrapped(self) -> None:
+        self.assertEqual(exact_comparisons("NEW.gi = 5", self.columns), "NEW.gi = 5")  # a number under NUMERIC
+        self.assertEqual(exact_comparisons("NEW.gt = 'a'", self.columns), "NEW.gt = 'a'")  # text under TEXT
+        self.assertIn("CAST", exact_comparisons("NEW.gi = '5'", self.columns))
+        self.assertIn("CAST", exact_comparisons("NEW.gt = 5", self.columns))
+
+    def test_a_row_value_is_refused(self) -> None:
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("(NEW.gt, NEW.gi) = (5, '5')", self.columns)
+
+    def test_an_operand_of_unknown_affinity_is_refused(self) -> None:
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("NEW.gt = (SELECT MAX(k) FROM u)", self.columns)
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("NEW.gt IN (SELECT k FROM u)", self.columns)
+
+
+if __name__ == "__main__":
+    unittest.main()

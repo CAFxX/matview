@@ -1,0 +1,269 @@
+"""Comparisons of a value that is not the column it stands for, evaluated as that column's are.
+
+A comparison converts its operands by the affinity of the *columns* in it (https://sqlite.org/datatype3.html, section
+4.2). Two things in generated SQL stand for a column of the original view and have another affinity than it:
+
+* a trigger's ``NEW.g``, which has none (measured, SQLite 3.46 and 3.54: ``NEW.g = 5`` is false for a TEXT column
+  ``g`` holding '5', where ``g = 5`` is true);
+* a stored column of the materialized view, which has the affinity of its declared type, where the aggregate or
+  expression it holds has none (``HAVING COUNT(*) > '1'`` is false, ``n > '1'`` on an INTEGER column ``n`` is true).
+
+A predicate or an expression evaluated on either would select other rows than the original view's.
+``exact_comparisons`` rewrites such a comparison so that it does what the original's does, whatever the other
+operand, by spelling the two conversions of the rules as expressions:
+
+* NUMERIC applied to an operand (the other operand has INTEGER, REAL or NUMERIC affinity, this one TEXT, BLOB or none)
+  is ``CASE WHEN typeof(x) = 'text' AND CAST(x AS NUMERIC) = x THEN CAST(x AS NUMERIC) ELSE x END``: the CAST has the
+  NUMERIC affinity, so the equality converts ``x`` exactly as the rule does and holds only for a well formed number.
+* TEXT applied to an operand (this column is TEXT and the other operand has no affinity) is
+  ``CASE WHEN typeof(x) IN ('integer', 'real') THEN CAST(x AS TEXT) ELSE x END``.
+
+Both operands are then read without affinity (a column or a CAST in the comparison is read behind unary plus), so the
+engine converts nothing of its own. An operand whose affinity is not known without running the query (a subquery) is
+refused: the caller reports it.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, List, Optional, Tuple
+
+import sqlglot
+from sqlglot import exp as sqlglot_exp
+
+from .engines import Dialect
+from .sql_frontend import _matview_generate, _sqlglot_dialect, _sqlite_type_affinity, parse_sql_ast
+
+_NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
+_COMPARISONS = (
+    sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
+    sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ,
+)
+#: Functions that return the affinity of their first argument unchanged.
+_TRANSPARENT_FUNCTIONS = frozenset({"likely", "unlikely", "likelihood"})
+
+
+class AffinityUnresolved(Exception):
+    """An operand of a comparison with a trigger row has an affinity that is not known without running the query."""
+
+
+#: What ``carried`` says of a column: the affinity the original view's column has, and the affinity the column it is
+#: read as has (none for a trigger row).
+Carried = Callable[[sqlglot_exp.Column], Optional[Tuple[str, str]]]
+
+
+def exact_comparisons(expr: str, carried: Carried) -> str:
+    """``expr`` with every comparison that has a carried column as an operand rewritten to compare as the original
+    view's column does. ``carried(column)`` is ``(original affinity, actual affinity)`` of a column that stands for
+    another, None for any other column. Raises ``AffinityUnresolved``."""
+    root = parse_sql_ast(f"SELECT {expr}", dialect=Dialect.SQLITE)
+    item = root.expressions[0]
+    if not any(carried(n) is not None for n in item.find_all(sqlglot_exp.Column)):
+        return expr
+    wrapper = sqlglot_exp.Paren(this=item)
+    root.set("expressions", [wrapper])
+    walker = _Rewriter(carried)
+    for node in reversed(list(wrapper.find_all(*_COMPARISONS, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Case))):
+        walker.rewrite(node)
+    if not walker.changed:
+        return expr
+    return _matview_generate(wrapper.this, _sqlglot_dialect(Dialect.SQLITE))
+
+
+class _Rewriter:
+    def __init__(self, carried: Carried) -> None:
+        self.carried = carried
+        self.changed = False
+
+    # -- affinity of an operand ------------------------------------------------------------------
+
+    def _peel(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``node`` without the parentheses, collation and ``likely()`` around it, none of which changes its affinity."""
+        while True:
+            if isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Collate)):
+                node = node.this
+            elif isinstance(node, sqlglot_exp.Anonymous) and str(node.this).lower() in _TRANSPARENT_FUNCTIONS and node.expressions:
+                node = node.expressions[0]
+            else:
+                return node
+
+    def _is_carried(self, node: sqlglot_exp.Expr) -> bool:
+        node = self._peel(node)
+        return isinstance(node, sqlglot_exp.Column) and self.carried(node) is not None
+
+    def _affinities(self, node: sqlglot_exp.Expr) -> Tuple[str, str]:
+        """``(original, actual)``: the affinity the operand ``node`` has in the original view (that of its column or
+        CAST, none for any other expression) and the one SQLite gives it in the SQL that evaluates it."""
+        node = self._peel(node)
+        if isinstance(node, sqlglot_exp.Column):
+            found = self.carried(node)
+            if found is None:
+                raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            return found
+        if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
+            target = node.args.get("to")
+            declared = _sqlite_type_affinity(target.sql(dialect="sqlite")) if target is not None else "NONE"
+            return declared, declared
+        if isinstance(node, (sqlglot_exp.Subquery, sqlglot_exp.Select, sqlglot_exp.Exists, sqlglot_exp.Window)):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        return "NONE", "NONE"
+
+    def affinity(self, node: sqlglot_exp.Expr) -> str:
+        return self._affinities(node)[0]
+
+    # -- the conversions ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _sql(node: sqlglot_exp.Expr) -> str:
+        return _matview_generate(node, _sqlglot_dialect(Dialect.SQLITE))
+
+    def _bare(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``node`` read without an affinity of its own."""
+        if self._affinities(node)[1] == "NONE":
+            return node.copy()
+        return sqlglot_exp.Pos(this=sqlglot_exp.Paren(this=node.copy()))
+
+    @staticmethod
+    def _is_number_or_null(node: sqlglot_exp.Expr) -> bool:
+        return isinstance(node, sqlglot_exp.Null) or (isinstance(node, sqlglot_exp.Literal) and not node.is_string)
+
+    @staticmethod
+    def _is_string_or_null(node: sqlglot_exp.Expr) -> bool:
+        return isinstance(node, sqlglot_exp.Null) or (isinstance(node, sqlglot_exp.Literal) and node.is_string)
+
+    def _numeric(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        if self._is_number_or_null(self._peel(node)):
+            return node.copy()  # a number or NULL is what NUMERIC affinity would make of it
+        x = self._sql(self._bare(node))
+        return sqlglot.parse_one(
+            f"CASE WHEN typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN CAST({x} AS NUMERIC) ELSE {x} END",
+            read="sqlite",
+        )
+
+    def _text(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        if self._is_string_or_null(self._peel(node)):
+            return node.copy()  # a string or NULL is what TEXT affinity would make of it
+        x = self._sql(self._bare(node))
+        return sqlglot.parse_one(
+            f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END", read="sqlite"
+        )
+
+    def _converted(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, left_aff: str, right_aff: str) -> Optional[tuple]:
+        """The two operands of a comparison of operands with these affinities, converted as the rules say, or None
+        when the rules convert nothing."""
+        left_numeric, right_numeric = left_aff in _NUMERIC, right_aff in _NUMERIC
+        if left_numeric and not right_numeric:
+            return self._bare(left), self._numeric(right)
+        if right_numeric and not left_numeric:
+            return self._numeric(left), self._bare(right)
+        if not left_numeric and not right_numeric:
+            if left_aff == "TEXT" and right_aff == "NONE":
+                return self._bare(left), self._text(right)
+            if right_aff == "TEXT" and left_aff == "NONE":
+                return self._text(left), self._bare(right)
+        return None
+
+    # -- the nodes ---------------------------------------------------------------------------------
+
+    def rewrite(self, node: sqlglot_exp.Expr) -> None:
+        if isinstance(node, sqlglot_exp.In):
+            self._in(node)
+        elif isinstance(node, sqlglot_exp.Between):
+            self._between(node)
+        elif isinstance(node, sqlglot_exp.Case):
+            self._case(node)
+        else:
+            self._comparison(node)
+
+    def _involves_row(self, *nodes: sqlglot_exp.Expr) -> bool:
+        return any(self._is_carried(n) for n in nodes if n is not None)
+
+    def _comparison(self, node: sqlglot_exp.Expr) -> None:
+        left, right = node.this, node.expression
+        for operand in (left, right):
+            if isinstance(self._peel(operand), sqlglot_exp.Tuple) and any(
+                self.carried(c) is not None for c in operand.find_all(sqlglot_exp.Column)
+            ):
+                raise AffinityUnresolved(operand.sql(dialect="sqlite"))  # a row value compares by element
+        if not self._involves_row(left, right):
+            return
+        if all(original == actual for original, actual in (self._affinities(left), self._affinities(right))):
+            return  # the engine's own conversions are the original's
+        pair = self._converted(left, right, self.affinity(left), self.affinity(right))
+        if pair is None and self._affinity_free(left, right):
+            return
+        if pair is None:
+            pair = (self._bare(left), self._bare(right))
+        node.set("this", pair[0])
+        node.set("expression", pair[1])
+        self.changed = True
+
+    def _affinity_free(self, *nodes: sqlglot_exp.Expr) -> bool:
+        """Whether every operand is read without an affinity already (a trigger row, an expression)."""
+        return all(self._affinities(n)[1] == "NONE" for n in nodes)
+
+    def _in(self, node: sqlglot_exp.In) -> None:
+        values = node.args.get("expressions")
+        if node.args.get("query") is not None or not values:
+            # the engine compares by the affinity of the operand and the subquery's column: only an operand that has
+            # its original affinity already is compared as the original is
+            original, actual = self._affinities(node.this)
+            if self._involves_row(node.this) and original != actual:
+                raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            return
+        left = node.this
+        if not self._involves_row(left, *values):
+            return
+        left_aff = self.affinity(left)
+        # the values of a list have no affinity, whatever they are
+        converted: List[sqlglot_exp.Expr] = []
+        changed = False
+        new_left = self._bare(left)
+        for value in values:
+            pair = self._converted(left, value, left_aff, "NONE")
+            if pair is not None:
+                converted.append(pair[1])
+                changed = True
+            else:
+                converted.append(self._bare(value))
+        changed = changed or not self._affinity_free(left)
+        if changed:
+            node.set("this", new_left)
+            node.set("expressions", converted)
+            self.changed = True
+
+    def _between(self, node: sqlglot_exp.Between) -> None:
+        operand, low, high = node.this, node.args["low"], node.args["high"]
+        if not self._involves_row(operand, low, high):
+            return
+        # x BETWEEN a AND b is x >= a AND x <= b, each with its own comparison
+        lower = sqlglot_exp.GTE(this=operand.copy(), expression=low.copy())
+        upper = sqlglot_exp.LTE(this=operand.copy(), expression=high.copy())
+        self._comparison(lower)
+        self._comparison(upper)
+        replacement = sqlglot_exp.Paren(this=sqlglot_exp.And(this=lower, expression=upper))
+        node.replace(replacement)
+        self.changed = True
+
+    def _case(self, node: sqlglot_exp.Case) -> None:
+        base = node.this
+        if base is None:
+            return
+        conditions = [branch.this for branch in node.args.get("ifs", [])]
+        if not self._involves_row(base, *conditions):
+            return
+        # CASE x WHEN v is CASE WHEN x = v: each with its own comparison
+        branches = []
+        for branch in node.args.get("ifs", []):
+            equal = sqlglot_exp.EQ(this=base.copy(), expression=branch.this.copy())
+            self._comparison(equal)
+            branches.append(sqlglot_exp.If(this=equal, true=branch.args["true"].copy()))
+        node.set("this", None)
+        node.set("ifs", branches)
+        self.changed = True
+
+
+def original_affinity(expr: str) -> str:
+    """The affinity of the expression ``expr`` in the original view (that of a CAST, none for any other expression
+    that is not a column); raises ``AffinityUnresolved`` for a column or a subquery."""
+    item = parse_sql_ast(f"SELECT {expr}", dialect=Dialect.SQLITE).expressions[0]
+    return _Rewriter(lambda _column: None).affinity(item)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -23,6 +23,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
+from ..sqlite_trigger_affinity import AffinityUnresolved, exact_comparisons
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -7837,7 +7838,39 @@ class DialectBaseMixin(MixinHost):
             i += 1
         if cursor < len(expr):
             out.append(expr[cursor:])
-        return "".join(out)
+        rewritten = "".join(out)
+        if self.dialect == Dialect.SQLITE and record_prefix and record_prefix.upper() in ("OLD", "NEW"):
+            return self._sqlite_exact_row_comparisons(rewritten, record_prefix)
+        return rewritten
+
+    def _sqlite_exact_row_comparisons(self, expr: str, record_prefix: str, schema: Optional[TableSchema] = None) -> str:
+        """``expr`` (over the trigger row) with its comparisons rewritten to compare as the table's columns do: a trigger
+        row has no column affinity, so ``NEW.g = 5`` would be false for a TEXT column holding '5' where ``g = 5`` is
+        true (``sqlite_trigger_affinity``). ``schema`` is the table the row is of (default: the view's base table)."""
+        schema = schema or self.primary_schema
+        columns = {
+            name.lower(): _sqlite_type_affinity(col.data_type) for name, col in (schema.columns.items() if schema else ())
+        }
+        prefix = record_prefix.lower()
+
+        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+            if column.table.lower() != prefix:
+                return None
+            name = column.name.lower()
+            found = columns.get(name) or ("INTEGER" if self._is_implicit_sqlite_rowid(name) else None)
+            return None if found is None else (found, "NONE")
+
+        return self._exact_comparisons_or_refusal(expr, carried, f"a column of {self.view.base_table!r}")
+
+    def _exact_comparisons_or_refusal(self, expr: str, carried: Callable[[sqlglot_exp.Column], Optional[Tuple[str, str]]], what: str) -> str:
+        try:
+            return exact_comparisons(expr, carried)
+        except AffinityUnresolved as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: a comparison of {what} with {exc} needs the affinity of that "
+                f"operand, which is not known without running the query, and what the maintenance compares has none "
+                f"of its own. Remedy: compare with a literal, a column of the same table or CAST(... AS <type>)."
+            ) from exc
 
     _STRICT_INT_BASE_TYPES: frozenset[str] = frozenset(
         {

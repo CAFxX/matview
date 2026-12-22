@@ -89,7 +89,10 @@ class Tier1JoinMixin(MixinHost):
             i += 1
         if cursor < len(expr):
             out.append(expr[cursor:])
-        return "".join(out)
+        substituted = "".join(out)
+        if self.dialect == Dialect.SQLITE and rec_prefix.upper() in ("OLD", "NEW"):
+            return self._sqlite_exact_alias_comparisons(substituted, target_alias, rec_prefix)
+        return substituted
 
     def _join_expr_referenced_aliases(self, qual_expr: str) -> Optional[Set[str]]:
         """Return lowercase join aliases referenced via `<alias>.<col>` in `qual_expr`."""
