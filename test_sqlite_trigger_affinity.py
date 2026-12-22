@@ -242,13 +242,28 @@ class ComparisonTests(unittest.TestCase):
             "SELECT id FROM t WHERE gt = (SELECT MAX(k) FROM u)",
         ])
 
-    def test_a_row_value_comparison_is_refused_with_a_remedy(self) -> None:
-        conn = sqlite3.connect(":memory:")
-        conn.executescript(SCHEMA)
-        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
-        with self.assertRaises(UnsupportedMaterializedViewError) as raised:
-            manager.register_view(view_sql="CREATE VIEW mv AS SELECT id FROM t WHERE (gt, gi) = (5, '5')")
-        self.assertIn("Remedy", str(raised.exception))
+    def test_row_values_are_compared_element_by_element(self) -> None:
+        self.run_all([
+            *(
+                f"SELECT id FROM t WHERE (gt, gi) {op} (5, '5')"
+                for op in ("=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT")
+            ),
+            "SELECT id FROM t WHERE (gi, gt, gn) = ('5', 5, '5')",
+            "SELECT id FROM t WHERE (5, gt) < (gi, '5')",
+            "SELECT id FROM t WHERE (gt, gi) IN ((5, '5'), ('a', 5))",
+            "SELECT id FROM t WHERE (gt, gi) NOT IN ((5, '5'), ('a', 5))",
+            "SELECT id, (gt, gn) = (gi, 5) AS c FROM t",
+            "SELECT gt, COUNT(*) AS n FROM t WHERE (gi, gn) >= (5, '5') GROUP BY gt",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON (t.gt, t.gi) = (u.k, u.w)",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON (u.n, u.w) < (t.gi, t.gt)",
+            "SELECT t.gt, COUNT(*) AS c FROM t JOIN u ON (t.gt, t.gn) = (u.w, u.n) GROUP BY t.gt",
+        ])
+
+    def test_a_row_value_compared_with_a_subquery_stays_equal_to_the_live_view(self) -> None:
+        self.run_all([
+            "SELECT id FROM t WHERE (gt, gi) = (SELECT w, k FROM u LIMIT 1)",
+            "SELECT id FROM t WHERE (gt, gi) IN (SELECT w, k FROM u)",
+        ])
 
 
 COLLATION_SCHEMA = """
@@ -571,6 +586,13 @@ class RewriteTests(unittest.TestCase):
             exact_comparisons("lower(NEW.nc COLLATE BINARY) = NEW.i", carried)
         with self.assertRaises(AffinityUnresolved):
             exact_comparisons("NEW.bn IN (NEW.i, 'a' COLLATE NOCASE)", carried)
+        # a row value that is not compared with another of its size (a subquery) is not resolved
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("(NEW.i, NEW.bn) = (SELECT 1, 'a')", carried)
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("(NEW.i, NEW.bn) = (1, 'a', 3)", carried)
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("(NEW.i, NEW.bn) IN (SELECT 1, 'a')", carried)
 
     def test_an_in_list_and_a_between_the_engine_converts_as_the_original_are_not_rewritten(self) -> None:
         def carried(column: Any) -> Optional[CarriedColumn]:
@@ -627,9 +649,19 @@ class RewriteTests(unittest.TestCase):
         with self.assertRaises(AffinityUnresolved):
             exact_comparisons("t = (SELECT MIN(w) FROM z)", carried)
 
-    def test_a_row_value_is_refused(self) -> None:
-        with self.assertRaises(AffinityUnresolved):
-            exact_comparisons("(NEW.gt, NEW.gi) = (5, '5')", self.columns)
+    def test_a_row_value_is_compared_by_element(self) -> None:
+        self.assertEqual(
+            exact_comparisons("(NEW.gt, NEW.gi) = (5, '5')", self.columns), "(NEW.gt = '5' AND NEW.gi = 5)"
+        )
+        self.assertEqual(exact_comparisons("(NEW.gt, NEW.gi) <> (5, 5)", self.columns), "(NEW.gt <> '5' OR NEW.gi <> 5)")
+        out = exact_comparisons("(NEW.gt, NEW.gi) <= (5, '5')", self.columns)
+        self.assertEqual(out, "(NEW.gt < '5' OR (NEW.gt = '5' AND (NEW.gi <= 5)))")
+        self.assertEqual(
+            exact_comparisons("(NEW.gt, NEW.gi) IN ((5, 5), ('a', 6))", self.columns),
+            "((NEW.gt = '5' AND NEW.gi = 5) OR (NEW.gt = 'a' AND NEW.gi = 6))",
+        )
+        # nothing to do for a row value without a trigger row
+        self.assertEqual(exact_comparisons("(a, b) = (5, '5')", self.columns), "(a, b) = (5, '5')")
 
     def test_an_operand_of_unknown_affinity_is_refused(self) -> None:
         with self.assertRaises(AffinityUnresolved):

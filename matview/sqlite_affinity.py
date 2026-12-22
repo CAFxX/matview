@@ -24,6 +24,7 @@ shape this module cannot trace to its source is not guessed at.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
@@ -59,14 +60,20 @@ def sqlite_result_affinity(declared: str) -> str:
 class Leaf:
     """Where the values of a view column come from, in one arm of a compound select: ``BASE`` a column of a base table
     (``affinity`` is its), ``CAST`` the result of a ``CAST`` (``affinity`` is that of its target when sure), ``NULL`` the
-    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``EXPR`` any other expression (it has no
+    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``REAL`` a number written with a point or an
+    exponent, ``EXPR`` any other expression (it has no
     affinity), ``OTHER`` a column or anything else this module cannot trace to its source."""
 
     kind: str
     affinity: str = ""
+    #: The one value of a column of the first arm of the select that is not a compound or a derived table: before
+    #: SQLite 3.44 the column of a compound has the affinity of its first arm, and the types the engine reports do not
+    #: tell a BLOB column from an expression.
+    first: bool = False
 
 
 _OTHER = Leaf("OTHER")
+_ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
 
 #: The cast targets whose SQLite spelling (sqlglot renders them INTEGER, TEXT) gives the INTEGER and the TEXT affinity.
 _INTEGER_CAST_TYPES = frozenset(sqlglot_exp.DataType.INTEGER_TYPES) - {sqlglot_exp.DataType.Type.BIT}
@@ -115,12 +122,20 @@ class _Tracer:
         self.columns_of = columns_of
         prefix = root.args.get("with_")
         self.ctes: Dict[str, sqlglot_exp.Expr] = {c.alias.lower(): c.this for c in prefix.expressions} if prefix is not None else {}
+        # ``WITH c(a, b) AS (...)`` names the columns of c, whatever the select inside calls its own
+        self.cte_columns: Dict[str, List[str]] = (
+            {c.alias.lower(): [i.name.lower() for i in c.args["alias"].columns] for c in prefix.expressions if c.args["alias"].columns}
+            if prefix is not None
+            else {}
+        )
 
     def columns(self, node: sqlglot_exp.Expr, depth: int = 0) -> List[List[Leaf]]:
         """The leaves of each output column of ``node`` (a SELECT or a compound of them), one list per column."""
         out: List[List[Leaf]] = []
-        for arm in _arms(node):
+        for n, arm in enumerate(_arms(node)):
             row = self._arm(arm, depth)
+            if depth == 0 and n == 0:
+                row = [[dataclasses.replace(leaf, first=True) for leaf in leaves] if len(leaves) == 1 else leaves for leaves in row]
             if len(row) != len(out) and out:
                 return [[_OTHER]] * max(len(row), len(out))
             out = [[*prev, *leaves] for prev, leaves in zip(out, row)] if out else [list(leaves) for leaves in row]
@@ -135,13 +150,20 @@ class _Tracer:
         if isinstance(source, sqlglot_exp.Table):
             cte = self.ctes.get(source.name.lower()) if not source.db else None
             if cte is not None:
-                return self._derived(cte, depth)
+                derived = self._derived(cte, depth)
+                named = self.cte_columns.get(source.name.lower())
+                if derived is None or named is None:
+                    return derived
+                return [(name, leaves) for name, (_, leaves) in zip(named, derived)] if len(named) == len(derived) else None
             main = not source.db or source.db.lower() == "main"
             known = self.columns_of(source.name) if isinstance(source.this, sqlglot_exp.Identifier) and main else None
             return None if known is None else [(name, [Leaf("BASE", aff)]) for name, aff in known.items()]
         if isinstance(source, sqlglot_exp.Subquery):
             return self._derived(source.this, depth)
         return None
+
+    def _is_base_table(self, source: sqlglot_exp.Expr) -> bool:
+        return isinstance(source, sqlglot_exp.Table) and not source.db and source.name.lower() not in self.ctes
 
     def _derived(self, node: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
         if depth > 8:
@@ -196,7 +218,10 @@ class _Tracer:
     def _item(self, arm: sqlglot_exp.Expr, node: sqlglot_exp.Expr, depth: int) -> List[Leaf]:
         if isinstance(node, sqlglot_exp.Neg):
             # a negative literal is a literal; the negation of anything else is an expression
-            return [Leaf("INT")] if isinstance(node.this, sqlglot_exp.Literal) and node.this.name.isdigit() else [Leaf("EXPR")]
+            number = node.this
+            if isinstance(number, sqlglot_exp.Literal) and not number.is_string:
+                return [Leaf("INT" if number.name.isdigit() else "REAL")]
+            return [Leaf("EXPR")]
         if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
             target = node.args.get("to")
             kind = target.this if isinstance(target, sqlglot_exp.DataType) else None
@@ -206,7 +231,7 @@ class _Tracer:
         if isinstance(node, sqlglot_exp.Literal):
             if node.is_string:
                 return [Leaf("STRING")]
-            return [Leaf("INT")] if node.name.isdigit() else [_OTHER]
+            return [Leaf("INT" if node.name.isdigit() else "REAL")]
         if isinstance(node, sqlglot_exp.Subquery) and not node.args.get("alias"):
             # a scalar subquery has the affinity of its column
             inner = self.columns(node.this, depth + 1) if depth <= 8 else []
@@ -223,7 +248,10 @@ class _Tracer:
             provided = self._source_columns(source, depth)
             if provided is None:
                 return [_OTHER]
-            candidates.extend(leaves for name, leaves in provided if name == wanted)
+            found = [leaves for name, leaves in provided if name == wanted]
+            if not found and wanted in _ROWID_NAMES and self._is_base_table(source):
+                found = [[Leaf("BASE", "INTEGER")]]  # the implicit rowid of a table that has no column of that name
+            candidates.extend(found)
         # a column named by more than one source (``JOIN ... USING``) can come from any of them
         return [leaf for leaves in candidates for leaf in leaves] if candidates else [_OTHER]
 
@@ -249,16 +277,17 @@ def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bo
     if klass == "BLOB":
         return Stored.RAW, ""
     if klass == "NONE":
+        if reports_blob:
+            return Stored.STRIPPED, ""
         # SQLite before 3.44 reports no type for a column declared BLOB or without a type, as it does for an
         # expression, and the two differ (compared with a TEXT column a BLOB column is not converted and an expression
-        # is): the source says which it is.
-        if leaves and all(leaf.kind == "BASE" and leaf.affinity == "BLOB" for leaf in leaves):
-            return Stored.RAW, ""
-        if reports_blob or all(leaf.kind != "OTHER" for leaf in leaves):
-            return Stored.STRIPPED, ""
+        # is). The column of a compound has the affinity of its first arm: the source of that arm says which it is.
+        first = [leaf for leaf in leaves if leaf.first]
+        if first and first[0].kind != "OTHER" and not any(leaf.kind == "OTHER" for leaf in leaves):
+            return (Stored.RAW if first[0].kind == "BASE" and first[0].affinity == "BLOB" else Stored.STRIPPED), ""
         return None, (
             f"column {column + 1} has no type and this SQLite cannot tell a column without a declared type from an "
-            f"expression, and the source of the column is not known"
+            f"expression, and the source of the first arm of the column is not known"
         )
     kinds = {leaf.kind for leaf in leaves}
     if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"} and (reports_blob or len(leaves) == 1):
@@ -275,6 +304,8 @@ def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bo
         # a CAST to the affinity of the column returns what a column of that affinity holds
         if leaf.kind == "CAST" and leaf.affinity == klass:
             continue
+        if leaf.kind == "REAL" and klass == "REAL":
+            continue  # a REAL column keeps a number written with a point or an exponent as the REAL it is
         if leaf.kind == "BASE" and leaf.affinity in stable:
             continue
         return None, f"column {column + 1} has affinity {klass} but values that its table column would change ({_describe(leaves)})"

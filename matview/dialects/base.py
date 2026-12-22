@@ -35,6 +35,7 @@ from ..sql_frontend import (
     _sanitize_ident,
     _set_operation_arm_tree,
     _split_top_level,
+    _sqlite_column_affinity,
     _sqlite_type_affinity,
     _strip_outer_ident_quotes,
     _tokenize_sql,
@@ -7849,7 +7850,7 @@ class DialectBaseMixin(MixinHost):
         true (``sqlite_trigger_affinity``). ``schema`` is the table the row is of (default: the view's base table)."""
         schema = schema or self.primary_schema
         columns = {
-            name.lower(): (_sqlite_type_affinity(col.data_type), (col.effective_collation or "BINARY").upper())
+            name.lower(): (_sqlite_column_affinity(col.data_type, schema is not None and schema.strict), (col.effective_collation or "BINARY").upper())
             for name, col in (schema.columns.items() if schema else ())
         }
         prefix = record_prefix.lower()

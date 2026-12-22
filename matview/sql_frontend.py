@@ -1789,7 +1789,8 @@ def _sqlite_type_affinity(declared_type: str) -> str:
     """SQLite column affinity of a declared type (datatype3.html section 3.1).
 
     The rules apply in order: "INT" -> INTEGER; "CHAR", "CLOB" or "TEXT" ->
-    TEXT; "BLOB", "ANY" (STRICT table), or no type -> BLOB; "REAL", "FLOA" or
+    TEXT; "BLOB", "ANY" (STRICT table; ``_sqlite_column_affinity`` for a table
+    that is not), or no type -> BLOB; "REAL", "FLOA" or
     "DOUB" -> REAL; otherwise NUMERIC. For example "POINT REAL" has INTEGER
     affinity ("INT" in "POINT"), and "FLOATING POINT" has INTEGER affinity too.
     """
@@ -1803,6 +1804,15 @@ def _sqlite_type_affinity(declared_type: str) -> str:
     if "REAL" in t or "FLOA" in t or "DOUB" in t:
         return "REAL"
     return "NUMERIC"
+
+
+def _sqlite_column_affinity(declared_type: str, strict: bool) -> str:
+    """The affinity of a column of a table of the given kind: a STRICT table keeps whatever ``ANY`` holds as it is (no
+    conversion, like BLOB), any other table gives ``ANY`` the NUMERIC affinity (datatype3.html: a type name that
+    matches no rule is NUMERIC)."""
+    if not strict and (declared_type or "").strip().upper() == "ANY":
+        return "NUMERIC"
+    return _sqlite_type_affinity(declared_type)
 
 
 def _extract_declared_types_and_sanitized_ddl(

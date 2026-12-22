@@ -25,6 +25,7 @@ from ..sqlite_affinity import Stored, disagreeing_columns, result_storage, sqlit
 from ..sqlite_trigger_affinity import CarriedColumn, original_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
+    _sqlite_column_affinity,
     _sqlite_type_affinity,
     _tokenize_sql,
     parse_sql_ast,
@@ -81,7 +82,7 @@ class SQLiteDialectMixin(MixinHost):
         schema = self._schemas_lower.get(table.lower())
         if schema is None:
             return None
-        return {name.lower(): _sqlite_type_affinity(col.data_type) for name, col in schema.columns.items()}
+        return {name.lower(): _sqlite_column_affinity(col.data_type, schema.strict) for name, col in schema.columns.items()}
 
     def _sqlite_disagreeing_columns(self) -> List[str]:
         """The output columns of the view that are a compound of columns of different affinities (stored without one)."""
@@ -145,7 +146,7 @@ class SQLiteDialectMixin(MixinHost):
             schema = self._schemas_lower.get(join.table_name.lower())
             if schema is not None:
                 affinities[join.alias.lower()] = {
-                    name.lower(): (_sqlite_type_affinity(col.data_type), (col.effective_collation or "BINARY").upper())
+                    name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), (col.effective_collation or "BINARY").upper())
                     for name, col in schema.columns.items()
                 }
         target = affinities.get(target_alias.lower(), {})
@@ -177,7 +178,10 @@ class SQLiteDialectMixin(MixinHost):
             c_def = self._lookup_col_def(group_expr)
             if c_def is None:  # an expression: the affinity it has in the original is that of a CAST, else none
                 return CarriedColumn(original_affinity(group_expr), "STORED", None)
-            return CarriedColumn(_sqlite_type_affinity(c_def.data_type), "STORED", (c_def.effective_collation or "BINARY").upper())
+            strict = any(c_def in schema.columns.values() and schema.strict for schema in self._schemas_lower.values())
+            return CarriedColumn(
+                _sqlite_column_affinity(c_def.data_type, strict), "STORED", (c_def.effective_collation or "BINARY").upper()
+            )
 
         def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             if column.table:  # the store's columns are named bare in the filter: this is a column of a subquery's table
@@ -250,12 +254,31 @@ class SQLiteDialectMixin(MixinHost):
         column is (``_sqlite_read_as``). ``stored_as(name)`` is how the projection spells the stored column ``name``."""
         out = list(projection)
         for i, name in enumerate(user_columns):
-            if i >= len(out) or out[i] != stored_as(name):
+            if i >= len(out):
+                continue
+            if out[i] != stored_as(name):
+                out[i] = self._sqlite_collate_projection(name, out[i])
                 continue
             read_as = self._sqlite_read_as(name, out[i])
             if read_as is not None:
                 out[i] = f"{read_as} AS {self._q(name)}"
         return out
+
+    def _sqlite_collate_projection(self, column: str, item: str) -> str:
+        """The reader's select ``item`` for the output column ``column`` when it is not the stored column itself (an
+        expression of stored ones: the raised sum of an integer SUM) with the collation of the view's column named: an
+        expression has none of its own, where the original's has the one of a COLLATE inside it
+        (``SUM(i COLLATE NOCASE = 5)``)."""
+        expected = self._sqlite_result_columns_by_name().get(column.lower())
+        if expected is None or expected[1] == "BINARY":
+            return item
+        node = parse_sql_ast(f"SELECT {item}", dialect=Dialect.SQLITE).expressions[0]
+        value = node.this if isinstance(node, sqlglot_exp.Alias) else node
+        collated = sqlglot_exp.Collate(
+            this=sqlglot_exp.Paren(this=value.copy()),
+            expression=sqlglot_exp.Identifier(this=expected[1], quoted=True),
+        )
+        return sqlglot_exp.Alias(this=collated, alias=sqlglot_exp.to_identifier(column, quoted=True)).sql(dialect="sqlite")
 
     def _refuse_sqlite_double_quoted_strings(self) -> None:
         """SQLite reads a double-quoted word that names no column as a string literal (`WHERE g = "a"`); the

@@ -77,6 +77,14 @@ def exact_comparisons(expr: str, carried: Carried) -> str:
     return _matview_generate(wrapper.this, _sqlglot_dialect(Dialect.SQLITE))
 
 
+def _joined(connective: type, operands: List[sqlglot_exp.Expr]) -> sqlglot_exp.Expr:
+    """``operands`` joined left to right by ``connective`` (``And`` or ``Or``)."""
+    joined = operands[0]
+    for operand in operands[1:]:
+        joined = connective(this=joined, expression=operand)
+    return joined
+
+
 class _Rewriter:
     def __init__(self, carried: Carried) -> None:
         self.carried = carried
@@ -322,11 +330,9 @@ class _Rewriter:
 
     def _comparison(self, node: sqlglot_exp.Expr) -> None:
         left, right = node.this, node.expression
-        for operand in (left, right):
-            if isinstance(self._peel(operand), sqlglot_exp.Tuple) and any(
-                self.carried(c) is not None for c in operand.find_all(sqlglot_exp.Column)
-            ):
-                raise AffinityUnresolved(operand.sql(dialect="sqlite"))  # a row value compares by element
+        if isinstance(self._peel(left), sqlglot_exp.Tuple) or isinstance(self._peel(right), sqlglot_exp.Tuple):
+            self._row_comparison(node)
+            return
         if not self._involves_row(left, right):
             return
         try:
@@ -358,12 +364,61 @@ class _Rewriter:
         node.set("expression", operands[1])
         self.changed = True
 
+    def _row_comparison(self, node: sqlglot_exp.Expr) -> None:
+        """A comparison of row values ``(a, b) < (c, d)`` is the comparison of their elements in turn, each as the
+        scalar comparison it is (SQLite applies the affinity and the collation of each pair): rewritten as that, so
+        that each pair is converted as the original converts it. A row value that is not compared with another of
+        the same size (a subquery) is not resolved."""
+        left, right = self._peel(node.this), self._peel(node.expression)
+        if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
+            return
+        if not (isinstance(left, sqlglot_exp.Tuple) and isinstance(right, sqlglot_exp.Tuple)) or len(left.expressions) != len(
+            right.expressions
+        ):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        pairs = list(zip(left.expressions, right.expressions))
+        kind = type(node)
+        if kind in (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ):
+            parts: List[sqlglot_exp.Expr] = [kind(this=a.copy(), expression=b.copy()) for a, b in pairs]
+            joined = _joined(sqlglot_exp.And, parts)
+        elif kind in (sqlglot_exp.NEQ, sqlglot_exp.NullSafeNEQ):
+            parts = [kind(this=a.copy(), expression=b.copy()) for a, b in pairs]
+            joined = _joined(sqlglot_exp.Or, parts)
+        elif kind in (sqlglot_exp.LT, sqlglot_exp.LTE, sqlglot_exp.GT, sqlglot_exp.GTE):
+            # lexicographic: the first pair that differs decides, the last one by the operator itself
+            strict = sqlglot_exp.LT if kind in (sqlglot_exp.LT, sqlglot_exp.LTE) else sqlglot_exp.GT
+            parts = []
+            joined = None
+            for position in reversed(range(len(pairs))):
+                a, b = pairs[position]
+                last = position == len(pairs) - 1
+                decided = (kind if last else strict)(this=a.copy(), expression=b.copy())
+                parts.append(decided)
+                if joined is None:
+                    joined = decided
+                else:
+                    equal = sqlglot_exp.EQ(this=a.copy(), expression=b.copy())
+                    parts.append(equal)
+                    joined = sqlglot_exp.Or(
+                        this=decided, expression=sqlglot_exp.Paren(this=sqlglot_exp.And(this=equal, expression=sqlglot_exp.Paren(this=joined)))
+                    )
+        else:
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        node.replace(sqlglot_exp.Paren(this=joined))
+        self.changed = True
+        for part in parts:
+            self._comparison(part)
+
     def _affinity_free(self, *nodes: sqlglot_exp.Expr) -> bool:
         """Whether every operand is read without an affinity already (a trigger row, an expression)."""
         return all(self._affinities(n)[1] == "NONE" for n in nodes)
 
     def _in(self, node: sqlglot_exp.In) -> None:
         values = node.args.get("expressions")
+        if (node.args.get("query") is not None or not values) and isinstance(self._peel(node.this), sqlglot_exp.Tuple):
+            if any(self.carried(c) is not None for c in node.this.find_all(sqlglot_exp.Column)):
+                raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            return
         if node.args.get("query") is not None or not values:
             # the engine compares by the affinity of the operand and the subquery's column: only an operand that has
             # its original affinity already is compared as the original is
@@ -373,6 +428,9 @@ class _Rewriter:
                 raise AffinityUnresolved(node.sql(dialect="sqlite"))
             return
         left = node.this
+        if isinstance(self._peel(left), sqlglot_exp.Tuple):
+            self._row_in(node, values)
+            return
         if not self._involves_row(left, *values):
             return
         left_pair = self._affinities(left)
@@ -410,6 +468,17 @@ class _Rewriter:
         except AffinityUnresolved:
             held = "NONE"
         return self._converts_alike(left, value, (left_pair, ("NONE", "NONE")), (left_pair[0], held))
+
+    def _row_in(self, node: sqlglot_exp.In, values: List[sqlglot_exp.Expr]) -> None:
+        """``(a, b) IN ((1, 2), (3, 4))`` is ``(a, b) = (1, 2) OR (a, b) = (3, 4)``."""
+        if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
+            return
+        equals: List[sqlglot_exp.Expr] = [sqlglot_exp.EQ(this=node.this.copy(), expression=value.copy()) for value in values]
+        joined = _joined(sqlglot_exp.Or, equals)
+        node.replace(sqlglot_exp.Paren(this=joined))
+        self.changed = True
+        for equal in equals:
+            self._comparison(equal)
 
     def _between(self, node: sqlglot_exp.Between) -> None:
         operand, low, high = node.this, node.args["low"], node.args["high"]

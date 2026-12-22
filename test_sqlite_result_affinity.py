@@ -67,7 +67,7 @@ CONSTANTS: Tuple[Any, ...] = ("5", "05", 5, 5.0, "a", "A", "c", "abc", "1e3", 10
 
 SCHEMA_LOOSE = """
 CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, ga,
-                gc TEXT COLLATE NOCASE, gv VARCHAR(10), v INTEGER, x REAL);
+                gc TEXT COLLATE NOCASE, gv VARCHAR(10), gy ANY, v INTEGER, x REAL);
 CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w TEXT, n NUMERIC);
 """
 SCHEMA_STRICT = """
@@ -84,6 +84,7 @@ LOOSE_VALUES: Dict[str, Tuple[Any, ...]] = {
     "ga": (5, "5", "05", 5.5, "a", b"5", None),
     "gc": ("a", "b", "C", "5", "a ", None),
     "gv": ("a", "A", "5", None),
+    "gy": (5, "5", "05", 5.5, "a", None, b"5"),  # ANY outside a STRICT table is NUMERIC
     "v": (1, 2, 3, 5, 0, "7", None),
     "x": (1.5, 2.5, 5.0, 0.5, -0.0, 3, None),
 }
@@ -169,8 +170,9 @@ def read_differences(cur: sqlite3.Cursor, mv: str, live: str, unpushed: Optional
     return found
 
 
-def column_affinities(cur: sqlite3.Cursor, relation: str) -> List[str]:
-    """The affinity SQLite derives for each column of ``relation`` (documented rules, datatype3 section 3.1)."""
+def column_affinities(cur: sqlite3.Cursor, relation: str, strict: bool = False) -> List[str]:
+    """The affinity SQLite derives for each column of ``relation`` (documented rules, datatype3 section 3.1; ``ANY``
+    is the NUMERIC of any other type name outside a STRICT table, and keeps its values as they are in one)."""
     out = []
     for row in cur.execute(f"PRAGMA table_xinfo({_q(relation)})").fetchall():
         declared = str(row[2] or "").upper()
@@ -180,7 +182,7 @@ def column_affinities(cur: sqlite3.Cursor, relation: str) -> List[str]:
             out.append("INTEGER")
         elif any(w in declared for w in ("CHAR", "CLOB", "TEXT")):
             out.append("TEXT")
-        elif "BLOB" in declared or declared == "ANY":
+        elif "BLOB" in declared or (declared == "ANY" and strict):
             out.append("BLOB")
         elif any(w in declared for w in ("REAL", "FLOA", "DOUB")):
             out.append("REAL")
@@ -248,7 +250,8 @@ class Fixture:
 
     def differences(self) -> List[str]:
         found = read_differences(self.cur, "mv", "lv", "lv_unpushed")
-        mv_aff, live_aff = column_affinities(self.cur, "mv"), column_affinities(self.cur, "lv")
+        mv_aff = column_affinities(self.cur, "mv", self.strict_schema)
+        live_aff = column_affinities(self.cur, "lv", self.strict_schema)
         # Before 3.44 SQLite reports no declared type for a CAST or for a column declared BLOB or without a type, so
         # the reported types are no oracle there; the reads above (against columns of every affinity) are.
         if mv_aff != live_aff and sqlite3.sqlite_version_info >= (3, 44, 0):
@@ -323,10 +326,21 @@ LOOSE_SHAPES = {
     "join": "SELECT t.gi, t.gt, u.w, u.n FROM t JOIN u ON u.k = t.gi",
     "join aggregate": "SELECT t.gt AS g, COUNT(*) AS c, SUM(t.v) AS s FROM t JOIN u ON u.k = t.gi GROUP BY t.gt",
     "union all": "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
+    "any column outside a strict table": "SELECT id, gy FROM t",
+    "any key": "SELECT gy, COUNT(*) AS c FROM t GROUP BY gy",
+    "any filter": "SELECT id FROM t WHERE gy = '5' OR gy = 5.5",
+    "float literals": "SELECT id, 5.0 AS c, -2.5e3 AS d, gi FROM t",
+    "real next to a float literal": "SELECT gr AS r FROM t UNION ALL SELECT 0.0 UNION ALL SELECT -0.5",
+    "typeless first arm and a NULL arm": "SELECT id, ga AS c FROM t UNION ALL SELECT id, NULL FROM u",
+    "NULL first arm and a typeless one": "SELECT id, NULL AS c FROM u UNION ALL SELECT id, ga FROM t",
+    "rowids": "SELECT rowid AS r FROM t UNION ALL SELECT rowid FROM u",
+    "cte with a column list": "WITH c(a2, b2) AS (SELECT gi, gt FROM t) SELECT a2, b2 FROM c UNION ALL SELECT k, w FROM u",
+    "collation inside an aggregate": "SELECT gt AS g, SUM(gi COLLATE NOCASE = 5) AS s FROM t GROUP BY gt",
     "window": "SELECT id, gi, gt, ROW_NUMBER() OVER (ORDER BY id) AS rn, SUM(v) OVER () AS sv FROM t",
 }
 STRICT_SHAPES = {
     "text key": "SELECT gt AS g, MAX(v) AS m FROM t GROUP BY gt",
+    "any filter": "SELECT id FROM t WHERE ga = '5' OR ga = 5.5",
     "integer key with counters": "SELECT gi AS k, COUNT(*) AS c, SUM(v) AS s, TOTAL(x) AS tt FROM t GROUP BY gi",
     "every key type": "SELECT gi, gt, gr, gb, ga, gc, COUNT(*) AS c FROM t GROUP BY gi, gt, gr, gb, ga, gc",
     "plain projection": "SELECT id, gi, gt, gr, gb, ga, gc, v, x FROM t",
@@ -666,6 +680,8 @@ class ResultColumnTests(unittest.TestCase):
         for select, schema in (
             ("SELECT gi AS a FROM t UNION ALL SELECT gr FROM t", SCHEMA_LOOSE),
             ("SELECT gi AS a FROM t UNION ALL SELECT gr FROM t UNION ALL SELECT gn FROM t", SCHEMA_LOOSE),
+            ("SELECT gi AS a FROM t UNION ALL SELECT 5.0", SCHEMA_LOOSE),  # an INTEGER column stores 5.0 as 5
+            ("SELECT gn AS a FROM t UNION ALL SELECT 5.0", SCHEMA_LOOSE),
             ("SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gr FROM t) AS d", SCHEMA_LOOSE),
             ("SELECT x FROM pu", SCHEMA_LOOSE + setup),
         ):
@@ -1049,7 +1065,17 @@ class ResultStorageTests(unittest.TestCase):
         self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx FROM t", "NONE", False), Stored.RAW)
         self.assertEqual(self.storage("SELECT gx + 1 FROM t", "NONE", False), Stored.STRIPPED)
         self.assertEqual(self.storage("SELECT -gx FROM t", "NONE", False), Stored.STRIPPED)
-        self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx + 1 FROM t", "NONE", False), Stored.STRIPPED)
+        # before 3.44 the column of a compound has the affinity of its first arm (measured on 3.37.2 and 3.40.1:
+        # `x UNION ALL NULL` is a BLOB column that is not converted against a TEXT column, `NULL UNION ALL x` is not)
+        self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx + 1 FROM t", "NONE", False), Stored.RAW)
+        self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT NULL", "NONE", False), Stored.RAW)
+        self.assertEqual(self.storage("SELECT gx + 1 FROM t UNION ALL SELECT gx FROM t", "NONE", False), Stored.STRIPPED)
+        self.assertEqual(self.storage("SELECT NULL UNION ALL SELECT gx FROM t", "NONE", False), Stored.STRIPPED)
+        self.assertEqual(self.storage("SELECT 5.0 AS c FROM t", "NONE", False), Stored.STRIPPED)
+        # a first arm that is itself a compound or a derived table with several arms is not traced
+        problems = self.storage("SELECT c FROM (SELECT gx AS c FROM t UNION ALL SELECT NULL)", "NONE", False)
+        self.assertIsInstance(problems, list)
+        self.assertIn("first arm", problems[0])
         self.assertEqual(self.storage("SELECT gx + 1 FROM t", "NONE", True), Stored.STRIPPED)
 
     def test_before_3_44_a_blob_column_and_a_column_without_a_type_are_one_class_to_compare(self) -> None:
