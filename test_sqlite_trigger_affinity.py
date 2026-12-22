@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from matview import Dialect, MaterializedViewManager
 from matview.engines import UnsupportedMaterializedViewError
-from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, exact_comparisons
+from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, ExpressionTooLarge, exact_comparisons
 
 SCHEMA = """
 CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, gx, v INTEGER);
@@ -483,6 +483,67 @@ class CollationLeakTests(unittest.TestCase):
         ):
             with self.subTest(select=select):
                 LeakCase(self, select).run()
+
+
+def nested(depth: int) -> str:
+    """``depth`` comparisons, each an operand of the next one: ``iif((iif(nc = i, g, nc)) = i, g, nc)``."""
+    expression = "nc"
+    for _ in range(depth):
+        expression = f"iif(({expression}) = i, g, nc)"
+    return expression
+
+
+class RewriteSizeTests(unittest.TestCase):
+    """The conversion of an operand repeats it, so a comparison that is an operand of another one is repeated too: the
+    text grew five-fold per level (six levels: 1 MB of trigger text for 190 bytes of view, master 2.8 kB). The growth of
+    an expression by the rewrite has an upper bound, and what would exceed it is refused with a remedy."""
+
+    @staticmethod
+    def carried(column: Any) -> Optional[CarriedColumn]:
+        if column.table != "NEW":
+            return None
+        return CarriedColumn("INTEGER" if column.name == "i" else "TEXT", "NONE", "NOCASE" if column.name == "nc" else "BINARY")
+
+    def test_the_text_a_rewrite_makes_is_bounded_and_what_would_exceed_it_is_refused(self) -> None:
+        sizes = []
+        for depth in range(1, 7):
+            written = nested(depth).replace("nc", "NEW.nc").replace(" i", " NEW.i").replace("g,", "NEW.g,")
+            try:
+                sizes.append(len(exact_comparisons(written, self.carried)))
+            except AffinityUnresolved as exc:
+                self.assertIsInstance(exc, ExpressionTooLarge)
+                break
+        self.assertGreaterEqual(len(sizes), 3, "three nested comparisons are within the bound")
+        self.assertLess(len(sizes), 6, "four nested comparisons are not")
+        self.assertLess(max(sizes), 20_000)
+
+    def test_many_comparisons_side_by_side_are_not_nested_ones(self) -> None:
+        wide = " AND ".join(f"NEW.g = {n}" for n in range(300))
+        branches = " ".join(f"WHEN {n} THEN {n}" for n in range(300))
+        for written in (wide, f"CASE NEW.g {branches} END", f"NEW.g IN ({', '.join(map(str, range(300)))})"):
+            with self.subTest(written=written[:40]):
+                try:
+                    rewritten = exact_comparisons(written, self.carried)
+                except AffinityUnresolved as exc:
+                    self.fail(f"refused: {exc!r}")
+                self.assertIn("'299'", rewritten)  # the last number is the text the column holds
+
+    def test_a_view_with_nested_comparisons_registers_up_to_the_bound_and_is_refused_with_a_remedy_beyond(self) -> None:
+        for depth in (1, 2, 3):
+            select = f"SELECT id FROM t WHERE {nested(depth)} = 'abc'"
+            with self.subTest(select=select):
+                LeakCase(self, select).run()
+        select = f"SELECT id FROM t WHERE {nested(6)} = 'abc'"
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(LEAK_SCHEMA)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        self.assertIn("Remedy", str(raised.exception))
+        self.assertIn("generated column", str(raised.exception))
+        self.assertEqual(conn.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0], 0)
 
 
 class WriteCostTests(unittest.TestCase):

@@ -23,7 +23,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
-from ..sqlite_trigger_affinity import AffinityUnresolved, Carried, CarriedColumn, exact_comparisons
+from ..sqlite_trigger_affinity import AffinityUnresolved, Carried, CarriedColumn, ExpressionTooLarge, exact_comparisons
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -7867,6 +7867,15 @@ class DialectBaseMixin(MixinHost):
     def _exact_comparisons_or_refusal(self, expr: str, carried: Carried, what: str) -> str:
         try:
             return exact_comparisons(expr, carried)
+        except ExpressionTooLarge as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: an operand of a comparison of {what} is too large to be converted: "
+                f"{str(exc)[:120]!r}. Converting an operand as the original view's column does repeats it, and a "
+                f"comparison inside an operand is repeated with it (five times per level of nesting), so the "
+                f"maintenance SQL would grow without bound. "
+                f"Remedy: move the inner expression into a generated column or a subquery column, so that the "
+                f"comparison compares a column."
+            ) from exc
         except AffinityUnresolved as exc:
             raise UnsupportedMaterializedViewError(
                 f"View {self.logical_view_name!r}: a comparison of {what} with {exc} needs the affinity of that "

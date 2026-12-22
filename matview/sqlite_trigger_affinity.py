@@ -37,6 +37,11 @@ from .sqlite_expression import parse_expression, print_expression
 
 _NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
 _KNOWN = _NUMERIC | {"NONE", "BLOB", "TEXT"}
+# The conversion of an operand repeats it (five times), and a comparison that is an operand of another is repeated
+# with it: nested comparisons grow five-fold per level. An operand that a rewrite repeats is bounded: three nested
+# comparisons (the operand of the third has 270 nodes, the rewrite of the three 1,400 nodes, 5 kB of SQL) are within
+# it, four are not. What a rewrite adds is then at most five times the bound for each comparison, whatever is nested.
+_MAX_REPEATED_OPERAND = 400
 _COMPARISONS = (
     sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
     sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ,
@@ -45,6 +50,10 @@ _COMPARISONS = (
 
 class AffinityUnresolved(Exception):
     """An operand of a comparison with a trigger row has an affinity that is not known without running the query."""
+
+
+class ExpressionTooLarge(AffinityUnresolved):
+    """An operand that the rewrite of a comparison repeats has more than ``_MAX_REPEATED_OPERAND`` nodes."""
 
 
 class CarriedColumn(NamedTuple):
@@ -84,6 +93,13 @@ def exact_comparisons(expr: str, carried: Carried) -> str:
     if not walker.changed:
         return expr
     return print_expression(wrapper.this)
+
+
+def _repeated(*operands: sqlglot_exp.Expr) -> None:
+    """Raises ``ExpressionTooLarge`` if an operand that is about to be repeated is larger than the bound."""
+    for operand in operands:
+        if sum(1 for _ in operand.walk()) > _MAX_REPEATED_OPERAND:
+            raise ExpressionTooLarge(print_expression(operand))
 
 
 def _joined(connective: type, operands: List[sqlglot_exp.Expr]) -> sqlglot_exp.Expr:
@@ -196,6 +212,7 @@ class _Rewriter:
                 return sqlglot_exp.Literal.number(peeled.name)  # '5' is the number 5 under NUMERIC affinity
             if peeled.name.isascii() and peeled.name.isalpha():
                 return node.copy()  # a word is not a number: NUMERIC affinity leaves it as text
+        _repeated(node)
         x = self._sql(self._bare(node))
         return parse_expression(
             f"CASE WHEN typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN CAST({x} AS NUMERIC) ELSE {x} END"
@@ -209,6 +226,7 @@ class _Rewriter:
         digits = peeled.this if negative else peeled
         if isinstance(digits, sqlglot_exp.Literal) and not digits.is_string and self._plain_integer(digits.name):
             return sqlglot_exp.Literal.string(("-" if negative else "") + digits.name)  # the text of the integer 5 is '5'
+        _repeated(node)
         x = self._sql(self._bare(node))
         return parse_expression(f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END")
 
@@ -363,7 +381,7 @@ class _Rewriter:
         # over the comparison, ``CASE WHEN c THEN a ELSE x END = y`` as ``CASE WHEN c THEN a = y ELSE x = y END``,
         # whose ``x = y`` compares the operands the original compares and takes their collation by the same rules.
         collated = {self._collation(left)[0], self._collation(right)[0]} - {None, "BINARY"}  # else all are BINARY
-        if collated and isinstance(pair[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation
+        if collated and isinstance((pair.left, pair.right)[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation
             self.changed = True
             return self._distributed(node, pair)
         node.set("this", pair.left)
@@ -392,9 +410,11 @@ class _Rewriter:
         value of the first branch is read without an affinity, as the CASE it replaces was (a CAST has one, and the
         engine would convert the other operand to it). It is a number, for which no collation applies, or the text of
         one, which is compared by the collation of the operands as the original compares them."""
-        conversion = pair[pair.converted]
+        conversion = (pair.left, pair.right)[pair.converted]
         assert isinstance(conversion, sqlglot_exp.Case)  # what ``_numeric`` and ``_text`` build
         branch = conversion.args["ifs"][0]
+
+        _repeated((pair.left, pair.right)[1 - pair.converted])  # the operand that is not converted is in both branches
 
         def compare(value: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
             operands = [pair.left.copy(), pair.right.copy()]
@@ -420,6 +440,7 @@ class _Rewriter:
         ):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
         pairs = list(zip(left.expressions, right.expressions))
+        _repeated(*left.expressions, *right.expressions)  # each is repeated in the comparisons of the pairs
         kind = type(node)
         if kind in (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ):
             parts: List[sqlglot_exp.Expr] = [kind(this=a.copy(), expression=b.copy()) for a, b in pairs]
@@ -518,6 +539,7 @@ class _Rewriter:
         """``(a, b) IN ((1, 2), (3, 4))`` is ``(a, b) = (1, 2) OR (a, b) = (3, 4)``."""
         if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
             return
+        _repeated(node.this)  # it is repeated for each value
         equals: List[sqlglot_exp.Expr] = [sqlglot_exp.EQ(this=node.this.copy(), expression=value.copy()) for value in values]
         joined = _joined(sqlglot_exp.Or, equals)
         node.replace(sqlglot_exp.Paren(this=joined))
@@ -530,6 +552,7 @@ class _Rewriter:
         if not self._involves_row(operand, low, high):
             return
         # x BETWEEN a AND b is x >= a AND x <= b, each with its own comparison
+        _repeated(operand)
         lower = sqlglot_exp.GTE(this=operand.copy(), expression=low.copy())
         upper = sqlglot_exp.LTE(this=operand.copy(), expression=high.copy())
         before, self.changed = self.changed, False
@@ -547,6 +570,7 @@ class _Rewriter:
         if not self._involves_row(base, *conditions):
             return
         # CASE x WHEN v is CASE WHEN x = v: each with its own comparison
+        _repeated(base)
         branches = []
         for branch in node.args.get("ifs", []):
             equal = self._apply(sqlglot_exp.EQ(this=base.copy(), expression=branch.this.copy()))
