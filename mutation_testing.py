@@ -4008,8 +4008,8 @@ MUTANTS = (
     Mutant(
         name="sqlite-keyword-names-left-unquoted",
         source_path="matview/sql_frontend.py",
-        original='out.append(f"{quote}{text}{quote}" if quote and _keyword_is_a_name(toks, index, dialect) else text)',
-        replacement='out.append(f"{quote}{text}{quote}" if False and _keyword_is_a_name(toks, index, dialect) else text)',
+        original="        if quote and _keyword_is_a_name(toks, index, dialect):\n",
+        replacement="        if False and _keyword_is_a_name(toks, index, dialect):\n",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
     ),
     Mutant(
@@ -5053,6 +5053,163 @@ MUTANTS = (
         target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
     ),
     Mutant(
+        name="keyword-column-offset-without-number",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        replacement=(
+            '    SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-without-paren",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        replacement=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-without-parameter",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        replacement=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-without-placeholder",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,\n'
+            '})'
+        ),
+        replacement=(
+            '    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER,\n'
+            '})'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-ignores-the-limit",
+        source_path="matview/sql_frontend.py",
+        original='after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)',
+        replacement='after[0] in _CLAUSE_COUNT_STARTS',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-offset-is-always-a-clause",
+        source_path="matview/sql_frontend.py",
+        original='    return after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)\n',
+        replacement='    return True\n',
+        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-ignores-closed-parentheses",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '            depth += 1\n'
+            '        elif token_type == SQLGlotTokenType.L_PAREN:'
+        ),
+        replacement=(
+            '            pass\n'
+            '        elif token_type == SQLGlotTokenType.L_PAREN:'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-continues-out-of-parentheses",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '            if depth == 0:\n'
+            '                return False\n'
+            '            depth -= 1'
+        ),
+        replacement=(
+            '            if depth == 0:\n'
+            '                return True\n'
+            '            depth -= 1'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-never-leaves-a-parenthesis",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '                return False\n'
+            '            depth -= 1\n'
+        ),
+        replacement='                return False\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-passes-the-statement-end",
+        source_path="matview/sql_frontend.py",
+        original='elif depth == 0 and token_type == SQLGlotTokenType.SEMICOLON:',
+        replacement='elif depth == 0 and token_type == SQLGlotTokenType.R_BRACKET:',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-takes-a-limit-in-parentheses",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
+        ),
+        replacement=(
+            '        elif token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-takes-a-qualified-limit",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
+        ),
+        replacement=(
+            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return True\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-reads-before-the-text",
+        source_path="matview/sql_frontend.py",
+        original=(
+            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
+        ),
+        replacement=(
+            '        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:\n'
+            '            return tokens[at - 1].token_type != SQLGlotTokenType.DOT\n'
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
+        name="keyword-column-limit-search-skips-the-first-token",
+        source_path="matview/sql_frontend.py",
+        original='range(index - 1, -1, -1)',
+        replacement='range(index - 1, 0, -1)',
+        target_test="test_binding.WindowKeywordClauseTests.test_a_keyword_starts_its_clause_only_with_the_clause_shape",
+    ),
+    Mutant(
         name="keyword-column-keyword-guard-removed",
         source_path="matview/sql_frontend.py",
         original=(
@@ -5077,93 +5234,81 @@ MUTANTS = (
         target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
-        name="keyword-column-scanner-misses-the-window-clause",
+        name="keyword-column-postgres-name-only-after-as",
         source_path="matview/sql_frontend.py",
-        original=(
-            '                    SQLGlotTokenType.WINDOW,\n'
-            '                    SQLGlotTokenType.ORDER_BY,'
-        ),
-        replacement='                    SQLGlotTokenType.ORDER_BY,',
-        target_test="test_binding.WindowKeywordClauseTests.test_real_trailing_clauses_end_the_where",
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS,)\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
-        name="keyword-column-scanner-misses-the-offset-clause",
+        name="keyword-column-postgres-name-only-after-a-dot",
         source_path="matview/sql_frontend.py",
-        original=(
-            '                    SQLGlotTokenType.LIMIT,\n'
-            '                    SQLGlotTokenType.OFFSET,\n'
-            '                    SQLGlotTokenType.FETCH,\n'
-            '                ) and trail_tok_i'
-        ),
-        replacement=(
-            '                    SQLGlotTokenType.LIMIT,\n'
-            '                    SQLGlotTokenType.FETCH,\n'
-            '                ) and trail_tok_i'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_real_trailing_clauses_end_the_where",
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.DOT,)\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
-        name="keyword-column-scanner-misses-the-fetch-clause",
+        name="keyword-column-postgres-keyword-is-always-a-name",
         source_path="matview/sql_frontend.py",
-        original=(
-            '                    SQLGlotTokenType.OFFSET,\n'
-            '                    SQLGlotTokenType.FETCH,\n'
-            '                ) and trail_tok_i'
-        ),
-        replacement=(
-            '                    SQLGlotTokenType.OFFSET,\n'
-            '                ) and trail_tok_i'
-        ),
-        target_test="test_binding.WindowKeywordClauseTests.test_real_trailing_clauses_end_the_where",
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return True\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
-        name="keyword-column-keywords-without-window",
+        name="keyword-column-postgres-keyword-after-nothing",
         source_path="matview/sql_frontend.py",
-        original='frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH})',
-        replacement='frozenset({SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH})',
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
-        name="keyword-column-keywords-without-offset",
+        name="keyword-column-postgres-keyword-never-a-name",
         source_path="matview/sql_frontend.py",
-        original='frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH})',
-        replacement='frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.FETCH})',
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
-    ),
-    Mutant(
-        name="keyword-column-keywords-without-fetch",
-        source_path="matview/sql_frontend.py",
-        original='frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH})',
-        replacement='frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET})',
-        target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
+        original='        return index > 0 and tokens[index - 1].token_type in (SQLGlotTokenType.ALIAS, SQLGlotTokenType.DOT)\n',
+        replacement='        return False\n',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
         name="keyword-column-mysql-keyword-names-left-unquoted",
         source_path="matview/sql_frontend.py",
-        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`"}',
-        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\'}',
+        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
+        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.POSTGRES: \'"\'}',
         target_test="test_binding.WindowKeywordClauseTests.test_keyword_named_column_stays_in_its_clause",
     ),
     Mutant(
         name="keyword-column-sqlite-keyword-names-left-unquoted",
         source_path="matview/sql_frontend.py",
-        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`"}',
-        replacement='_KEYWORD_NAME_QUOTES = {Dialect.MYSQL: "`"}',
+        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
+        replacement='_KEYWORD_NAME_QUOTES = {Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_a_keyword_column_in_the_schema_is_read_unquoted",
     ),
     Mutant(
-        name="keyword-column-postgres-keyword-names-quoted",
+        name="keyword-column-postgres-keyword-names-left-unquoted",
         source_path="matview/sql_frontend.py",
-        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`"}',
-        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
+        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
+        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`"}',
         target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
     ),
     Mutant(
         name="keyword-column-mysql-keyword-names-quoted-as-sqlite",
         source_path="matview/sql_frontend.py",
-        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`"}',
-        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: \'"\'}',
+        original='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: "`", Dialect.POSTGRES: \'"\'}',
+        replacement='_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: \'"\', Dialect.MYSQL: \'"\', Dialect.POSTGRES: \'"\'}',
         target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
+    ),
+    Mutant(
+        name="keyword-column-postgres-name-keeps-its-case",
+        source_path="matview/sql_frontend.py",
+        original='text.lower() if dialect == Dialect.POSTGRES else text',
+        replacement='text',
+        target_test="test_binding.WindowKeywordClauseTests.test_names_are_quoted_for_the_engine_and_clauses_are_left_alone",
+    ),
+    Mutant(
+        name="keyword-column-every-name-is-lowered",
+        source_path="matview/sql_frontend.py",
+        original='text.lower() if dialect == Dialect.POSTGRES else text',
+        replacement='text.lower()',
+        target_test="test_binding.WindowKeywordClauseTests.test_keyword_named_column_stays_in_its_clause",
     ),
 )
 

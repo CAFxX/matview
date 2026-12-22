@@ -1158,8 +1158,8 @@ def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
 
 
 def _follows_limit(tokens: Sequence[Any], index: int) -> bool:
-    """Whether a LIMIT clause is open before ``tokens[index]``: found going back at the same parenthesis depth
-    before the SELECT (or statement) that holds the token. `LIMIT 1 OFFSET <count>` takes any expression as the
+    """Whether a LIMIT clause is open before ``tokens[index]``: found going back at the same parenthesis depth,
+    within the statement that holds the token (a LIMIT ends its SELECT, so nothing at that depth follows it). `LIMIT 1 OFFSET <count>` takes any expression as the
     count, so no token that follows decides; a column named `offset` cannot follow a LIMIT of its own SELECT."""
     depth = 0
     for at in range(index - 1, -1, -1):
@@ -1170,7 +1170,7 @@ def _follows_limit(tokens: Sequence[Any], index: int) -> bool:
             if depth == 0:
                 return False
             depth -= 1
-        elif depth == 0 and token_type in (SQLGlotTokenType.SELECT, SQLGlotTokenType.SEMICOLON):
+        elif depth == 0 and token_type == SQLGlotTokenType.SEMICOLON:
             return False
         elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:
             return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT
