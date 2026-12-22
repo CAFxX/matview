@@ -33,7 +33,12 @@ from typing import Callable, List, NamedTuple, Optional, Tuple
 from sqlglot import errors as sqlglot_errors, exp as sqlglot_exp
 
 from .sql_frontend import _sqlite_type_affinity
-from .sqlite_expression import UnfaithfulReading, parse_expression, print_expression, require_sqlite_grouping
+from .sqlite_expression import (
+    UnfaithfulReading,
+    parse_expression,
+    print_expression,
+    require_sqlite_grouping,
+)
 
 _NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
 _KNOWN = _NUMERIC | {"NONE", "BLOB", "TEXT"}
@@ -219,13 +224,27 @@ class _Rewriter:
         """Whether ``text`` is an integer as SQLite writes it, small enough for any engine to store exactly."""
         return text.lstrip("-").isascii() and text.lstrip("-").isdigit() and str(int(text)) == text and abs(int(text)) < 2**53
 
+    @staticmethod
+    def _in_place_of_core(node: sqlglot_exp.Expr, replacement: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``replacement`` where ``node`` has its core, inside the parentheses and the COLLATE around it: the explicit
+        collation of an operand decides the comparison, whatever the operand has become."""
+        wrapped = node.copy()
+        holder, core = None, wrapped
+        while isinstance(core, (sqlglot_exp.Paren, sqlglot_exp.Collate)):
+            holder, core = core, core.this
+        if holder is None:
+            return replacement
+        holder.set("this", replacement)
+        return wrapped
+
     def _numeric(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         peeled = self._peel(node)
         if self._is_number_or_null(peeled):
             return node.copy()  # a number or NULL is what NUMERIC affinity would make of it
         if isinstance(peeled, sqlglot_exp.Literal) and peeled.is_string:
             if self._plain_integer(peeled.name):
-                return sqlglot_exp.Literal.number(peeled.name)  # '5' is the number 5 under NUMERIC affinity
+                # '5' is the number 5 under NUMERIC affinity
+                return self._in_place_of_core(node, sqlglot_exp.Literal.number(peeled.name))
             if peeled.name.isascii() and peeled.name.isalpha():
                 return node.copy()  # a word is not a number: NUMERIC affinity leaves it as text
         _repeated(node)
@@ -241,7 +260,8 @@ class _Rewriter:
         negative = isinstance(peeled, sqlglot_exp.Neg) and peeled.this.name != "0"
         digits = peeled.this if negative else peeled
         if isinstance(digits, sqlglot_exp.Literal) and not digits.is_string and self._plain_integer(digits.name):
-            return sqlglot_exp.Literal.string(("-" if negative else "") + digits.name)  # the text of the integer 5 is '5'
+            # the text of the integer 5 is '5'
+            return self._in_place_of_core(node, sqlglot_exp.Literal.string(("-" if negative else "") + digits.name))
         _repeated(node)
         x = self._sql(self._bare(node))
         return parse_expression(f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END")
@@ -471,6 +491,7 @@ class _Rewriter:
             right.expressions
         ):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        self._require_collation_free(node)
         pairs = [(_element(a), _element(b)) for a, b in zip(left.expressions, right.expressions)]
         _repeated(*left.expressions, *right.expressions)  # each is repeated in the comparisons of the pairs
         kind = type(node)
@@ -519,7 +540,10 @@ class _Rewriter:
         values = node.args.get("expressions") or []
         if len(values) != 1 or not isinstance(values[0], sqlglot_exp.Values):
             return values
-        width = len(self._peel(node.this).expressions) if isinstance(self._peel(node.this), sqlglot_exp.Tuple) else 1
+        operand = self._peel(node.this)
+        elements = operand.expressions if isinstance(operand, sqlglot_exp.Tuple) else [operand]
+        self._require_not_real(node, elements)
+        width = len(elements)
         rows = values[0].expressions
         if any(not isinstance(row, sqlglot_exp.Tuple) or len(row.expressions) != width for row in rows):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
@@ -530,6 +554,20 @@ class _Rewriter:
         node.set("expressions", listed)
         self.changed = True
         return listed
+
+    @staticmethod
+    def _require_collation_free(node: sqlglot_exp.Expr) -> None:
+        """A comparison of rows is rewritten as the comparisons of its pairs, and a comparison with an explicit COLLATE
+        hands it to the expression around it (the engine's comparison of rows does not): refused where there is one."""
+        if any(True for _ in node.find_all(sqlglot_exp.Collate)):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+
+    def _require_not_real(self, node: sqlglot_exp.In, elements: List[sqlglot_exp.Expr]) -> None:
+        """A REAL operand is converted differently when it is compared with the rows of a VALUES (a list of row values is
+        one) than with a list or with ``=``: the text '9007199254740993' becomes the integer for the latter and the float
+        for the former (measured, test_sqlite_expression_fidelity.InListTests): not rewritten as a list of comparisons."""
+        if any(self._affinities(element)[0] == "REAL" for element in elements):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
 
     def _in(self, node: sqlglot_exp.In) -> None:
         values = self._listed(node)
@@ -593,6 +631,8 @@ class _Rewriter:
         """``(a, b) IN ((1, 2), (3, 4))`` is ``(a, b) = (1, 2) OR (a, b) = (3, 4)``."""
         if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
             return
+        self._require_not_real(node, self._peel(node.this).expressions)
+        self._require_collation_free(node)
         _repeated(node.this)  # it is repeated for each value
         equals: List[sqlglot_exp.Expr] = [sqlglot_exp.EQ(this=node.this.copy(), expression=value.copy()) for value in values]
         joined = _joined(sqlglot_exp.Or, equals)
@@ -607,6 +647,9 @@ class _Rewriter:
             return
         # x BETWEEN a AND b is x >= a AND x <= b, each with its own comparison
         _repeated(operand)
+        # the AND of two comparisons has the explicit COLLATE of a bound for the expression around it, a BETWEEN has not
+        self._require_collation_free(low)
+        self._require_collation_free(high)
         lower = sqlglot_exp.GTE(this=operand.copy(), expression=low.copy())
         upper = sqlglot_exp.LTE(this=operand.copy(), expression=high.copy())
         before, self.changed = self.changed, False

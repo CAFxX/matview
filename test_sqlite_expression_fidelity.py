@@ -298,27 +298,31 @@ class RowOracle:
     """An expression over a trigger row (``NEW.g``: the value of the TEXT column ``g``, without its affinity) against
     the same expression over the table itself: the engine, evaluating the original expression, is the oracle."""
 
-    COLUMNS = (("g", "TEXT", "BINARY"), ("i", "INTEGER", "BINARY"), ("nc", "TEXT", "NOCASE"), ("x", "", "BINARY"))
-    VALUES = (None, 0, 1, 5, "5", "05", "a", "A", "", 5.5, "1e1", " 5", -1)
+    COLUMNS = (("g", "TEXT", "BINARY"), ("i", "INTEGER", "BINARY"), ("nc", "TEXT", "NOCASE"), ("x", "", "BINARY"), ("rt", "TEXT", "RTRIM"))
+    VALUES = (None, 0, 1, 5, "5", "05", "a", "A", "", 5.5, "1e1", " 5", -1, "5 ")
 
     def __init__(self) -> None:
         self.conn = sqlite3.connect(":memory:")
         columns = ", ".join(f"{name} {kind} COLLATE {collation}" for name, kind, collation in self.COLUMNS)
         self.conn.execute(f"CREATE TABLE t (id INTEGER PRIMARY KEY, {columns})")
         rng = random.Random(3)
-        rows = [(n + 1, a, b, rng.choice(self.VALUES), rng.choice(self.VALUES)) for n, (a, b) in enumerate(itertools.product(self.VALUES, repeat=2))]
-        self.conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?)", rows)
+        rows = [
+            (n + 1, a, b, *(rng.choice(self.VALUES) for _ in self.COLUMNS[2:]))
+            for n, (a, b) in enumerate(itertools.product(self.VALUES, repeat=2))
+        ]
+        self.conn.executemany(f"INSERT INTO t VALUES (?{', ?' * len(self.COLUMNS)})", rows)
         # the original reads the columns of the table; the maintenance reads a trigger row, whose values have no affinity
         self.original = "(SELECT * FROM t)"
         self.trigger_row = "(SELECT id, " + ", ".join(f"+{name} AS {name}" for name, _, _ in self.COLUMNS) + " FROM t)"
 
-    @staticmethod
-    def carried(column: Any) -> Optional[CarriedColumn]:
-        kinds = {"g": "TEXT", "i": "INTEGER", "nc": "TEXT", "x": "BLOB"}
-        collations = {"nc": "NOCASE"}
-        if column.table.upper() != "NEW" or column.name.lower() not in kinds:
+    KINDS = {"g": "TEXT", "i": "INTEGER", "nc": "TEXT", "x": "BLOB", "rt": "TEXT"}
+
+    @classmethod
+    def carried(cls, column: Any) -> Optional[CarriedColumn]:
+        collations = {"nc": "NOCASE", "rt": "RTRIM"}
+        if column.table.upper() != "NEW" or column.name.lower() not in cls.KINDS:
             return None
-        return CarriedColumn(kinds[column.name.lower()], "NONE", collations.get(column.name.lower(), "BINARY"))
+        return CarriedColumn(cls.KINDS[column.name.lower()], "NONE", collations.get(column.name.lower(), "BINARY"))
 
     def values(self, source: str, expression: str) -> List[str]:
         query = f"SELECT id, ({expression}), typeof({expression}) FROM {source} AS NEW ORDER BY id"
@@ -339,6 +343,15 @@ class RowOracle:
             return "same"
         row = next(i for i, (w, f) in enumerate(zip(wanted, found)) if w != f)
         return f"{expression}  ->  {rewritten}: {wanted[row]} instead of {found[row]}"
+
+
+class NumericOracle(RowOracle):
+    """``RowOracle`` over REAL and NUMERIC columns, and numbers that only some conversions keep (above 2**53, text that
+    converts to an integer under one affinity and to a float under another)."""
+
+    COLUMNS = (("r", "REAL", "BINARY"), ("n", "NUMERIC", "BINARY"), ("g", "TEXT", "BINARY"), ("x", "", "BINARY"))
+    KINDS = {"r": "REAL", "n": "NUMERIC", "g": "TEXT", "x": "BLOB"}
+    VALUES = (None, 0, 5, "5", 5.5, "5.0", 9007199254740992.0, 9007199254740993, "9007199254740993", "9007199254740992", "1e3", "0x10", -0.0)
 
 
 class TruthTestTests(unittest.TestCase):
@@ -431,6 +444,183 @@ class InListTests(unittest.TestCase):
                     with self.subTest(expression=expression):
                         self.assertEqual(oracle.judge(expression), "same")
 
+    def test_a_real_operand_compared_with_a_values_or_a_row_list_is_exact_or_refused(self) -> None:
+        """The engine converts the text of a number above 2**53 to the integer for ``r = '9007199254740993'`` and for a
+        list, and to the float for the rows of a VALUES (which is what a list of row values is): the others are rewritten,
+        a REAL operand is refused there."""
+        oracle = NumericOracle()
+        operands = ("NEW.r", "NEW.n", "NEW.g", "NEW.x", "(NEW.r, 5)", "(NEW.n, 5)", "(NEW.g, NEW.r)", "(NEW.x, NEW.n)")
+        different, outcomes = [], {}
+        for operand in operands:
+            width = 2 if operand.startswith("(") else 1
+            for negation in ("", "NOT "):
+                for number in ("'9007199254740993'", "9007199254740993", "'9007199254740992'", "5", "'5'", "'1e3'", "-0.0", "'0x10'"):
+                    row = f"({number}, {number})" if width == 2 else number
+                    for values in (f"(VALUES ({number}))" if width == 1 else f"(VALUES {row})", f"({row})", f"({row}, {row})", f"(VALUES {row}, {row})"):
+                        expression = f"{operand} {negation}IN {values}"
+                        outcome = oracle.judge(expression)
+                        outcomes.setdefault(outcome if outcome in ("same", "refused", "invalid") else "different", []).append(expression)
+                        if outcome not in ("same", "refused", "invalid"):
+                            different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(len(outcomes["same"]), 200)
+        # what is refused involves a REAL operand and a VALUES or a row value, and nothing else
+        for expression in outcomes["refused"]:
+            self.assertIn("NEW.r", expression.split(" IN ")[0])
+
+
+class CastTests(unittest.TestCase):
+    """The parser reads the type of a CAST as SQLite does (any run of names, quoted names, a size in parentheses; the value
+    is any expression, comparisons and bit operators included) and the rewrite writes it back as it was."""
+
+    TYPES = (
+        "TEXT", "INTEGER", '"select"', '"INT"', '"my type"', "UNSIGNED BIG INT", "VARCHAR(10)", "DECIMAL(10, 5)", '"VARCHAR"(10)',
+        "DOUBLE PRECISION", "NATIVE CHARACTER(70)", "[blob]", "`REAL`", "x y z", "BLOB", "NUMERIC",
+    )
+    VALUES = (
+        "NEW.g", "NEW.i", "1.5", "1 = 1", "NEW.i = 1", "NEW.i & 1 = 1", "NEW.i IN (1, 2)", "NEW.i BETWEEN 1 AND 5", "(NEW.i)",
+        "NEW.g || 'x'", "NEW.i IS NOT NULL", "NEW.g LIKE '5%'", "NOT NEW.i", "NEW.i + 1 < 3", "(NEW.i, 1) = (1, 1)", "CASE WHEN NEW.i = 1 THEN 1 END",
+    )
+
+    def test_a_cast_of_any_type_and_value_is_read_and_written_back_as_the_engine_reads_it(self) -> None:
+        oracle = RowOracle()
+        compared = collections.Counter()
+        for kind in self.TYPES:
+            for value in self.VALUES:
+                for other in ("NEW.i", "NEW.g", "NEW.nc"):
+                    expression = f"CAST({value} AS {kind}) = {other}"
+                    outcome = oracle.judge(expression)
+                    compared["invalid" if outcome == "invalid" else "judged"] += 1
+                    if outcome not in ("same", "invalid"):  # nothing in the grid is ambiguous or unresolved
+                        self.fail(f"{expression}: {outcome}")
+        self.assertGreater(compared["judged"], 400)  # most of the grid is valid SQL
+
+
+class RewrittenGroupingTests(unittest.TestCase):
+    """The rewrite copies an operand into a new operator (a CASE base into ``base = value``, the operand of a BETWEEN into
+    ``>=`` and ``<=``): printed as the tree says, ``CASE NOT x WHEN FALSE`` became ``NOT x = FALSE``, which SQLite groups
+    as ``NOT (x = FALSE)``. The text of every rewrite is printed with the parentheses the grouping of SQLite needs."""
+
+    LOOSE = (
+        "NOT NEW.rt", "NOT NEW.i", "NEW.g = NEW.i", "NEW.i IS NEW.g", "NEW.g < NEW.i", "NEW.i AND NEW.g", "NEW.i OR NEW.g",
+        "NEW.g IS NOT NEW.i", "NEW.i NOT IN (1, 2)", "NEW.g IS NULL", "NEW.i LIKE '5'", "NEW.g <> NEW.nc", "NEW.i != 5",
+        "NEW.i BETWEEN 1 AND 5", "NEW.g || NEW.i", "NEW.i + NEW.g", "NEW.i & NEW.g", "-NEW.i", "NEW.nc COLLATE NOCASE",
+        "NEW.i ISNULL", "NEW.g NOTNULL", "NEW.i IS NOT DISTINCT FROM NEW.g",
+    )
+    VALUES = ("FALSE", "1", "'1'", "NEW.i", "NEW.g", "NEW.nc", "NULL", "5.0")
+
+    def test_a_loose_operand_copied_into_a_new_operator_keeps_its_grouping(self) -> None:
+        oracle = RowOracle()
+        different, judged = [], 0
+        for operand in self.LOOSE:
+            forms = [f"CASE {operand} WHEN {value} THEN 1 ELSE 0 END" for value in self.VALUES]
+            forms += [f"CASE {value} WHEN {operand} THEN 1 ELSE 0 END" for value in self.VALUES]
+            forms += [f"{operand} BETWEEN {value} AND {value}" for value in self.VALUES]
+            forms += [f"{operand} NOT BETWEEN {value} AND 9" for value in self.VALUES]
+            forms += [f"{operand} IN ({value}, 1)" for value in self.VALUES]
+            forms += [f"({operand}, 1) = ({value}, 1)" for value in self.VALUES]
+            forms += [f"({operand}, 1) < ({value}, 2)" for value in self.VALUES]
+            # a rewritten operand that is inside another rewritten comparison is printed, and parsed again, in between
+            forms += [f"NEW.rt = CASE {operand} WHEN {value} THEN 1 WHEN NEW.rt THEN 1e3 END" for value in self.VALUES]
+            forms += [f"NEW.g = iif({operand} BETWEEN {value} AND 9, NEW.nc, 1)" for value in self.VALUES]
+            for form in forms:
+                outcome = oracle.judge(form)
+                judged += outcome != "invalid"
+                if outcome not in ("same", "refused", "invalid"):
+                    different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(judged, 800)
+
+
+class RowCollationTests(unittest.TestCase):
+    """The comparison of two rows is a value with no collation; the comparisons of the pairs it is rewritten as would have
+    the explicit COLLATE of an operand (the engine hands it to the expression around), so a COLLATE inside a row is
+    refused where a column of the row is rewritten, and exact where it is not."""
+
+    ROWS = (
+        "(NEW.i, NEW.g COLLATE NOCASE) <> (1, 'A')", "(NEW.i, (NEW.g) COLLATE NOCASE) <> ('5', NEW.nc COLLATE RTRIM)",
+        "(NEW.g COLLATE NOCASE, NEW.i) = ('A', 5)", "(NEW.i, NEW.g) < (5, NEW.nc COLLATE NOCASE)",
+        "(NEW.i, 1) IN ((5, 1), (1, 1 COLLATE NOCASE))", "(NEW.g COLLATE NOCASE, NEW.i) NOT IN (('a', 5))",
+        "(1, 2 COLLATE NOCASE) = (1, 2)", "(NEW.i, NEW.x) IS (5, NEW.x COLLATE RTRIM)",
+    )
+    AROUND = (
+        "NEW.g <= printf('%s', {r})", "printf('%s|%s', NEW.i, {r}) >= NEW.g", "NEW.nc < ({r} || '')", "NEW.g BETWEEN 'a' AND printf('%s', {r})",
+        "CASE WHEN {r} THEN NEW.g ELSE NEW.nc END = 'A'", "coalesce({r}, NEW.g) = 'a'", "NEW.x = iif({r}, NEW.g, NEW.nc)",
+    )
+
+    def test_a_collate_in_a_row_does_not_reach_the_expression_around_it(self) -> None:
+        oracle = RowOracle()
+        different, refused, same = [], 0, 0
+        for row in self.ROWS:
+            for around in self.AROUND:
+                outcome = oracle.judge(around.format(r=row))
+                if outcome == "refused":
+                    refused += 1
+                elif outcome == "same":
+                    same += 1
+                elif outcome != "invalid":
+                    different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(refused, 20)
+        self.assertGreater(same, 0)
+
+
+class ExplicitCollationTests(unittest.TestCase):
+    """The explicit COLLATE of an operand decides the comparison, whether or not the rewrite replaces the operand: the
+    integer literal in ``rt = 5 COLLATE NOCASE`` becomes the text '5', and keeps the collation (RTRIM of ``rt`` would
+    have made '5 ' equal to it)."""
+
+    OPERATORS = ("=", "<", "IS NOT", "IS NOT DISTINCT FROM")
+    LITERALS = ("5", "-5", "'5'", "5.0", "'5 '", "NULL")
+    WRAPS = ("{x} COLLATE {c}", "({x} COLLATE {c})", "CAST({x} AS TEXT) COLLATE {c}")
+
+    def test_a_literal_the_rewrite_converts_keeps_its_collate(self) -> None:
+        oracle = RowOracle()
+        different, judged = [], 0
+        for column in ("NEW.rt", "NEW.nc", "NEW.g", "NEW.i"):
+            for operator in self.OPERATORS:
+                for literal in self.LITERALS:
+                    for wrap in self.WRAPS:
+                        for collation in ("NOCASE", "RTRIM", "BINARY"):
+                            operand = wrap.format(x=literal, c=collation)
+                            for expression in (f"{column} {operator} {operand}", f"{operand} {operator} {column}"):
+                                outcome = oracle.judge(expression)
+                                judged += outcome != "invalid"
+                                if outcome not in ("same", "refused", "invalid"):
+                                    different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(judged, 1000)
+
+
+class BetweenCollationTests(unittest.TestCase):
+    """``x BETWEEN lo AND hi`` is one value for the expression around it, with the collation of ``x`` only; rewritten as the
+    ``AND`` of two comparisons it would have the explicit COLLATE of a bound as well, which decides the comparison of the
+    value of ``iif`` or ``coalesce`` over it."""
+
+    BETWEENS = (
+        "NEW.x {n}BETWEEN ((NEW.rt) COLLATE RTRIM) AND 5", "NEW.x {n}BETWEEN 1 AND (NEW.rt COLLATE NOCASE)",
+        "(NEW.x COLLATE NOCASE) {n}BETWEEN NEW.rt AND NEW.g", "NEW.i {n}BETWEEN 1 AND '5' COLLATE RTRIM",
+        "NEW.g {n}BETWEEN NEW.nc AND NEW.rt COLLATE BINARY", "NEW.i {n}BETWEEN NEW.x AND (NEW.nc COLLATE RTRIM)",
+    )
+    AROUND = (
+        "iif({b}, NEW.rt, NEW.g) {n2}BETWEEN '5' AND NEW.x", "iif({b}, NEW.rt, NEW.nc) = 'A '", "coalesce({b}, NEW.rt) < NEW.nc",
+        "iif({b}, NEW.rt, NEW.g) IN ('5', NEW.nc)", "printf('%s', NEW.rt) = iif({b}, NEW.rt, NEW.nc)", "({b}) = NEW.rt",
+    )
+
+    def test_a_collate_of_a_bound_does_not_reach_the_expression_around_the_between(self) -> None:
+        oracle = RowOracle()
+        different, refused = [], 0
+        for between in self.BETWEENS:
+            for negation in ("", "NOT "):
+                for around in self.AROUND:
+                    for n2 in ("", "NOT "):
+                        outcome = oracle.judge(around.format(b=between.format(n=negation), n2=n2))
+                        refused += outcome == "refused"
+                        if outcome not in ("same", "refused", "invalid"):
+                            different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(refused, 0)
+
 
 class OperatorMixTests(unittest.TestCase):
     """Operators written without parentheses are grouped by SQLite, not by sqlglot (``a = x BETWEEN 0 AND 9`` is
@@ -474,6 +664,45 @@ class OperatorMixTests(unittest.TestCase):
         # the guard refuses the mixes that sqlglot groups otherwise and no others of consequence: most are kept
         self.assertGreater(outcomes["same"], 6 * outcomes["refused"])
         self.assertGreater(outcomes["same"], 2500)
+
+    def test_chains_of_three_operators_are_evaluated_as_the_original_is_or_refused(self) -> None:
+        """The guard reads the tree of sqlglot, which adds parentheses of its own where it groups otherwise than the text
+        does: three operators in a row, each with an operand of its own, include the groupings that a pair cannot show
+        (``a = x NOT BETWEEN l AND h IS 1``)."""
+        rng = random.Random("three-operators")
+        oracle = RowOracle()
+        left = ("NEW.g", "NEW.i", "NEW.nc", "NEW.x")
+        operands = ("NEW.x", "NEW.i", "NEW.g", "'5'", "5", "NULL")
+        different, outcomes = [], collections.Counter()
+        for _ in range(4000):
+            tails = [rng.choice(self.tails(rng.choice(operands))) for _ in range(3)]
+            outcome = oracle.judge(f"{rng.choice(left)} {' '.join(tails)}")
+            outcomes[outcome if outcome in ("same", "refused", "invalid") else "different"] += 1
+            if outcome not in ("same", "refused", "invalid"):
+                different.append(outcome)
+        self.assertEqual(different[:5], [])
+        self.assertGreater(outcomes["same"], 3 * outcomes["refused"])
+
+    def test_the_bounds_of_a_between_may_hold_the_operators_of_the_engine(self) -> None:
+        """SQLite reads ``x BETWEEN a IS b AND c`` with ``a IS b`` as the low bound; sqlglot reads ``IS`` there as a name:
+        a tree that has no operator for it, which the table cannot place (refused, not rewritten)."""
+        oracle = RowOracle()
+        different, refused, same = [], 0, 0
+        for negation in ("", "NOT "):
+            for low in self.tails("NEW.i"):
+                for high in ("AND NEW.g", "AND NEW.i + 1"):
+                    for left in ("NEW.g", "NEW.i", "NEW.x"):
+                        outcome = oracle.judge(f"{left} {negation}BETWEEN NEW.x {low} {high}")
+                        sign = oracle.judge(f"{left} {negation}BETWEEN NEW.x IS -1 {high}")
+                        if sign not in ("same", "refused", "invalid"):
+                            different.append(sign)
+                        refused += outcome == "refused"
+                        same += outcome == "same"
+                        if outcome not in ("same", "refused", "invalid"):
+                            different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(refused, 100)
+        self.assertGreater(same, 100)
 
 
 if __name__ == "__main__":

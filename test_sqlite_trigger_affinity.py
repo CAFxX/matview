@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from matview import Dialect, MaterializedViewManager
 from matview.engines import UnsupportedMaterializedViewError
 from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, ExpressionTooLarge, exact_comparisons
+from matview.sqlite_expression import parse_expression
 
 SCHEMA = """
 CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, gx, v INTEGER);
@@ -617,6 +618,38 @@ class RewriteSizeTests(unittest.TestCase):
         self.assertLess(len(sizes), 6, "four nested comparisons are not")
         self.assertLess(max(sizes), 20_000)
 
+    # (comparison, the operand it repeats, a column to start from, how to make the operand larger): each place where the rewrite
+    # copies an operand has the bound (one test per place, because the bound is checked at each).
+    REPEATED = {
+        "text conversion": ("NEW.g = ({x})", "({x})", "NEW.i", "+ 1"),
+        "numeric conversion": ("NEW.i = ({x})", "({x})", "NEW.g", "|| 'a'"),
+        "BETWEEN": ("({x}) BETWEEN NEW.i AND 9", "({x})", "NEW.g", "|| 'a'"),
+        "CASE": ("CASE ({x}) WHEN NEW.i THEN 1 END", "({x})", "NEW.g", "|| 'a'"),
+        "row IN": ("(({x}), NEW.i) IN ((1, 2))", "(({x}), NEW.i)", "NEW.g", "|| 'a'"),
+        # no conversion is needed: only the copying of the pairs is bounded (the conversions of the others have their own bound)
+        "row comparison": ("(({x}), 1) < (5, 2)", "({x})", "NEW.g", "|| 'a'"),
+    }
+
+    def test_an_operand_the_rewrite_repeats_may_have_the_bound_nodes_and_not_one_more_in_every_place_it_is_repeated(self) -> None:
+        def nodes(sql: str) -> int:
+            return sum(1 for _ in parse_expression(sql).walk())
+
+        for place, (comparison, repeated, start, grow) in self.REPEATED.items():
+            for size, outcome in ((400, "accepted"), (401, "refused")):
+                # each growth adds an operator and an operand; a parenthesis adds the odd node
+                step = nodes(repeated.format(x=f"{start} {grow}")) - nodes(repeated.format(x=start))
+                steps, odd = divmod(size - nodes(repeated.format(x=start)), step)
+                operand = start + f" {grow}" * steps
+                operand = "(" * odd + operand + ")" * odd
+                self.assertEqual(nodes(repeated.format(x=operand)), size, place)
+                with self.subTest(place=place, size=size):
+                    try:
+                        exact_comparisons(comparison.format(x=operand), self.carried)
+                    except ExpressionTooLarge:
+                        self.assertEqual(outcome, "refused")
+                    else:
+                        self.assertEqual(outcome, "accepted")
+
     def test_many_comparisons_side_by_side_are_not_nested_ones(self) -> None:
         wide = " AND ".join(f"NEW.g = {n}" for n in range(300))
         branches = " ".join(f"WHEN {n} THEN {n}" for n in range(300))
@@ -661,6 +694,29 @@ class RewriteSizeTests(unittest.TestCase):
         for row in LEAK_ROWS:
             conn.execute("INSERT INTO t (nc, rt, i, g, k) VALUES (?, ?, ?, ?, ?)", row)
             self.assertEqual(rows(conn, "mv"), rows(conn, "lv"))
+        conn.close()
+
+
+class InnerJoinAffinityTests(unittest.TestCase):
+    """The trigger row of an inner join is compared as the column it stands for (STRICT ``INTEGER`` against ``ANY`` holding
+    the text '1'): formerly the delta inlined it without an affinity and the view held no row (TODO.md, closed here)."""
+
+    def test_an_integer_row_joins_the_any_column_that_holds_its_text(self) -> None:
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT;"
+            "CREATE TABLE b(id INTEGER PRIMARY KEY, k ANY, g TEXT) STRICT; INSERT INTO b VALUES (1, '1', 'x');"
+        )
+        select = "SELECT b.g, COUNT(a.x) AS n FROM a JOIN b ON a.k = b.k GROUP BY b.g"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+                view_sql=f"CREATE VIEW mv AS {select}"
+            )
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        for statement in ("INSERT INTO a VALUES (1, 1, 5)", "INSERT INTO a VALUES (2, 2, 6)", "UPDATE a SET k = 1 WHERE id = 2", "DELETE FROM a WHERE id = 1"):
+            conn.execute(statement)
+            self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), statement)
         conn.close()
 
 
