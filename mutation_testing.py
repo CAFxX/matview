@@ -5692,8 +5692,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-tier2-probe-on-conditions-are-not-rewritten-for-the-row-of-a-group-probe',
         source_path='matview/maintenance/tier2.py',
-        original='                row_indexes=() if record_prefix in ("__mv_new_rows", "__mv_old_rows") else (target_idx,),\n',
-        replacement='',
+        original='            row_indexes = () if record_prefix in ("__mv_new_rows", "__mv_old_rows") else (target_idx,)\n',
+        replacement='            row_indexes = ()\n',
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
     ),
     Mutant(
@@ -5713,9 +5713,30 @@ MUTANTS = (
     Mutant(
         name='sqlite-tier2-probe-with-an-unresolvable-on-condition-is-refused-not-unscoped',
         source_path='matview/maintenance/tier2.py',
-        original='                        except UnsupportedMaterializedViewError:\n                            return None  # the groups are then not scoped: all are recomputed, as the live view is\n',
-        replacement='                        except ZeroDivisionError:\n                            return None\n',
+        original='        except UnsupportedMaterializedViewError:\n            return None\n\n    def _tier2_build_inner_from_sql(',
+        replacement='        except ZeroDivisionError:\n            return None\n\n    def _tier2_build_inner_from_sql(',
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-group-key-is-not-rewritten-for-the-row-of-a-group-probe',
+        source_path='matview/maintenance/tier2.py',
+        original='                if remapped_g is not None:\n                    remapped_g = self._tier2_probe_sql(remapped_g, alias_by_idx, row_indexes)\n',
+        replacement='',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_comparison_in_a_group_key_the_group_probe_evaluates_on_the_trigger_row',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-group-key-is-not-rewritten-for-the-row-of-an-update-probe',
+        source_path='matview/maintenance/tier2.py',
+        original='        if remapped_g is not None:\n            remapped_g = self._tier2_probe_sql(remapped_g, alias_by_idx, (target_idx,))\n',
+        replacement='',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_comparison_in_a_group_key_the_group_probe_evaluates_on_the_trigger_row',
+    ),
+    Mutant(
+        name='sqlite-tier2-direct-group-key-of-the-trigger-row-is-not-rewritten',
+        source_path='matview/maintenance/tier2.py',
+        original='                if rewritten is not None and self.dialect == Dialect.SQLITE and record_prefix.upper() in ("OLD", "NEW"):\n',
+        replacement='                if False:\n',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_comparison_in_a_group_key_the_group_probe_evaluates_on_the_trigger_row',
     ),
     Mutant(
         name='sqlite-trigger-between-only-counts-its-own-rewrite-when-nothing-was-rewritten-before',

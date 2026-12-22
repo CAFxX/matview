@@ -323,6 +323,23 @@ class ComparisonTests(unittest.TestCase):
             "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND lower(t.gt COLLATE NOCASE) = u.w GROUP BY t.gt",
         ])
 
+    def test_a_comparison_in_a_group_key_the_group_probe_evaluates_on_the_trigger_row(self) -> None:
+        """The group key is evaluated on the derived table of the trigger row too, to find the group the changed row
+        is in: ``t.gt = 5`` there must be true for a TEXT ``gt`` holding '5' (found by the generated differential,
+        round 4: the group of the new row was not recomputed; on master too)."""
+        self.run_all([
+            "SELECT CASE WHEN t.gt = 5 THEN u.k ELSE t.id END AS k, COUNT(*) AS n FROM t LEFT JOIN u ON t.id = u.k"
+            " GROUP BY CASE WHEN t.gt = 5 THEN u.k ELSE t.id END",
+            "SELECT CASE WHEN t.gt IN (5) THEN u.k ELSE t.id END AS k, COUNT(*) AS n FROM t LEFT JOIN u ON t.id = u.k"
+            " GROUP BY CASE WHEN t.gt IN (5) THEN u.k ELSE t.id END",
+            "SELECT CASE WHEN u.w = 5 THEN t.id ELSE u.id END AS k, COUNT(*) AS n FROM t JOIN u ON t.gi = u.k"
+            " GROUP BY CASE WHEN u.w = 5 THEN t.id ELSE u.id END",
+            "SELECT (t.gt = 5) AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k GROUP BY (t.gt = 5)",
+            # a key of two columns is found by the probe, not compared with the row directly
+            "SELECT CASE WHEN t.gt = 5 THEN u.k ELSE t.id END AS k, u.w AS j, COUNT(*) AS n FROM t LEFT JOIN u ON t.id = u.k"
+            " GROUP BY CASE WHEN t.gt = 5 THEN u.k ELSE t.id END, u.w",
+        ])
+
     def test_a_row_value_compared_with_a_subquery_stays_equal_to_the_live_view(self) -> None:
         self.run_all([
             "SELECT id FROM t WHERE (gt, gi) = (SELECT w, k FROM u LIMIT 1)",
