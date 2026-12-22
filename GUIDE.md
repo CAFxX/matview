@@ -1634,10 +1634,19 @@ Requirements and behaviour:
   conversion the engine would not make, such as `INTEGER` against `TEXT`, reads the
   column behind a unary plus, which no index serves, and keeps the collation the
   original compared by), and a stored
-  aggregate keeps none under `HAVING COUNT(*) > '1'`. A comparison whose
-  operand's affinity only the engine knows is refused with a remedy when the
-  maintenance cannot read the carried operand as the original does (a row value
-  `(a, b) = (1, 2)` over a trigger row, for example).
+  aggregate keeps none under `HAVING COUNT(*) > '1'`. The rewrite changes only the
+  comparisons: every other part of the expression (a `CAST` to any type name, any
+  function) is printed as the user wrote it, and a collation is never named with a
+  `COLLATE` of the rewrite's own, which would be seen by the expression around
+  the comparison. Row values (`(a, b) = (1, 2)`, `IN`, `BETWEEN`, `CASE`) are
+  compared element by element, as SQLite does. A comparison is refused with a
+  remedy when the maintenance cannot read the carried operand as the original does:
+  an operand whose affinity only the engine knows (a subquery, a row value
+  compared with a subquery), an explicit `COLLATE` inside an expression, or an
+  operand of more than 400 syntax nodes that the conversion would repeat
+  (comparisons nested more than three deep: move the inner expression into a
+  generated column or a subquery column). A join condition the group probe cannot
+  rewrite leaves the probe unscoped, so every group is recomputed.
   A compound `SELECT` whose arms are columns of different affinities has no
   affinity in SQLite 3.44 and later, and a filter on it is answered by the plan (a
   filter pushed into the arms compares by each arm's affinity); the materialized
