@@ -486,6 +486,38 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
+_STATEMENT_ONLY_NODES = (
+    sqlglot_exp.Command,
+    sqlglot_exp.Transaction,
+    sqlglot_exp.Commit,
+    sqlglot_exp.Rollback,
+    sqlglot_exp.Set,
+    sqlglot_exp.Analyze,
+)
+
+
+def _parse_as_select_expr(sql: str, sg_d: str) -> Optional[sqlglot_exp.Expr]:
+    """Re-parse a standalone SQL expression fragment in ``SELECT`` item position.
+
+    Returns the single expression node only when ``SELECT <sql>`` parses as a
+    plain one-expression ``SELECT`` with no clauses and no ``Command`` fallback.
+    """
+    try:
+        wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if len(wrapped_stmts) == 1 and isinstance(wrapped_stmts[0], sqlglot_exp.Select):
+        wrapped = wrapped_stmts[0]
+        non_empty_args = {k for k, v in wrapped.args.items() if v is not None}
+        if (
+            non_empty_args == {"expressions"}
+            and len(wrapped.expressions) == 1
+            and wrapped.find(sqlglot_exp.Command) is None
+        ):
+            return wrapped.expressions[0]
+    return None
+
+
 def parse_sql_ast(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -496,8 +528,11 @@ def parse_sql_ast(
 
     Expression fragments that begin with a statement keyword (for example
     ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
-    ``Command`` at statement level) are re-parsed in expression position via
-    ``SELECT <sql>`` before checking for unparsed ``Command`` nodes.
+    ``Command`` at statement level, or MySQL's unreserved ``start`` column,
+    which sqlglot parses as a ``Transaction`` statement or raises a
+    ``ParseError`` in ``start + 1`` / ``start > 10``) are re-parsed in
+    expression position via ``SELECT <sql>`` before checking for unparsed
+    ``Command`` nodes.
 
     Unless ``allow_command=True`` (used only when scanning schema DDL for
     ``CREATE TABLE`` / ``CREATE INDEX`` statements while skipping unrelated DDL
@@ -505,26 +540,24 @@ def parse_sql_ast(
     ``sqlglot.exp.Command`` fallback with ``UnsupportedMaterializedViewError``.
     """
     sg_d = _sqlglot_dialect(dialect)
-    ast = sqlglot.parse_one(sql, read=sg_d)
+    try:
+        ast = sqlglot.parse_one(sql, read=sg_d)
+    except sqlglot.errors.ParseError:
+        if not allow_command:
+            expr = _parse_as_select_expr(sql, sg_d)
+            if expr is not None:
+                return expr
+        raise
     if not allow_command:
-        if isinstance(ast, sqlglot_exp.Command):
+        if isinstance(ast, _STATEMENT_ONLY_NODES):
             # A fragment that is one bare word is a column reference, even when
-            # the word also starts a statement (SQLite's unreserved ``fetch``).
+            # the word also starts a statement (SQLite's unreserved ``fetch``,
+            # MySQL/MariaDB's ``start``, PostgreSQL's ``set``/``end``).
             if sql.strip().isidentifier():
                 return sqlglot_exp.column(sql.strip())
-            try:
-                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
-            except sqlglot.errors.SqlglotError:
-                wrapped_stmts = []
-            if len(wrapped_stmts) == 1 and isinstance(wrapped_stmts[0], sqlglot_exp.Select):
-                wrapped = wrapped_stmts[0]
-                non_empty_args = {k for k, v in wrapped.args.items() if v is not None}
-                if (
-                    non_empty_args == {"expressions"}
-                    and len(wrapped.expressions) == 1
-                    and wrapped.find(sqlglot_exp.Command) is None
-                ):
-                    return wrapped.expressions[0]
+            expr = _parse_as_select_expr(sql, sg_d)
+            if expr is not None:
+                return expr
         cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)
         if cmd is not None:
             raise UnsupportedMaterializedViewError(
