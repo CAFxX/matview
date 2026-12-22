@@ -5652,7 +5652,7 @@ MUTANTS = (
         source_path='matview/sqlite_trigger_affinity.py',
         original='        while isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Pos)) or (\n            isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast)\n        ):\n            node = node.this\n',
         replacement='        while isinstance(node, sqlglot_exp.Paren):\n            node = node.this\n',
-        target_test='test_sqlite_trigger_affinity.RewriteTests.test_the_collation_of_the_original_comparison_is_named_on_the_converted_operand',
+        target_test='test_sqlite_trigger_affinity.CollationTests.test_the_collation_of_a_column_is_seen_through_a_unary_plus_and_a_cast',
     ),
     Mutant(
         name='sqlite-trigger-collation-an-explicit-collate-inside-an-expression-is-guessed',

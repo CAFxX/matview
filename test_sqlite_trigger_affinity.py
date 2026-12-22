@@ -398,6 +398,18 @@ class CollationTests(unittest.TestCase):
             if (a, b) != ("'ABC'", "'abc '")
         ])
 
+    def test_the_collation_of_a_column_is_seen_through_a_unary_plus_and_a_cast(self) -> None:
+        """SQLite takes the collation of the column an operand is behind a unary plus, a CAST and parentheses, on
+        either side of the comparison."""
+        self.run_all([
+            f"SELECT id FROM t WHERE {a} {op} {b}"
+            for a, b in (
+                ("+nc", "i"), ("i", "+nc"), ("CAST(nc AS TEXT)", "i"), ("i", "CAST(nc AS TEXT)"),
+                ("CAST(+(nc) AS TEXT)", "i"), ("rt", "+i"), ("+rt", "i"),
+            )
+            for op in ("=", "<", "IS NOT")
+        ])
+
     def test_a_boolean_element_of_a_row_value_is_the_number_it_stands_for(self) -> None:
         """TRUE and FALSE are the numbers 1 and 0: rewritten element by element, ``d IS NOT TRUE`` would be the boolean
         test (false for every non-zero d) instead of the ``d IS NOT 1`` that the row value compares (found by the
