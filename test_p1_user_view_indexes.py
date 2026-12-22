@@ -58,7 +58,7 @@ class TestUserIndexInputForms(unittest.TestCase):
                 ddl = [d for d in plan.index_ddls if "ix_s" in d]
                 self.assertEqual(len(ddl), 1, plan.index_ddls)
                 self.assertIn("UNIQUE INDEX", ddl[0])
-                self.assertIn("(s DESC, g)", ddl[0])
+                self.assertIn("(s DESC, g)" if dialect != "sqlite" else "((+s) DESC, g)", ddl[0])  # SQLite: the reader reads s as +s
 
     def test_indexes_argument_forms_agree(self) -> None:
         # str shorthand, column sequence, and dict spec all describe the same index.
@@ -121,7 +121,7 @@ class TestUserIndexesOnLiveSQLite(unittest.TestCase):
         self.assertEqual(idx["__matview_ix_g"], "CREATE UNIQUE INDEX __matview_ix_g ON __matview_store_mv (g)")
         self.assertEqual(
             idx["__matview_ix_s"],
-            "CREATE INDEX __matview_ix_s ON __matview_store_mv (s DESC) WHERE s > 0",
+            "CREATE INDEX __matview_ix_s ON __matview_store_mv ((+s) DESC) WHERE s > 0",  # the key as the reader reads s
         )
         conn.executemany("INSERT INTO t VALUES (?, ?, ?)", [(1, "a", 5), (2, "a", 7), (3, "b", -1)])
         conn.commit()
