@@ -4907,8 +4907,8 @@ MUTANTS = (
     Mutant(
         name="pg-transition-table-collision-ignores-query-ast-tables",
         source_path="matview/dialects/pg_statement.py",
-        original="                for tbl in parsed.find_all(sqlglot_exp.Table):\n                    if tbl.name:\n                        taken.add(tbl.name.lower())",
-        replacement="                for tbl in parsed.find_all(sqlglot_exp.Table):\n                    if False and tbl.name:\n                        taken.add(tbl.name.lower())",
+        original="            for tbl in parse_sql_ast(sql, Dialect.POSTGRES).find_all(sqlglot_exp.Table):\n                if tbl.name:\n                    taken.add(tbl.name.lower())",
+        replacement="            for tbl in parse_sql_ast(sql, Dialect.POSTGRES).find_all(sqlglot_exp.Table):\n                if False and tbl.name:\n                    taken.add(tbl.name.lower())",
         target_test="test_binding.TransitionTableCollisionTests.test_pg_transition_table_names_avoid_user_relation_collisions",
     ),
 )
