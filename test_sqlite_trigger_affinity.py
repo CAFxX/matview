@@ -395,6 +395,96 @@ class CollationTests(unittest.TestCase):
         ])
 
 
+LEAK_SCHEMA = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM, i INTEGER, g TEXT, k INTEGER);
+"""
+# nc, rt, i, g, k: the two spellings of a word under NOCASE, a trailing blank under RTRIM, a number that is an integer
+# in one row and text in another, and NULLs. Where g is compared by the enclosing expression, 'abc' and 'ABC' differ
+# under BINARY and not under NOCASE.
+LEAK_ROWS = [
+    ("a", "a ", "a", "abc", 1),
+    ("a", "A", "A", "ABC", 0),
+    ("A", "a", "a", "abc", None),
+    ("5", "5 ", 5, "ABC", 1),
+    ("abc", "abc", "ABC", "Abc  ", 0),
+    (None, None, None, None, None),
+]
+# Comparisons that are rewritten (the trigger row has not the affinity of the column) and whose collation the engine
+# chose by the rules of the original: it is NOCASE or RTRIM for the comparison, and the comparison is a value that has
+# no collation for the expression around it.
+LEAK_COMPARISONS = (
+    "nc = i", "i = nc", "rt = i", "nc <> i", "nc < i", "nc IS i", "nc BETWEEN i AND i", "nc IN (i)", "nc = i + 0",
+    "i + 0 = rt", "CASE nc WHEN i THEN 1 ELSE 0 END", "(nc = i)", "NOT nc = i",
+)
+# Positions where the collation of an operand shows: grouping keys, DISTINCT, comparisons, IN, NULLIF.
+LEAK_POSITIONS = (
+    "SELECT CASE WHEN {c} THEN g ELSE 'x' END AS c, COUNT(*) AS n FROM t GROUP BY 1",
+    "SELECT id FROM t WHERE iif({c}, g, 'x') = 'ABC'",
+    "SELECT DISTINCT iif({c}, g, 'x') AS c FROM t",
+    "SELECT id, NULLIF(iif({c}, g, 'x'), 'ABC') AS c FROM t",
+    "SELECT id FROM t WHERE iif({c}, 1, 0) = k",
+    "SELECT id FROM t WHERE ({c}) = (g = 'ABC')",
+    "SELECT id FROM t WHERE iif({c}, g, 'x') IN ('ABC', 'Abc')",
+    "SELECT g, COUNT(*) AS n FROM t WHERE iif({c}, g, 'x') = 'abc' GROUP BY g",
+)
+
+
+class LeakCase(Case):
+    """Like ``Case``, over ``LEAK_SCHEMA``."""
+
+    def __init__(self, test: unittest.TestCase, select: str) -> None:
+        self.test = test
+        self.select = select
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.conn.executescript(LEAK_SCHEMA)
+        self.manager = MaterializedViewManager(self.conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+
+    def run(self) -> None:
+        conn = self.conn
+        self.check("registration")
+        for n, row in enumerate(LEAK_ROWS, 1):
+            conn.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", (n, *row))
+            self.check(f"insert {n}")
+        for n in range(1, 7):
+            conn.execute("UPDATE t SET nc = ?, rt = ?, i = ?, g = ?, k = ? WHERE id = ?", (*LEAK_ROWS[(n * 4) % 6], n))
+            self.check(f"update {n}")
+        conn.execute("DELETE FROM t WHERE id % 2 = 0")
+        self.check("delete")
+        conn.close()
+
+
+class CollationLeakTests(unittest.TestCase):
+    """A comparison is a number: the collation its operands were compared by is not the collation of the expression it
+    stands in. A rewrite that names a collation with COLLATE would hand it to that expression
+    (``sqlite3ExprCollSeq`` takes the collation of the first COLLATE in an operand, a function argument or a CASE branch,
+    however deep)."""
+
+    def test_the_collation_of_a_rewritten_comparison_stays_in_the_comparison(self) -> None:
+        for position in LEAK_POSITIONS:
+            for comparison in LEAK_COMPARISONS:
+                select = position.format(c=comparison)
+                with self.subTest(select=select):
+                    LeakCase(self, select).run()
+
+    def test_the_original_view_does_see_a_collation_that_the_user_wrote(self) -> None:
+        """The oracle's own behaviour, so that this test class cannot pass because nothing leaks anywhere: an explicit
+        COLLATE does reach the enclosing expression in the original, and the rewrite keeps exactly that."""
+        for select in (
+            "SELECT id FROM t WHERE iif(nc COLLATE NOCASE = i, g, 'x') = 'ABC'",
+            "SELECT id FROM t WHERE iif(g = nc COLLATE NOCASE, g, 'x') = 'ABC'",
+            "SELECT id FROM t WHERE iif(nc = i COLLATE RTRIM, g, 'x') = 'ABC'",
+            "SELECT id FROM t WHERE iif(i COLLATE RTRIM = nc COLLATE NOCASE, g, 'x') = 'ABC'",
+            "SELECT id FROM t WHERE iif(i COLLATE NOCASE = nc COLLATE RTRIM, g, 'x') = 'abc'",
+            "SELECT id FROM t WHERE iif(nc COLLATE RTRIM = i COLLATE NOCASE, g, 'x') = 'ABC'",
+        ):
+            with self.subTest(select=select):
+                LeakCase(self, select).run()
+
+
 class WriteCostTests(unittest.TestCase):
     """The rewrite must not turn an index lookup of the maintenance into a scan: the VM steps of one write may not grow
     with the number of rows (a unary plus on an indexed column disables its index)."""
@@ -580,7 +670,10 @@ class RewriteTests(unittest.TestCase):
         for rewritten in ("u.k = NEW.id", "u.w = NEW.id", "u.k = NEW.gt", "NEW.gt = 5"):
             self.assertNotEqual(exact_comparisons(rewritten, carried), rewritten)
 
-    def test_the_collation_of_the_original_comparison_is_named_on_the_converted_operand(self) -> None:
+    def test_the_rewrite_names_no_collation_of_its_own(self) -> None:
+        """The collation of the original comparison is not spelled with a COLLATE of the rewrite's own: it would be
+        seen by the expression around the comparison, which the original comparison's collation is not (that is
+        ``CollationLeakTests`` on the engine). What the user wrote stays as it was written."""
         collations = {"nc": "NOCASE", "rt": "RTRIM"}
 
         def carried(column: Any) -> Optional[CarriedColumn]:
@@ -588,20 +681,20 @@ class RewriteTests(unittest.TestCase):
                 return None
             return CarriedColumn("TEXT" if column.name in collations or column.name == "bn" else "INTEGER", "NONE", collations.get(column.name, "BINARY"))
 
-        # the left operand's column decides: NOCASE for nc against an INTEGER, BINARY for i against a NOCASE column
-        self.assertIn('COLLATE "NOCASE"', exact_comparisons("NEW.nc = NEW.i", carried))
-        self.assertIn('COLLATE "BINARY"', exact_comparisons("NEW.i = NEW.nc", carried))
-        # an explicit COLLATE decides, the left one before the right one
-        self.assertIn('COLLATE "RTRIM"', exact_comparisons("NEW.i = NEW.nc COLLATE RTRIM", carried))
-        self.assertIn('COLLATE "BINARY"', exact_comparisons("NEW.nc COLLATE BINARY = NEW.i COLLATE RTRIM", carried))
-        # seen through parentheses, a unary plus and a CAST
-        self.assertIn('COLLATE "NOCASE"', exact_comparisons("(+CAST(NEW.nc AS TEXT)) = NEW.i", carried))
-        # nothing to say when every collation is BINARY, and none of a comparison that is not rewritten
-        self.assertNotIn("COLLATE", exact_comparisons("NEW.bn = NEW.i", carried))
-        self.assertNotIn("COLLATE", exact_comparisons("NEW.nc = 'x'", carried))
-        # an operand that is not a column has none: the other one's decides
-        self.assertIn('COLLATE "NOCASE"', exact_comparisons("lower(NEW.i) = NEW.nc", carried))
-        self.assertNotIn("COLLATE", exact_comparisons("NEW.nc IN (NEW.i, 'a')", carried))  # the operand keeps its own
+        for implicit in ("NEW.nc = NEW.i", "NEW.i = NEW.nc", "NEW.bn = NEW.i", "NEW.nc = 'x'", "lower(NEW.i) = NEW.nc", "NEW.nc IN (NEW.i, 'a')"):
+            with self.subTest(implicit=implicit):
+                self.assertNotIn("COLLATE", exact_comparisons(implicit, carried))
+        for explicit in ("NEW.i = NEW.nc COLLATE RTRIM", "NEW.nc COLLATE BINARY = NEW.i COLLATE RTRIM", "(+CAST(NEW.nc COLLATE RTRIM AS TEXT)) = NEW.i"):
+            with self.subTest(explicit=explicit):
+                self.assertIn("COLLATE", exact_comparisons(explicit, carried))
+    def test_what_the_rewrite_cannot_resolve_is_refused(self) -> None:
+        collations = {"nc": "NOCASE", "rt": "RTRIM"}
+
+        def carried(column: Any) -> Optional[CarriedColumn]:
+            if column.table != "NEW":
+                return None
+            return CarriedColumn("TEXT" if column.name in collations or column.name == "bn" else "INTEGER", "NONE", collations.get(column.name, "BINARY"))
+
         # an explicit COLLATE inside an expression is not resolved
         with self.assertRaises(AffinityUnresolved):
             exact_comparisons("lower(NEW.nc COLLATE BINARY) = NEW.i", carried)

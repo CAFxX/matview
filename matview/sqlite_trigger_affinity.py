@@ -19,7 +19,10 @@ operand, by spelling the two conversions of the rules as expressions:
   ``CASE WHEN typeof(x) IN ('integer', 'real') THEN CAST(x AS TEXT) ELSE x END``.
 
 Both operands are then read without affinity (a column or a CAST in the comparison is read behind unary plus), so the
-engine converts nothing of its own. An operand whose affinity is not known without running the query (a subquery) is
+engine converts nothing of its own. A column keeps its collation behind a unary plus and a CASE has none, so where a
+collation other than BINARY decides the original comparison the conversion is distributed over the comparison
+(``CASE WHEN c THEN a = y ELSE x = y END``), which compares the column by the engine's own rules; a COLLATE of the
+rewrite's own would be seen by every expression around the comparison, which the original comparison is not. An operand whose affinity is not known without running the query (a subquery) is
 refused: the caller reports it.
 """
 
@@ -53,6 +56,15 @@ class CarriedColumn(NamedTuple):
     original: str
     actual: str
     collation: Optional[str] = "BINARY"
+
+
+class Converted(NamedTuple):
+    """The operands of a comparison once the conversions of the rules are spelled out: ``converted`` is the position
+    (0 or 1) of the operand that is a ``CASE`` of a conversion, the other is read without an affinity."""
+
+    left: sqlglot_exp.Expr
+    right: sqlglot_exp.Expr
+    converted: int
 
 
 Carried = Callable[[sqlglot_exp.Column], Optional[CarriedColumn]]
@@ -148,24 +160,6 @@ class _Rewriter:
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
         return None, False
 
-    def _winning_collation(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr) -> str:
-        """The collation the engine compares ``left`` with ``right`` by (``sqlite3BinaryCompareCollSeq``): an explicit
-        COLLATE, the left operand's before the right's, else the collation of the left operand's column, else the
-        right's, else BINARY."""
-        left_name, left_explicit = self._collation(left)
-        right_name, right_explicit = self._collation(right)
-        if left_explicit:
-            return left_name or "BINARY"
-        if right_explicit:
-            return right_name or "BINARY"
-        return left_name or right_name or "BINARY"
-
-    @staticmethod
-    def _collated(node: sqlglot_exp.Expr, collation: str) -> sqlglot_exp.Expr:
-        return sqlglot_exp.Collate(
-            this=sqlglot_exp.Paren(this=node), expression=sqlglot_exp.Identifier(this=collation, quoted=True)
-        )
-
     # -- the conversions ---------------------------------------------------------------------------
 
     @staticmethod
@@ -218,19 +212,21 @@ class _Rewriter:
         x = self._sql(self._bare(node))
         return parse_expression(f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END")
 
-    def _converted(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, left_aff: str, right_aff: str) -> Optional[tuple]:
+    def _converted(
+        self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, left_aff: str, right_aff: str
+    ) -> Optional[Converted]:
         """The two operands of a comparison of operands with these affinities, converted as the rules say, or None
         when the rules convert nothing."""
         left_numeric, right_numeric = left_aff in _NUMERIC, right_aff in _NUMERIC
         if left_numeric and not right_numeric:
-            return self._bare(left), self._numeric(right)
+            return Converted(self._bare(left), self._numeric(right), 1)
         if right_numeric and not left_numeric:
-            return self._numeric(left), self._bare(right)
+            return Converted(self._numeric(left), self._bare(right), 0)
         if not left_numeric and not right_numeric:
             if left_aff == "TEXT" and right_aff == "NONE":
-                return self._bare(left), self._text(right)
+                return Converted(self._bare(left), self._text(right), 1)
             if right_aff == "TEXT" and left_aff == "NONE":
-                return self._text(left), self._bare(right)
+                return Converted(self._text(left), self._bare(right), 0)
         return None
 
     def _replace(self, operand: sqlglot_exp.Expr, carried: sqlglot_exp.Expr) -> None:
@@ -317,18 +313,25 @@ class _Rewriter:
         elif isinstance(node, sqlglot_exp.Case):
             self._case(node)
         else:
-            self._comparison(node)
+            self._apply(node)
+
+    def _apply(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``node``, a comparison, rewritten: in place, or replaced by what ``_comparison`` returns in its place (the
+        result is returned, ``node`` itself where it is unchanged)."""
+        rewritten = self._comparison(node)
+        if rewritten is not node and node.parent is not None:
+            node.replace(rewritten)
+        return rewritten
 
     def _involves_row(self, *nodes: sqlglot_exp.Expr) -> bool:
         return any(self._is_carried(n) for n in nodes if n is not None)
 
-    def _comparison(self, node: sqlglot_exp.Expr) -> None:
+    def _comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         left, right = node.this, node.expression
         if isinstance(self._peel(left), sqlglot_exp.Tuple) or isinstance(self._peel(right), sqlglot_exp.Tuple):
-            self._row_comparison(node)
-            return
+            return self._row_comparison(node)
         if not self._involves_row(left, right):
-            return
+            return node
         try:
             pairs = (self._affinities(left), self._affinities(right))
         except AffinityUnresolved:
@@ -338,34 +341,80 @@ class _Rewriter:
                 operand = node.args[side]
                 if self._is_carried(operand):
                     self._replace(operand, operand)
-            return
+            return node
         if self._converts_alike(left, right, pairs):
-            return  # the engine's own conversions are the original's
+            return node  # the engine's own conversions are the original's
+        if self._collation(left)[1] and self._collation(right)[1]:
+            # the left COLLATE decides the comparison and is the collation it hands to the expression around it: the
+            # right one does nothing, and would be found first in the rewritten comparison if that is a CASE on it
+            right = self._without_collate(right)
         pair = self._converted(left, right, self.affinity(left), self.affinity(right))
         if pair is None and self._affinity_free(left, right):
-            return
+            return node
         if pair is None:
-            pair = (self._bare(left), self._bare(right))
-        # The operands are now a CASE or a column read behind a unary plus: only the collation of a column and of a
-        # COLLATE survives that, so the one the engine chose for the original comparison is named, on the operand that
-        # was converted (the other one may be an indexed column that a COLLATE would stop the engine from using).
-        operands = list(pair)
-        if {self._collation(left)[0], self._collation(right)[0]} - {None, "BINARY"}:  # else every collation is BINARY
-            converted = [isinstance(n, (sqlglot_exp.Case, sqlglot_exp.Pos)) for n in pair]
-            index = 0 if converted[0] and not converted[1] else 1
-            operands[index] = self._collated(operands[index], self._winning_collation(left, right))
-        node.set("this", operands[0])
-        node.set("expression", operands[1])
+            node.set("this", self._bare(left))
+            node.set("expression", self._bare(right))
+            self.changed = True
+            return node
+        # Both operands are now a CASE or a column read behind a unary plus, which keeps the collation of the column
+        # (and of a COLLATE) and loses it for a CASE. The one the engine chose for the original comparison is not
+        # named with a COLLATE of this rewrite's own: an explicit COLLATE is seen by every expression around the
+        # comparison (sqlite3ExprCollSeq), which the original comparison is not. The conversion is instead distributed
+        # over the comparison, ``CASE WHEN c THEN a ELSE x END = y`` as ``CASE WHEN c THEN a = y ELSE x = y END``,
+        # whose ``x = y`` compares the operands the original compares and takes their collation by the same rules.
+        collated = {self._collation(left)[0], self._collation(right)[0]} - {None, "BINARY"}  # else all are BINARY
+        if collated and isinstance(pair[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation
+            self.changed = True
+            return self._distributed(node, pair)
+        node.set("this", pair.left)
+        node.set("expression", pair.right)
         self.changed = True
+        return node
 
-    def _row_comparison(self, node: sqlglot_exp.Expr) -> None:
+    @staticmethod
+    def _without_collate(operand: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """A copy of ``operand`` without the COLLATE that ``_collation`` sees in it (behind parentheses, a unary plus
+        and a CAST)."""
+        copy = operand.copy()
+        node = copy
+        while isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Pos, sqlglot_exp.Cast)) and not isinstance(node, sqlglot_exp.TryCast):
+            node = node.this
+        if not isinstance(node, sqlglot_exp.Collate):
+            return copy
+        if node is copy:
+            return node.this
+        node.replace(node.this)
+        return copy
+
+    @staticmethod
+    def _distributed(node: sqlglot_exp.Expr, pair: Converted) -> sqlglot_exp.Expr:
+        """``node`` over the operands ``pair``, with the comparison inside the branches of the conversion. The converted
+        value of the first branch is read without an affinity, as the CASE it replaces was (a CAST has one, and the
+        engine would convert the other operand to it). It is a number, for which no collation applies, or the text of
+        one, which is compared by the collation of the operands as the original compares them."""
+        conversion = pair[pair.converted]
+        assert isinstance(conversion, sqlglot_exp.Case)  # what ``_numeric`` and ``_text`` build
+        branch = conversion.args["ifs"][0]
+
+        def compare(value: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            operands = [pair.left.copy(), pair.right.copy()]
+            operands[pair.converted] = value.copy()
+            return type(node)(this=operands[0], expression=operands[1])
+
+        converted_value = sqlglot_exp.Pos(this=sqlglot_exp.Paren(this=branch.args["true"]))
+        return sqlglot_exp.Case(
+            ifs=[sqlglot_exp.If(this=branch.this.copy(), true=compare(converted_value))],
+            default=compare(conversion.args["default"]),
+        )
+
+    def _row_comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         """A comparison of row values ``(a, b) < (c, d)`` is the comparison of their elements in turn, each as the
         scalar comparison it is (SQLite applies the affinity and the collation of each pair): rewritten as that, so
         that each pair is converted as the original converts it. A row value that is not compared with another of
         the same size (a subquery) is not resolved."""
         left, right = self._peel(node.this), self._peel(node.expression)
         if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
-            return
+            return node
         if not (isinstance(left, sqlglot_exp.Tuple) and isinstance(right, sqlglot_exp.Tuple)) or len(left.expressions) != len(
             right.expressions
         ):
@@ -398,10 +447,12 @@ class _Rewriter:
                     )
         else:
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
-        node.replace(sqlglot_exp.Paren(this=joined))
+        assert joined is not None
+        result = sqlglot_exp.Paren(this=joined)  # so that each part has a parent to be replaced in
         self.changed = True
         for part in parts:
-            self._comparison(part)
+            self._apply(part)
+        return result
 
     def _affinity_free(self, *nodes: sqlglot_exp.Expr) -> bool:
         """Whether every operand is read without an affinity already (a trigger row, an expression)."""
@@ -438,7 +489,7 @@ class _Rewriter:
         for value in values:
             pair = self._converted(left, value, left_aff, "NONE")
             if pair is not None:
-                converted.append(pair[1])
+                converted.append(pair.right)
                 changed = True
             else:
                 converted.append(self._bare(value))
@@ -472,7 +523,7 @@ class _Rewriter:
         node.replace(sqlglot_exp.Paren(this=joined))
         self.changed = True
         for equal in equals:
-            self._comparison(equal)
+            self._apply(equal)
 
     def _between(self, node: sqlglot_exp.Between) -> None:
         operand, low, high = node.this, node.args["low"], node.args["high"]
@@ -482,8 +533,8 @@ class _Rewriter:
         lower = sqlglot_exp.GTE(this=operand.copy(), expression=low.copy())
         upper = sqlglot_exp.LTE(this=operand.copy(), expression=high.copy())
         before, self.changed = self.changed, False
-        self._comparison(lower)
-        self._comparison(upper)
+        lower = self._apply(lower)
+        upper = self._apply(upper)
         rewritten, self.changed = self.changed, before or self.changed
         if rewritten:
             node.replace(sqlglot_exp.Paren(this=sqlglot_exp.And(this=lower, expression=upper)))
@@ -498,8 +549,7 @@ class _Rewriter:
         # CASE x WHEN v is CASE WHEN x = v: each with its own comparison
         branches = []
         for branch in node.args.get("ifs", []):
-            equal = sqlglot_exp.EQ(this=base.copy(), expression=branch.this.copy())
-            self._comparison(equal)
+            equal = self._apply(sqlglot_exp.EQ(this=base.copy(), expression=branch.this.copy()))
             branches.append(sqlglot_exp.If(this=equal, true=branch.args["true"].copy()))
         node.set("this", None)
         node.set("ifs", branches)
