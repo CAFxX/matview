@@ -1655,6 +1655,63 @@ class TransitionTableCollisionTests(unittest.TestCase):
                         finally:
                             conn.close()
 
+    @unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set")
+    def test_native_pg_renamed_transition_tables_on_the_delta_path(self) -> None:
+        # An inlinable CTE named __mv_new_rows forces the renamed transition
+        # tables while the view is still maintained by statement-level deltas
+        # (not a full refresh), so the signed-rows SQL must read the renamed
+        # tables too; reading the default names fails with UndefinedTable.
+        from matview_sync import MaterializedViewManager
+
+        (h,) = _native("postgres")
+        tag = uuid.uuid4().hex[:8]
+        conn = h.connect()
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
+            cur.execute(f"CREATE SCHEMA h2203d_{tag}")
+            cur.execute(f"SET search_path TO h2203d_{tag}")
+            conn.autocommit = False
+            cur.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT)")
+            cur.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)")
+            conn.commit()
+            select_sql = (
+                "WITH __mv_new_rows AS (SELECT * FROM t) "
+                "SELECT k, SUM(v) AS s, COUNT(*) AS c FROM __mv_new_rows GROUP BY k"
+            )
+            mgr = MaterializedViewManager(conn)
+            mgr.register_view(f"CREATE VIEW mv_d AS {select_sql}")
+            cur.execute(f"CREATE VIEW live_d AS {select_sql}")
+            conn.commit()
+
+            def _check(step: str) -> None:
+                c = conn.cursor()
+                c.execute("SELECT k, s, c FROM mv_d ORDER BY k")
+                mv_rows, mv_types = c.fetchall(), [d[1] for d in c.description]
+                c.execute("SELECT k, s, c FROM live_d ORDER BY k")
+                live_rows, live_types = c.fetchall(), [d[1] for d in c.description]
+                self.assertEqual(mv_types, live_types, step)
+                self.assertEqual(mv_rows, live_rows, step)
+
+            _check("initial")
+            for step, sql in (
+                ("insert", "INSERT INTO t VALUES (3, 1, 5), (4, 3, 7)"),
+                ("update_value", "UPDATE t SET v = v + 1 WHERE k = 1"),
+                ("update_key", "UPDATE t SET k = 2 WHERE id = 4"),
+                ("delete", "DELETE FROM t WHERE id = 2"),
+            ):
+                cur.execute(sql)
+                conn.commit()
+                _check(step)
+            cur.execute("INSERT INTO t VALUES (9, 9, 9)")
+            conn.rollback()
+            _check("rollback")
+        finally:
+            conn.rollback()
+            conn.autocommit = True
+            conn.cursor().execute(f"DROP SCHEMA IF EXISTS h2203d_{tag} CASCADE")
+            conn.close()
+
 
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:

@@ -230,24 +230,24 @@ class PgStatementMaintenanceMixin(MixinHost):
         would shadow it and corrupt or fail refreshes. Views without such a
         name keep the canonical ``PG_NEW_TABLE`` / ``PG_OLD_TABLE`` names.
         """
+        from sqlglot import exp as sqlglot_exp
+
+        from ..engines import Dialect
+        from ..sql_frontend import parse_sql_ast
+
         taken: Set[str] = {t.lower() for t in self.view.referenced_tables}
-        for _schema, name, _kind in getattr(self.view, "engine_tables", ()) or ():
+        for _schema, name, _kind in self.view.engine_tables:
             taken.add(name.lower())
         for name in self.schemas:
             taken.add(name.lower())
+        # Fail closed: a definition that does not parse raises here instead of
+        # silently omitting its relation and CTE names from ``taken``.
         for sql in (self.view.original_select_sql, self.view.raw_select_sql):
             if not sql:
                 continue
-            try:
-                import sqlglot
-                from sqlglot import exp as sqlglot_exp
-
-                parsed = sqlglot.parse_one(sql, read="postgres")
-                for tbl in parsed.find_all(sqlglot_exp.Table):
-                    if tbl.name:
-                        taken.add(tbl.name.lower())
-            except Exception:
-                pass
+            for tbl in parse_sql_ast(sql, Dialect.POSTGRES).find_all(sqlglot_exp.Table):
+                if tbl.name:
+                    taken.add(tbl.name.lower())
         if PG_NEW_TABLE not in taken and PG_OLD_TABLE not in taken:
             return PG_NEW_TABLE, PG_OLD_TABLE
         idx = 1

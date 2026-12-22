@@ -486,6 +486,7 @@ Crafted identifier, keyword, quoting and schema cases (focus 6), each reproduced
 - [ ] **H22-03 (remaining non-P0 parts) Misleading errors for user tables prefixed `__mv_` or `__matview_`** (PostgreSQL transition-table shadowing P0 divergence fixed in [TODO-DONE.md](TODO-DONE.md)):
   - A single-table view over a user table named `__mv_x`, `__mv_new_rows` or `__matview_x` is refused on all three engines with "does not reference any known base tables" because catalog introspection skips `__mv_*` / `__matview_*`; a SQLite join with a grouped `SUM` over one is refused for float accumulation over a STRICT `INTEGER` column.
   - Expected: user tables are recognised by the engine's dependencies rather than excluded by name prefix, or refused with a message naming the reserved prefixes and the rename remedy.
+  - Cleanup: `matview/maintenance/join.py` (`_build_join_from_clause`) and `matview/maintenance/tier2.py` branch on `record_prefix in ("__mv_new_rows", "__mv_old_rows")`, but every caller passes `NEW`/`OLD`, so those branches are dead (and would miss renamed `__mv_new_rows_N` names); delete them. The renamed names on the multi-source staging path (`_pg_transition_table_names` in the staging `INSERT`) have no native test: every colliding multi-source shape tried falls back to full refresh.
 
 ### P1
 
