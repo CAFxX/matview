@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import string
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -494,7 +495,13 @@ def starts_with_statement_keyword(sql: str, dialect: Dialect) -> bool:
     after an upgrade: sqlglot reads such a fragment as a statement (``cache.k`` is ``CACHE TABLE``,
     ``copy IS NULL`` is ``COPY``, MySQL's ``start + 1`` is ``START TRANSACTION``) or raises.
     """
-    sg_d = _sqlglot_dialect(dialect)
+    return _first_token_starts_statement(sql, _sqlglot_dialect(dialect))
+
+
+@functools.lru_cache(maxsize=4096)
+def _first_token_starts_statement(sql: str, sg_d: str) -> bool:
+    """`starts_with_statement_keyword` for one sqlglot dialect name; cached, because the same fragments are
+    read over and over while one view is planned (the cache holds at most 4096 fragments)."""
     sg_dialect = sqlglot.Dialect.get_or_raise(sg_d)
     try:
         tokens = sg_dialect.tokenize(sql)

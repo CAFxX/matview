@@ -1795,6 +1795,24 @@ class StatementKeywordFragmentTests(unittest.TestCase):
                 self.assertTrue(starts_with_statement_keyword(sql, Dialect.MYSQL), sql)
         self.assertFalse(starts_with_statement_keyword("'unterminated", Dialect.MYSQL))
 
+    def test_only_statement_keyword_fragments_are_read_twice_and_only_when_a_command_is_refused(self) -> None:
+        import sqlglot
+        from sqlglot import exp as sg_exp
+        from matview.sql_frontend import parse_sql_ast
+
+        for sql in ("a + 1", "x IS NULL", "UPPER(s)", "start_date + 1"):
+            with self.subTest(sql=sql), mock.patch.object(sqlglot, "parse", wraps=sqlglot.parse) as reread:
+                parse_sql_ast(sql, dialect=Dialect.MYSQL)
+                reread.assert_not_called()
+        # Scanning schema DDL keeps what sqlglot cannot parse as a Command; an expression never does.
+        try:
+            node = parse_sql_ast("CREATE COLLATION c (provider = icu)", dialect=Dialect.POSTGRES, allow_command=True)
+        except UnsupportedMaterializedViewError as exc:
+            self.fail(f"schema scans keep an unparsed Command: {exc}")
+        self.assertIsInstance(node, sg_exp.Command)
+        with self.assertRaises(UnsupportedMaterializedViewError):
+            parse_sql_ast("CREATE COLLATION c (provider = icu)", dialect=Dialect.POSTGRES)
+
     def test_a_statement_keyword_and_a_word_is_a_statement_not_an_aliased_column(self) -> None:
         import sqlglot.errors
         from sqlglot import exp as sg_exp
@@ -1844,6 +1862,7 @@ class StatementKeywordFragmentTests(unittest.TestCase):
         operand = DialectBaseMixin._operand
         self.assertEqual(operand(cast(Any, host), "replace(a, 'x', 'y') + 1"), "(replace(a, 'x', 'y') + 1)")
         self.assertEqual(operand(cast(Any, host), "replace(a, 'x', 'y')"), "replace(a, 'x', 'y')")
+        self.assertEqual(operand(cast(Any, host), "NOT replace(a, 'x', 'y')"), "(NOT replace(a, 'x', 'y'))")
         # sqlglot keeps `execute foo bar` as an unparsed Command: refused by parse_sql_ast, so parenthesized.
         try:
             wrapped = operand(cast(Any, host), "execute foo bar")
@@ -1885,6 +1904,7 @@ class StatementKeywordFragmentTests(unittest.TestCase):
                 kc = classify_mysql_key(key, resolve, dialect)
                 self.assertEqual(kc.kind, KeyKind.UNKNOWN, kc)
                 self.assertIn("statement keyword", kc.reason)
+                self.assertIn("open P0 in TODO.md", kc.reason)
         # Not character-valued, or not a statement-start fragment: classified as before.
         self.assertEqual(classify_mysql_key("start + 1", resolve, dialect).kind, KeyKind.PLAIN)
         self.assertEqual(classify_mysql_key("start", resolve, dialect).kind, KeyKind.PLAIN)
@@ -1893,8 +1913,9 @@ class StatementKeywordFragmentTests(unittest.TestCase):
         self.assertEqual(classify_sqlite_key("REPLACE(s, 'a', 'b') COLLATE NOCASE", lambda c: nocase).kind, KeyKind.UNKNOWN)
         binary = classify_sqlite_key("REPLACE(s, 'a', 'b')", lambda c: nocase)
         self.assertEqual((binary.kind, binary.collation), (KeyKind.TEXT, "BINARY"))
-        bare = classify_sqlite_key("begin", lambda c: ColumnDef(name="begin", data_type="TEXT COLLATE NOCASE"))
-        self.assertEqual((bare.kind, bare.collation), (KeyKind.TEXT, "NOCASE"))
+        for padded in ("begin", "  begin ", "\tbegin\n"):
+            bare = classify_sqlite_key(padded, lambda c: ColumnDef(name="begin", data_type="TEXT COLLATE NOCASE"))
+            self.assertEqual((bare.kind, bare.collation), (KeyKind.TEXT, "NOCASE"), padded)
 
         schema = "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), start INT);"
         expectations = (
