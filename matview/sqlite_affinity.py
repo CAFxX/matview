@@ -59,7 +59,8 @@ def sqlite_result_affinity(declared: str) -> str:
 class Leaf:
     """Where the values of a view column come from, in one arm of a compound select: ``BASE`` a column of a base table
     (``affinity`` is its), ``CAST`` the result of a ``CAST`` (``affinity`` is that of its target when sure), ``NULL`` the
-    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``OTHER`` anything else or anything not traced."""
+    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``EXPR`` any other expression (it has no
+    affinity), ``OTHER`` a column or anything else this module cannot trace to its source."""
 
     kind: str
     affinity: str = ""
@@ -194,7 +195,8 @@ class _Tracer:
 
     def _item(self, arm: sqlglot_exp.Expr, node: sqlglot_exp.Expr, depth: int) -> List[Leaf]:
         if isinstance(node, sqlglot_exp.Neg):
-            node = node.this
+            # a negative literal is a literal; the negation of anything else is an expression
+            return [Leaf("INT")] if isinstance(node.this, sqlglot_exp.Literal) and node.this.name.isdigit() else [Leaf("EXPR")]
         if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
             target = node.args.get("to")
             kind = target.this if isinstance(target, sqlglot_exp.DataType) else None
@@ -209,8 +211,10 @@ class _Tracer:
             # a scalar subquery has the affinity of its column
             inner = self.columns(node.this, depth + 1) if depth <= 8 else []
             return inner[0] if len(inner) == 1 else [_OTHER]
-        if not isinstance(node, sqlglot_exp.Column) or isinstance(node.this, sqlglot_exp.Star):
+        if isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star):
             return [_OTHER]
+        if not isinstance(node, sqlglot_exp.Column):
+            return [Leaf("EXPR")]
         wanted = node.name.lower()
         candidates: List[List[Leaf]] = []
         for source in self._sources(arm):
@@ -233,20 +237,32 @@ def output_leaves(select_sql: str, columns_of: ColumnsOf) -> Optional[List[List[
     return _Tracer(root, columns_of).columns(root)
 
 
-def _stored_as(column: int, klass: str, leaves: Sequence[Leaf]) -> Tuple[Optional[Stored], str]:
-    """How a column of affinity ``klass`` is stored (None and the reason when it cannot be)."""
-    if klass == "NONE":
-        return Stored.STRIPPED, ""
+def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bool) -> Tuple[Optional[Stored], str]:
+    """How a column of affinity ``klass`` is stored (None and the reason when it cannot be). ``reports_blob``: whether
+    the engine tells a column without affinity from a BLOB one (SQLite 3.44 on)."""
     if klass == "BLOB":
         return Stored.RAW, ""
+    if klass == "NONE":
+        # SQLite before 3.44 reports no type for a column declared BLOB or without a type, as it does for an
+        # expression, and the two differ (compared with a TEXT column a BLOB column is not converted and an expression
+        # is): the source says which it is.
+        if leaves and all(leaf.kind == "BASE" and leaf.affinity == "BLOB" for leaf in leaves):
+            return Stored.RAW, ""
+        if reports_blob or all(leaf.kind != "OTHER" for leaf in leaves):
+            return Stored.STRIPPED, ""
+        return None, (
+            f"column {column + 1} has no type and this SQLite cannot tell a column without a declared type from an "
+            f"expression, and the source of the column is not known"
+        )
     kinds = {leaf.kind for leaf in leaves}
-    if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"}:
+    if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"} and (reports_blob or len(leaves) == 1):
         return Stored.CAST, ""
     if klass in ("INTEGER", "TEXT") and len(leaves) == 1:
         # one arm: an expression has one of these affinities only as a column, a CAST or a scalar subquery of one,
         # which return what a column of that affinity holds
         return Stored.DECLARED, ""
-    stable = _STABLE_BASE.get(klass, frozenset())
+    # the pairs of _STABLE_BASE were found on SQLite 3.44 and later (a REAL column with an INTEGER arm differs on 3.37)
+    stable = _STABLE_BASE.get(klass, frozenset()) if reports_blob else frozenset({klass})
     for leaf in leaves:
         if leaf.kind == "NULL" or (leaf.kind == "STRING" and klass == "TEXT") or (leaf.kind == "INT" and klass in ("INTEGER", "NUMERIC")):
             continue
@@ -263,11 +279,11 @@ def _describe(leaves: Sequence[Leaf]) -> str:
     return ", ".join(sorted({f"{leaf.kind} {leaf.affinity}".strip() for leaf in leaves}))
 
 
-def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf) -> Tuple[List[Stored], List[str]]:
+def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf, reports_blob: bool) -> Tuple[List[Stored], List[str]]:
     """``(storage, problems)`` of the output columns of ``select_sql`` whose affinity classes (``sqlite_result_affinity``
     of the declared types the engine reports) are ``classes``: how each is stored (``Stored``), and why the ones that
     cannot be are not. The first is meaningless for a column that has a problem."""
-    needs_trace = any(c not in ("NONE", "BLOB") for c in classes)
+    needs_trace = any(c != "BLOB" for c in classes)
     traced = output_leaves(select_sql, columns_of) if needs_trace else []
     if traced is None:
         return [Stored.RAW] * len(classes), ["the definition cannot be parsed"]
@@ -275,7 +291,7 @@ def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsO
     problems: List[str] = []
     for j, klass in enumerate(classes):
         leaves = traced[j] if j < len(traced) else [_OTHER]
-        how, why = _stored_as(j, klass, leaves)
+        how, why = _stored_as(j, klass, leaves, reports_blob)
         storage.append(how or Stored.RAW)
         if how is None:
             problems.append(why)

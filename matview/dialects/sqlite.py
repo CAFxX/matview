@@ -91,7 +91,8 @@ class SQLiteDialectMixin(MixinHost):
         if not bound:
             return {}
         classes = [sqlite_result_affinity(declared) for _, declared, _ in bound]
-        storage, problems = result_storage(self.view.raw_select_sql, classes, self._sqlite_base_column_affinities)
+        reports_blob = self.engine_version is None or self.engine_version.at_least((3, 44))
+        storage, problems = result_storage(self.view.raw_select_sql, classes, self._sqlite_base_column_affinities, reports_blob)
         if problems:
             raise UnsupportedMaterializedViewError(
                 f"View {self.view.view_name!r}: a table column cannot hold what the view returns under the affinity "

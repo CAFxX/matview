@@ -3373,8 +3373,11 @@ class MaterializedViewManager:
         )
         if isinstance(bound, binding.CannotBind):
             raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the installed view {bound}")
-        stored = [(sqlite_result_affinity(o.native_type), (o.collation or "BINARY").upper()) for o in bound.outputs]
-        wanted = [(sqlite_result_affinity(declared), collation.upper()) for _, declared, collation in expected]
+        # Before 3.44 SQLite reports a column without a declared type and a BLOB one alike; which the original is was
+        # decided from its source (sqlite_affinity.result_storage), so the two are one class for this comparison.
+        fold = (lambda k: k) if self.engine_version.at_least((3, 44)) else (lambda k: "NONE" if k == "BLOB" else k)
+        stored = [(fold(sqlite_result_affinity(o.native_type)), (o.collation or "BINARY").upper()) for o in bound.outputs]
+        wanted = [(fold(sqlite_result_affinity(declared)), collation.upper()) for _, declared, collation in expected]
         if stored != wanted:
             names = [n for n, _, _ in expected]
             diff = "; ".join(

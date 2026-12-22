@@ -30,6 +30,32 @@ from matview import Dialect, MaterializedViewManager
 from matview.diagnostics import DiagnosedRefusal
 from matview.dialects.sqlite import SQLiteDialectMixin
 from matview.engines import EngineLimitationError, UnsupportedMaterializedViewError
+from matview.sqlite_affinity import Stored, result_storage, sqlite_result_affinity
+
+#: SQLite before 3.44 reports no declared type for a CAST or a BLOB column and gives a compound select's column the
+#: affinity of its first arm; from 3.44 it reports what a comparison uses.
+BEFORE_3_44 = sqlite3.sqlite_version_info < (3, 44, 0)
+
+
+def _strict_update_trigger_bug() -> bool:
+    """Whether this SQLite refuses an UPDATE of an integral value to a REAL column of a STRICT table that has a BEFORE
+    UPDATE trigger ("cannot store REAL value in REAL column": an engine bug, present in 3.37.2, absent in 3.40.1),
+    which every write of the maintenance triggers over STRICT sources then hits, whatever matview does."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, r REAL) STRICT; CREATE TABLE w (k INTEGER);"
+        "INSERT INTO s VALUES (1, 2.5); CREATE TRIGGER bu BEFORE UPDATE OF r ON s BEGIN INSERT INTO w VALUES (0); END;"
+    )
+    try:
+        conn.execute("UPDATE s SET r = 5 WHERE id = 1")
+    except sqlite3.IntegrityError:
+        return True
+    finally:
+        conn.close()
+    return False
+
+
+skip_on_strict_trigger_bug = unittest.skipIf(_strict_update_trigger_bug(), "SQLite STRICT/BEFORE UPDATE trigger engine bug")
 
 ACCEPT = ["FLOAT_REASSOCIATION_ALLOWED"]
 REFUSALS = (UnsupportedMaterializedViewError, DiagnosedRefusal, EngineLimitationError)
@@ -223,7 +249,9 @@ class Fixture:
     def differences(self) -> List[str]:
         found = read_differences(self.cur, "mv", "lv", "lv_unpushed")
         mv_aff, live_aff = column_affinities(self.cur, "mv"), column_affinities(self.cur, "lv")
-        if mv_aff != live_aff:
+        # Before 3.44 SQLite reports no declared type for a CAST or for a column declared BLOB or without a type, so
+        # the reported types are no oracle there; the reads above (against columns of every affinity) are.
+        if mv_aff != live_aff and sqlite3.sqlite_version_info >= (3, 44, 0):
             found.append(f"affinity: materialized {mv_aff} live {live_aff}")
         return found
 
@@ -390,6 +418,7 @@ class GeneratedViewTests(unittest.TestCase):
     def test_views_over_loosely_typed_tables(self, select: str) -> None:
         self.run_generated(select, strict_schema=False)
 
+    @skip_on_strict_trigger_bug
     @settings(max_examples=30, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
     @given(generated_view(strict=True))
     def test_views_over_strict_tables(self, select: str) -> None:
@@ -460,6 +489,17 @@ class ResultColumnTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def check_unless_refused_before_3_44(self, select: str) -> None:
+        """``check``, except that before 3.44 a compound select whose arms differ may be refused: there the column has
+        the affinity of the first arm, which no table column keeps for the values of the others (and which of those
+        values SQLite converts differs from one version to the next, so the arms that agree are the only ones kept)."""
+        if BEFORE_3_44:
+            try:
+                Fixture(select, refusal_ok=True).close()
+            except UnsupportedMaterializedViewError:
+                return
+        self.check(select)
+
     def test_reports_group_key_keeps_the_affinity_of_its_column(self) -> None:
         # t(g TEXT) holds '5' and '05'; `WHERE g = 5` converts 5 to '5' on a TEXT column.
         conn = sqlite3.connect(":memory:")
@@ -512,20 +552,23 @@ class ResultColumnTests(unittest.TestCase):
         for sql, index in reads.items():
             with self.subTest(sql=sql):
                 self.assertEqual(conn.execute(sql.format("mv")).fetchall(), conn.execute(sql.format("lv")).fetchall())
-                plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql.format("mv")))
-                self.assertIn(index, plan)
-                self.assertNotIn("SCAN __matview_store_mv", plan.replace("SCAN __matview_store_mv USING INDEX", ""))
+                details = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql.format("mv"))]
+                self.assertTrue(any(index in detail for detail in details), details)
+                # a scan of the table without an index is the plan the reader's expression would force
+                self.assertFalse(any(d.startswith("SCAN") and " USING " not in d for d in details), details)
 
     def test_shapes_over_loosely_typed_tables(self) -> None:
         for label, select in LOOSE_SHAPES.items():
             with self.subTest(shape=label):
                 self.check(select)
 
+    @skip_on_strict_trigger_bug
     def test_shapes_over_strict_tables(self) -> None:
         for label, select in STRICT_SHAPES.items():
             with self.subTest(shape=label):
                 self.check(select, strict_schema=True)
 
+    @skip_on_strict_trigger_bug
     def test_shapes_with_strict_backing_tables(self) -> None:
         for label, select in STRICT_SHAPES.items():
             with self.subTest(shape=label):
@@ -534,6 +577,7 @@ class ResultColumnTests(unittest.TestCase):
     def stored_sql(self, fixture: Fixture, name: str) -> str:
         return " ".join(fixture.conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0].split())
 
+    @skip_on_strict_trigger_bug
     def test_strict_backing_tables_stay_strict_over_strict_sources_only(self) -> None:
         select = "SELECT gt AS g, gi AS k, COUNT(*) AS c FROM t GROUP BY gt, gi"
         strict = Fixture(select, strict_schema=True, strict_backing=True)
@@ -632,7 +676,7 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT gi AS a FROM t UNION ALL SELECT 0",  # an integer literal is what an INTEGER column holds
         ):
             with self.subTest(select=select):
-                self.check(select)
+                self.check_unless_refused_before_3_44(select)
 
     def test_compound_arms_that_agree_are_maintained(self) -> None:
         for select in (
@@ -680,6 +724,14 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT CAST(gi AS REAL) AS a FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t",
         ):
             with self.subTest(select=select):
+                if "UNION" in select:
+                    self.check_unless_refused_before_3_44(select)
+                    continue
+                if BEFORE_3_44 and "GROUP BY CAST(" in select:
+                    # SQLite 3.40 reads a grouped CAST ... AS NUMERIC key of the live view as the integer 5 behind a
+                    # join (it materializes the grouped subquery in a NUMERIC column) and as the real 5.0 anywhere
+                    # else; the materialized view always returns the second (engine quirk, 3.44 returns the real).
+                    continue
                 self.check(select)
 
     def test_a_column_that_is_cast_in_some_arms_and_not_in_others_is_refused(self) -> None:
@@ -788,6 +840,111 @@ class ResultColumnTests(unittest.TestCase):
         self.assertTrue(any("g =" in d for d in read_differences(cur, "c", "d")))  # same affinity, other collation
         self.assertEqual(column_affinities(cur, "a"), ["TEXT"])
         self.assertEqual(column_affinities(cur, "b"), ["BLOB"])
+
+
+class _OldTypesConnection:
+    """A connection that answers ``PRAGMA table_xinfo`` of the view as SQLite before 3.44 does: no declared type for
+    anything that is not a column of a table (here: whatever ``types`` says) and the type of the last arm for a compound."""
+
+    def __init__(self, conn: sqlite3.Connection, types: Dict[str, str]) -> None:
+        self.conn = conn
+        self.types = types
+
+    def cursor(self) -> Any:
+        outer = self
+
+        class Cursor:
+            def __init__(self) -> None:
+                self.cur = outer.conn.cursor()
+                self.query = ""
+
+            def execute(self, query: str, params: Sequence[Any] = ()) -> Any:
+                self.query = query
+                self.cur.execute(query, params)
+                return self
+
+            def fetchall(self) -> List[Tuple[Any, ...]]:
+                rows = self.cur.fetchall()
+                if "table_xinfo" in self.query and "_columns" not in self.query:
+                    rows = [(*r[:2], outer.types.get(r[1], r[2]), *r[3:]) for r in rows]
+                return rows
+
+            def close(self) -> None:
+                self.cur.close()
+
+        return Cursor()
+
+    def execute(self, query: str, params: Sequence[Any] = ()) -> Any:
+        return self.conn.execute(query, params)
+
+
+class BinderTests(unittest.TestCase):
+    def test_the_declared_types_are_the_affinities_whatever_table_xinfo_reports(self) -> None:
+        from matview.binding._sqlite import _declared_types
+
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gr REAL, gt TEXT);"
+            "CREATE TEMP VIEW v AS SELECT CAST(gi AS TEXT) AS c, CAST(gt AS REAL) AS r, gt + 1 AS e, gi AS a FROM t;"
+            "CREATE TEMP VIEW w AS SELECT gi AS a FROM t UNION ALL SELECT gr FROM t;"
+        )
+        # what 3.40 reports: no type for the CASTs and the expression, and for a compound select the last arm's
+        old = _OldTypesConnection(conn, {"c": "", "r": "", "e": "", "a": "REAL"})
+        self.assertEqual(
+            {name: sqlite_result_affinity(declared) for name, declared in _declared_types(old, "v")},
+            {"c": "TEXT", "r": "REAL", "e": "NONE", "a": "INTEGER"},
+        )
+        self.assertEqual(
+            {name: sqlite_result_affinity(declared) for name, declared in _declared_types(old, "w")}, {"a": "INTEGER"}
+        )
+
+    def test_a_cast_to_text_is_compared_as_text_through_the_materialized_view(self) -> None:
+        # Before the declared types came from the affinity SQLite derives, 3.34 and 3.40 reported no type for the CAST,
+        # the column registered as having no affinity and WHERE c = 5 found nothing where the view finds '5'.
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER); INSERT INTO t VALUES (1, 5), (2, 50);")
+        conn.commit()
+        select = "SELECT id, CAST(i AS TEXT) AS c FROM t"
+        register(MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT), select)
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        for sql in ("SELECT id FROM {} WHERE c = 5", "SELECT id FROM {} WHERE c = '5'", "SELECT id FROM {} WHERE c > 10 ORDER BY id"):
+            self.assertEqual(conn.execute(sql.format("mv")).fetchall(), conn.execute(sql.format("lv")).fetchall(), sql)
+        self.assertEqual(conn.execute("SELECT id FROM mv WHERE c = 5").fetchall(), [(1,)])
+
+
+class ResultStorageTests(unittest.TestCase):
+    """``result_storage`` for the reports of SQLite before 3.44 (``reports_blob=False``) and from it, on a schema that
+    is a dictionary: what is decided from the source of a column when the engine's report cannot tell."""
+
+    COLUMNS = {"t": {"id": "INTEGER", "gi": "INTEGER", "gr": "REAL", "gt": "TEXT", "gx": "BLOB"}}
+
+    def storage(self, select: str, klass: str, reports_blob: bool) -> Any:
+        stored, problems = result_storage(select, [klass], lambda table: self.COLUMNS.get(table.lower()), reports_blob)
+        return problems if problems else stored[0]
+
+    def test_a_column_without_a_declared_type_is_told_from_an_expression_by_its_source(self) -> None:
+        # reported alike (no type) before 3.44: a column of a table is not converted when compared with a TEXT column
+        self.assertEqual(self.storage("SELECT gx FROM t", "NONE", False), Stored.RAW)
+        self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx FROM t", "NONE", False), Stored.RAW)
+        self.assertEqual(self.storage("SELECT gx + 1 FROM t", "NONE", False), Stored.STRIPPED)
+        self.assertEqual(self.storage("SELECT -gx FROM t", "NONE", False), Stored.STRIPPED)
+        self.assertEqual(self.storage("SELECT gx FROM t UNION ALL SELECT gx + 1 FROM t", "NONE", False), Stored.STRIPPED)
+        self.assertEqual(self.storage("SELECT gx + 1 FROM t", "NONE", True), Stored.STRIPPED)
+
+    def test_a_source_that_is_not_known_is_not_guessed_at_before_3_44(self) -> None:
+        problems = self.storage("SELECT x FROM unknown_table", "NONE", False)
+        self.assertIsInstance(problems, list)
+        self.assertIn("cannot tell a column without a declared type from an expression", problems[0])
+        self.assertEqual(self.storage("SELECT x FROM unknown_table", "NONE", True), Stored.STRIPPED)
+
+    def test_only_arms_of_the_same_affinity_are_kept_before_3_44(self) -> None:
+        for select in ("SELECT gr FROM t UNION ALL SELECT gi FROM t", "SELECT gi FROM t UNION ALL SELECT gr FROM t"):
+            klass = "REAL" if select.startswith("SELECT gr") else "INTEGER"
+            self.assertEqual(self.storage(select, klass, True) == Stored.DECLARED, klass == "REAL")
+            self.assertIsInstance(self.storage(select, klass, False), list, select)
+        self.assertEqual(self.storage("SELECT gr FROM t UNION ALL SELECT gr FROM t", "REAL", False), Stored.DECLARED)
+        self.assertIsInstance(self.storage("SELECT CAST(gi AS REAL) FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t", "REAL", False), list)
+        self.assertEqual(self.storage("SELECT CAST(gi AS REAL) FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t", "REAL", True), Stored.CAST)
 
 
 if __name__ == "__main__":

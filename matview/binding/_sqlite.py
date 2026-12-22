@@ -47,6 +47,7 @@ from matview.binding import (
     RelationRef,
 )
 from matview.binding import _common, _text_deps
+from matview.sql_frontend import _sqlite_type_affinity
 
 _SQLITE_READ = 20
 _SQLITE_FUNCTION = 31
@@ -459,9 +460,8 @@ def _read_back(
         )
     probes = _COLLATION_PROBES + tuple((c, t + "1", t + "2") for c, t in sorted(tags.items()))
     outputs = tuple(
-        OutputColumn(name=str(r[1]), native_type=str(r[2] or ""), collation=_collation(conn, name, str(r[1]), probes),
-                     nullable=None)
-        for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(name)})")
+        OutputColumn(name=n, native_type=t, collation=_collation(conn, name, n, probes), nullable=None)
+        for n, t in _declared_types(conn, name)
     )
     texts = [body] + [str(kinds[r.name.lower()][2]) for r in relations if r.kind == "view"]
     application = {n for n, _, _, _ in session.functions} | stubbed
@@ -499,6 +499,31 @@ def _read_back(
         settings=(),
         caveats=caveats,
     )
+
+
+def _declared_types(conn: Any, view: str) -> List[Tuple[str, str]]:
+    """``(name, declared type)`` of each column of the temp view, the declared type being what carries its affinity.
+
+    ``PRAGMA table_xinfo`` reports the type text of the column the value comes from, which says nothing of the
+    affinity of the view's column in every SQLite version: before 3.44 it is empty for a ``CAST`` (which has the
+    affinity of its target) and is the last arm's for a compound select (whose column has the first arm's, which a
+    comparison uses). An empty table created from the view (``CREATE TABLE ... AS SELECT``) declares each column
+    with the affinity SQLite derives for it (``TEXT``, ``INT``, ``REAL``, ``NUM``; nothing for BLOB and none), the
+    same one a comparison uses, in every version. That is what is used when it names one; otherwise the type of
+    ``table_xinfo`` stands where it is ``BLOB`` (3.44 on tells a BLOB column from an expression, which CTAS cannot)."""
+    columns = [(str(r[1]), str(r[2] or "")) for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(view)})")]
+    copy = view + "_columns"
+    conn.execute(f"CREATE TEMP TABLE {_quote(copy)} AS SELECT * FROM temp.{_quote(view)} LIMIT 0")
+    try:
+        by_position = [str(r[2] or "") for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(copy)})")]
+    finally:
+        conn.execute(f"DROP TABLE temp.{_quote(copy)}")
+    if len(by_position) != len(columns):
+        return columns
+    return [
+        (name, derived or (reported if _sqlite_type_affinity(reported) == "BLOB" else ""))
+        for (name, reported), derived in zip(columns, by_position)
+    ]
 
 
 def _collation(conn: Any, view: str, column: str, probes: Tuple[Tuple[str, str, str], ...]) -> str:
