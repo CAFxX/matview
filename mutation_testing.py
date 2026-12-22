@@ -5920,6 +5920,34 @@ MUTANTS = (
         replacement='        while isinstance(node, sqlglot_exp.Paren):',
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_in_between_and_case',
     ),
+    Mutant(
+        name='sqlite-affinity-a-recursive-reference-adds-no-leaves',
+        source_path='matview/sqlite_affinity.py',
+        original='                found = self._merged([current, *(self._arm(arm, depth + 1) for arm in recursive)])',
+        replacement='                found = current',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms',
+    ),
+    Mutant(
+        name='sqlite-affinity-a-recursive-cte-is-traced-as-a-plain-one',
+        source_path='matview/sqlite_affinity.py',
+        original='self._recursive_cte(name, cte, depth) if _refers_to(cte, name) else self._derived(cte, depth)',
+        replacement='self._recursive_cte(name, cte, depth) if False else self._derived(cte, depth)',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms',
+    ),
+    Mutant(
+        name='sqlite-affinity-a-recursive-cte-stops-after-one-round',
+        source_path='matview/sqlite_affinity.py',
+        original='_FIXPOINT_ROUNDS = 6 ',
+        replacement='_FIXPOINT_ROUNDS = 1 ',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms',
+    ),
+    Mutant(
+        name='sqlite-affinity-a-concatenation-is-an-unknown-expression',
+        source_path='matview/sqlite_affinity.py',
+        original='            return [Leaf("STRING")]  # ``a || b``',
+        replacement='            return [Leaf("EXPR")]  # ``a || b``',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms',
+    ),
 )
 
 

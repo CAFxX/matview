@@ -30,7 +30,7 @@ from matview import Dialect, MaterializedViewManager, generate_materialized_view
 from matview.diagnostics import SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT, DiagnosedRefusal
 from matview.dialects.sqlite import SQLiteDialectMixin
 from matview.engines import EngineLimitationError, UnsupportedMaterializedViewError
-from matview.sqlite_affinity import Stored, comparable_class, result_storage, sqlite_result_affinity
+from matview.sqlite_affinity import Stored, comparable_class, output_leaves, result_storage, sqlite_result_affinity
 
 #: SQLite before 3.44 reports no declared type for a CAST or a BLOB column and gives a compound select's column the
 #: affinity of its first arm; from 3.44 it reports what a comparison uses.
@@ -886,6 +886,47 @@ class ResultColumnTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_a_recursive_cte_has_the_leaves_of_its_arms_with_its_own_reference_as_the_ones_found_so_far(self) -> None:
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, parent INTEGER, g TEXT, i INTEGER);"
+        rows = [(1, {"parent": None, "g": "5", "i": 5}), (2, {"parent": 1, "g": "a", "i": 7}), (3, {"parent": 2, "g": "05", "i": 5})]
+        writes = [
+            ("INSERT INTO t (id, parent, g, i) VALUES (4, 3, '5', 1)", ()),
+            ("UPDATE t SET i = 9 WHERE id = 2", ()),
+            ("DELETE FROM t WHERE id = 1", ()),
+        ]
+        walk = "WITH RECURSIVE r(id, top, {c}, depth) AS (SELECT id, id, {c}, 0 FROM t WHERE parent IS NULL UNION ALL SELECT t.id, r.top, {d}, r.depth + 1 FROM t JOIN r ON t.parent = r.id) "
+        exact = [  # every arm gives a column the same leaves: the stored column keeps the values as they are
+            walk.format(c="i", d="t.i") + "SELECT top, COUNT(*) AS n, MAX(depth) AS d FROM r GROUP BY top",
+            walk.format(c="i", d="t.i") + "SELECT id, top, i FROM r",
+            walk.format(c="g", d="r.g") + "SELECT id, g FROM r",
+            walk.format(c="g", d="t.g") + "SELECT top, g FROM r",
+            "WITH RECURSIVE r(id, path, depth) AS (SELECT id, g, 1 FROM t WHERE parent IS NULL UNION ALL SELECT t.id, r.path || '/' || t.g, r.depth + 1 FROM t JOIN r ON t.parent = r.id) SELECT id, path, depth FROM r",
+            # the recursive arm adds a leaf of another kind (an integer literal) that an INTEGER column keeps as it is
+            "WITH RECURSIVE r(id, k, depth) AS (SELECT id, id, 0 FROM t WHERE parent IS NULL UNION ALL SELECT t.id, 0, r.depth + 1 FROM t JOIN r ON t.parent = r.id) SELECT k, COUNT(*) AS n FROM r GROUP BY k",
+        ]
+        for select in exact:
+            with self.subTest(select=select):
+                try:
+                    self.run_cast_case(schema, rows, select, writes)
+                except AssertionError as exc:
+                    # before 3.44 a computed column (``depth + 1``) of a CTE cannot be told from a column of no type
+                    if not BEFORE_3_44 or "refused" not in str(exc):
+                        raise
+        # a recursive arm that brings TEXT into an INTEGER column: registered only if the stored column keeps the live
+        # view's values (a refusal is sound, a stored INTEGER that turned '5' into 5 is not)
+        text_into_integer = "WITH RECURSIVE r(id, top, depth) AS (SELECT id, id, 0 FROM t WHERE parent IS NULL UNION ALL SELECT t.id, t.g, r.depth + 1 FROM t JOIN r ON t.parent = r.id) SELECT top, COUNT(*) AS n FROM r GROUP BY top"
+        try:
+            self.run_cast_case(schema, rows, text_into_integer, writes)
+        except AssertionError as exc:
+            self.assertIn("refused", str(exc))
+        # a column that takes values from another column of the recursion (a TEXT one into an INTEGER one) has both
+        # kinds of leaves: it is stored without an affinity, as any compound of such arms is, and still equals the view
+        mixed = "WITH RECURSIVE r(a, b) AS (SELECT i, g FROM t WHERE parent IS NULL UNION ALL SELECT r.b, t.g FROM t JOIN r ON t.parent = r.a) SELECT a, b FROM r"
+        try:
+            self.run_cast_case(schema, rows, mixed, writes)
+        except AssertionError as exc:
+            self.assertIn("refused", str(exc))  # older SQLite gives the column the affinity of its anchor arm
+
     def run_cast_case(self, schema: str, rows: Sequence[Tuple[int, Dict[str, Any]]], select: str,
                       writes: Sequence[Tuple[str, Sequence[Any]]] = ()) -> None:
         fixture = Fixture(select, schema=schema, rows=rows)
@@ -1096,6 +1137,30 @@ class ResultStorageTests(unittest.TestCase):
     def storage(self, select: str, klass: str, reports_blob: bool) -> Any:
         stored, problems = result_storage(select, [klass], lambda table: self.COLUMNS.get(table.lower()), reports_blob)
         return problems if problems else stored[0]
+
+    def test_the_leaves_of_a_recursive_cte_column_are_those_of_all_its_arms(self) -> None:
+        """Engine independent (SQLite 3.46 gives such a column no affinity, 3.40 the one of its anchor arm): a column of
+        a recursive CTE has the leaves of the anchor arm and of the recursive ones, where its own reference stands for
+        the leaves found so far, so a leaf passes through any number of columns before it reaches the one it ends in."""
+        def leaves(select: str) -> List[List[Tuple[str, str]]]:
+            traced = output_leaves(select, lambda table: self.COLUMNS.get(table.lower()))
+            assert traced is not None
+            return [sorted({(leaf.kind, leaf.affinity) for leaf in column}) for column in traced]
+
+        walk = "WITH RECURSIVE r(a, b, n) AS (SELECT id, gt, 0 FROM t UNION ALL SELECT r.b, r.a, n + 1 FROM r WHERE n < 3) "
+        # a and b swap their values at each step: both end up with the leaves of both anchors, n with its two
+        self.assertEqual(leaves(walk + "SELECT a, b, n FROM r"), [
+            [("BASE", "INTEGER"), ("BASE", "TEXT")], [("BASE", "INTEGER"), ("BASE", "TEXT")], [("EXPR", ""), ("INT", "")],
+        ])
+        # a concatenation is text, as a string literal is: kept as it is by a TEXT column
+        concat = "WITH RECURSIVE r(a, n) AS (SELECT gt, 0 FROM t UNION ALL SELECT a || '/' || gt, n + 1 FROM t JOIN r ON r.n < 2) "
+        self.assertEqual(leaves(concat + "SELECT a FROM r"), [[("BASE", "TEXT"), ("STRING", "")]])
+        # a recursive arm that brings a column of a table in adds that leaf to the column it lands in
+        plain = "WITH RECURSIVE r(a, n) AS (SELECT id, 0 FROM t UNION ALL SELECT gt, n + 1 FROM t JOIN r ON r.a = t.id) "
+        self.assertEqual(leaves(plain + "SELECT a FROM r"), [[("BASE", "INTEGER"), ("BASE", "TEXT")]])
+        # a column that only passes through (``top``) keeps the leaf of the anchor and nothing else
+        pass_through = "WITH RECURSIVE r(top, n) AS (SELECT id, 0 FROM t UNION ALL SELECT r.top, n + 1 FROM r WHERE n < 3) "
+        self.assertEqual(leaves(pass_through + "SELECT top FROM r"), [[("BASE", "INTEGER")]])
 
     def test_a_column_without_a_declared_type_is_told_from_an_expression_by_its_source(self) -> None:
         # reported alike (no type) before 3.44: a column of a table is not converted when compared with a TEXT column

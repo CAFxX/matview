@@ -60,7 +60,7 @@ def sqlite_result_affinity(declared: str) -> str:
 class Leaf:
     """Where the values of a view column come from, in one arm of a compound select: ``BASE`` a column of a base table
     (``affinity`` is its), ``CAST`` the result of a ``CAST`` (``affinity`` is that of its target when sure), ``NULL`` the
-    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``REAL`` a number written with a point or an
+    literal, ``STRING`` a string literal or a ``||`` (text whatever its operands), ``INT`` an integer literal, ``REAL`` a number written with a point or an
     exponent, ``EXPR`` any other expression (it has no
     affinity), ``OTHER`` a column or anything else this module cannot trace to its source."""
 
@@ -73,6 +73,7 @@ class Leaf:
 
 
 _OTHER = Leaf("OTHER")
+_FIXPOINT_ROUNDS = 6  # the leaf kinds are few: a recursive CTE settles in two or three rounds
 _ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
 
 #: The cast targets whose SQLite spelling (sqlglot renders them INTEGER, TEXT) gives the INTEGER and the TEXT affinity.
@@ -101,6 +102,11 @@ def _peeled(item: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
     return node
 
 
+def _refers_to(node: sqlglot_exp.Expr, table: str) -> bool:
+    """Whether ``node`` reads the (unqualified) table or CTE called ``table`` anywhere."""
+    return any(not t.db and t.name.lower() == table for t in node.find_all(sqlglot_exp.Table))
+
+
 def _is_star(item: sqlglot_exp.Expr) -> bool:
     return isinstance(item, sqlglot_exp.Star) or (isinstance(item, sqlglot_exp.Column) and isinstance(item.this, sqlglot_exp.Star))
 
@@ -121,6 +127,7 @@ class _Tracer:
     def __init__(self, root: sqlglot_exp.Expr, columns_of: ColumnsOf) -> None:
         self.columns_of = columns_of
         prefix = root.args.get("with_")
+        self._fixpoint: Dict[str, List[Tuple[str, List[Leaf]]]] = {}
         self.ctes: Dict[str, sqlglot_exp.Expr] = {c.alias.lower(): c.this for c in prefix.expressions} if prefix is not None else {}
         # ``WITH c(a, b) AS (...)`` names the columns of c, whatever the select inside calls its own
         self.cte_columns: Dict[str, List[str]] = (
@@ -150,8 +157,9 @@ class _Tracer:
         if isinstance(source, sqlglot_exp.Table):
             cte = self.ctes.get(source.name.lower()) if not source.db else None
             if cte is not None:
-                derived = self._derived(cte, depth)
-                named = self.cte_columns.get(source.name.lower())
+                name = source.name.lower()
+                derived = self._recursive_cte(name, cte, depth) if _refers_to(cte, name) else self._derived(cte, depth)
+                named = self.cte_columns.get(name)
                 if derived is None or named is None:
                     return derived
                 return [(name, leaves) for name, (_, leaves) in zip(named, derived)] if len(named) == len(derived) else None
@@ -161,6 +169,40 @@ class _Tracer:
         if isinstance(source, sqlglot_exp.Subquery):
             return self._derived(source.this, depth)
         return None
+
+    def _recursive_cte(self, name: str, cte: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
+        """The columns of a recursive CTE: the leaves of its anchor arms, plus those of its recursive arms, where a
+        reference to the CTE itself stands for the leaves found so far (a fixpoint over a finite set of leaves; the
+        values of a recursive reference are the values the CTE has already produced). Inside its own definition the
+        CTE is what the iteration has found so far."""
+        if name in self._fixpoint:
+            return self._fixpoint[name]
+        arms = _arms(cte)
+        names = self._names(arms[0], depth + 1) if isinstance(arms[0], sqlglot_exp.Select) else None
+        anchors = [arm for arm in arms if not _refers_to(arm, name)]
+        recursive = [arm for arm in arms if _refers_to(arm, name)]
+        if depth > 8 or names is None or not anchors or anchors[0] is not arms[0]:
+            return None
+        current = self._merged([self._arm(arm, depth + 1) for arm in anchors])
+        for _ in range(_FIXPOINT_ROUNDS):
+            if current is None or len(current) != len(names):
+                return None
+            self._fixpoint[name] = list(zip(names, current))
+            try:
+                found = self._merged([current, *(self._arm(arm, depth + 1) for arm in recursive)])
+            finally:
+                del self._fixpoint[name]
+            if found == current:
+                return list(zip(names, current))
+            current = found
+        return None
+
+    @staticmethod
+    def _merged(rows: List[List[List[Leaf]]]) -> Optional[List[List[Leaf]]]:
+        """The leaves of each column over several rows of columns (None when they do not all have as many columns)."""
+        if any(len(row) != len(rows[0]) for row in rows):
+            return None
+        return [list(dict.fromkeys(leaf for row in rows for leaf in row[column])) for column in range(len(rows[0]))]
 
     def _is_base_table(self, source: sqlglot_exp.Expr) -> bool:
         return isinstance(source, sqlglot_exp.Table) and not source.db and source.name.lower() not in self.ctes
@@ -232,6 +274,8 @@ class _Tracer:
             if node.is_string:
                 return [Leaf("STRING")]
             return [Leaf("INT" if node.name.isdigit() else "REAL")]
+        if isinstance(node, sqlglot_exp.DPipe):
+            return [Leaf("STRING")]  # ``a || b`` is text (or NULL) whatever its operands are: a value as a string literal is
         if isinstance(node, sqlglot_exp.Subquery) and not node.args.get("alias"):
             # a scalar subquery has the affinity of its column
             inner = self.columns(node.this, depth + 1) if depth <= 8 else []
