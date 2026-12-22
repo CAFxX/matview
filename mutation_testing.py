@@ -49,6 +49,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_matview_sync.py",
     "test_native_statistical_aggregates.py",
     "test_comparison_class.py",
+    "test_avg_concurrent_maintenance.py",
     "test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
     "mixed_case_sweep.py",
@@ -4837,6 +4838,57 @@ MUTANTS = (
         original='        repl = sqlglot_exp.Identifier(this=trunc, quoted=quoted).sql(dialect="postgres")',
         replacement='        repl = sqlglot_exp.Identifier(this=trunc, quoted=False).sql(dialect="postgres")',
         target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_canonicalize_honors_server_max_length_and_truncation",
+    ),
+    # matview/diagnostics.py: the diagnostic contract (lead phrases, per-code silencing, NOTE never warns, remedy export).
+    Mutant(
+        name="diagnostics-silence-list-ignored",
+        source_path="matview/diagnostics.py",
+        original="        if d.code in silenced:",
+        replacement="        if d.code in ():",
+        target_test=(
+            "test_pgmy_exact_float_aggregates.OfflineFloatDefaultRefusal."
+            "test_silence_diagnostics_is_per_code"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-note-emitted-as-warning",
+        source_path="matview/diagnostics.py",
+        original="        if d.severity == DiagnosticSeverity.NOTE:",
+        replacement="        if d.severity == DiagnosticSeverity.NOTE and False:",
+        target_test=(
+            "test_sqlite_strict_diagnostics.SqliteStrictDiagnosticsTests."
+            "test_note_for_plain_source_none_for_strict_and_never_a_warning"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-relaxed-message-uses-the-exact-lead",
+        source_path="matview/diagnostics.py",
+        original='    return f"{RELAXED_LEAD} {strategy.value}.',
+        replacement='    return f"{EXACT_LEAD} {strategy.value}.',
+        target_test=(
+            "test_pgmy_exact_float_aggregates.OfflineFloatDefaultRefusal."
+            "test_cli_text_and_json"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-to-dict-reverses-the-remedy-order",
+        source_path="matview/diagnostics.py",
+        original='            "remedies": [_deep_thaw(r) for r in self.remedies],',
+        replacement='            "remedies": [_deep_thaw(r) for r in reversed(self.remedies)],',
+        target_test=(
+            "test_float_refresh_fail_closed.OfflinePlanDecisions."
+            "test_default_refuses_with_computed_remedies_on_every_engine"
+        ),
+    ),
+    Mutant(
+        name="diagnostics-refusal-message-omits-the-remedies",
+        source_path="matview/diagnostics.py",
+        original='        super().__init__(f"{diagnostic}\\nRemedies:\\n{format_remedies(diagnostic.remedies)}")',
+        replacement='        super().__init__(f"{diagnostic}")',
+        target_test=(
+            "test_float_refresh_fail_closed.OfflinePlanDecisions."
+            "test_default_refuses_with_computed_remedies_on_every_engine"
+        ),
     ),
 )
 
