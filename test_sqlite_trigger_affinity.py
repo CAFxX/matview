@@ -642,8 +642,26 @@ class RewriteSizeTests(unittest.TestCase):
                 warnings.simplefilter("ignore")
                 manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
         self.assertIn("Remedy", str(raised.exception))
-        self.assertIn("generated column", str(raised.exception))
+        self.assertIn("generated column of the table", str(raised.exception))
+        self.assertNotIn("subquery column", str(raised.exception))
         self.assertEqual(conn.execute("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0], 0)
+
+    def test_the_remedy_of_a_refused_nested_comparison_registers_and_is_exact(self) -> None:
+        """The inner expression in a generated column of the table: the view compares a column."""
+        inner = nested(4)
+        schema = LEAK_SCHEMA.replace("k INTEGER)", f"k INTEGER, e TEXT GENERATED ALWAYS AS ({inner}) VIRTUAL)")
+        select = "SELECT id FROM t WHERE e = 'abc'"
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(schema)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        for row in LEAK_ROWS:
+            conn.execute("INSERT INTO t (nc, rt, i, g, k) VALUES (?, ?, ?, ?, ?)", row)
+            self.assertEqual(rows(conn, "mv"), rows(conn, "lv"))
+        conn.close()
 
 
 class WriteCostTests(unittest.TestCase):

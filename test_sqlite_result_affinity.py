@@ -718,6 +718,32 @@ class ResultColumnTests(unittest.TestCase):
             with self.subTest(select=select):
                 self.check(select)
 
+    def test_the_collation_of_a_column_passes_a_unary_plus_a_cast_and_parentheses_and_nothing_else(self) -> None:
+        """SQLite hands the implicit collation of a column up through CAST, a unary plus and parentheses
+        (``sqlite3ExprCollSeq``) and through no operator: ``-gc`` compares BINARY, ``+gc`` NOCASE; an explicit COLLATE
+        propagates through every operator. A key or a column of the view is stored under the one the engine gives it."""
+        for select in (
+            "SELECT -gc AS o, COUNT(*) AS c FROM t GROUP BY -gc",
+            "SELECT id, -gc AS o, MIN(gi) OVER (PARTITION BY gi) AS m FROM t",
+            "SELECT ~gi AS o, gc || '' AS p, COUNT(*) AS c FROM t GROUP BY ~gi, gc || ''",
+            "SELECT +gc AS o, COUNT(*) AS c FROM t GROUP BY +gc",
+            "SELECT (gc) AS o, CAST(gc AS TEXT) AS p, COUNT(*) AS c FROM t GROUP BY (gc), CAST(gc AS TEXT)",
+            "SELECT -(gc COLLATE RTRIM) AS o, COUNT(*) AS c FROM t GROUP BY -(gc COLLATE RTRIM)",
+            "SELECT gc + 1 AS o, COUNT(*) AS c FROM t GROUP BY gc + 1",
+            "SELECT -gc COLLATE BINARY AS o, COUNT(*) AS c FROM t GROUP BY -gc COLLATE BINARY",  # the remedy of the refusal
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_a_store_that_would_not_have_the_collation_of_the_view_is_refused_with_a_remedy_and_without_blame(self) -> None:
+        message = MaterializedViewManager._stored_sqlite_columns_refusal(
+            "mv", ["o", "n"], [("NONE", "NOCASE"), ("TEXT", "BINARY")], [("NONE", "BINARY"), ("NONE", "BINARY")]
+        )
+        self.assertNotIn("defect", message)
+        self.assertIn("COLLATE BINARY", message)  # o: the collation the view's column has
+        self.assertIn("+<expression>", message)  # n: no affinity
+        self.assertIn("Remedy", message)
+
     def test_compound_columns_of_mixed_affinity_are_stored_without_one(self) -> None:
         """The live view answers a filter on ``gi UNION ALL w`` by how SQLite plans it (compared by each arm's affinity
         when pushed into the arms, by the view's when not): the default guarantee is any plan-admissible result, and

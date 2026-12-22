@@ -389,6 +389,49 @@ class TruthTestTests(unittest.TestCase):
         self.assertEqual(refused, 0, "a test of truth is neither refused nor rewritten")
 
 
+class InListTests(unittest.TestCase):
+    """``x IN ()`` is false whatever x is and compares nothing; ``x IN (VALUES (1), (2))`` and ``(a, b) IN (VALUES (1, 2))``
+    compare as the lists ``IN (1, 2)`` and ``IN ((1, 2))`` do (the values of a VALUES have no affinity): all evaluated by the
+    engine before and after the rewrite, for every operand affinity."""
+
+    OPERANDS = ("NEW.g", "NEW.i", "NEW.nc", "NEW.x", "NEW.g COLLATE NOCASE", "5", "'5'", "NULL")
+    LISTS = (
+        "()", "(5)", "('5')", "(5, '5', 'a')", "(NULL)", "(5.0, NULL)", "(VALUES (5))", "(VALUES ('5'), ('a'))",
+        "(VALUES (5), ('5'), (NULL))", "(VALUES (1 + 4), (NEW.i))", "(SELECT 5)", "(SELECT i FROM t)",
+    )
+
+    def test_a_list_that_is_empty_or_a_values_is_evaluated_as_the_original_is(self) -> None:
+        oracle = RowOracle()
+        wrong, refused = [], set()
+        for operand in self.OPERANDS:
+            for negation in ("", "NOT "):
+                for values in self.LISTS:
+                    for around in ("{e}", "{e} AND NEW.i IS NOT NULL", "NOT {e}"):
+                        outcome = oracle.judge(around.format(e=f"{operand} {negation}IN {values}"))
+                        if outcome == "refused":
+                            refused.add(values)
+                        elif outcome not in ("same", "invalid"):
+                            wrong.append(outcome)
+        self.assertEqual(wrong[:3], [])
+        # what is not resolved: a value that has an affinity of its own, and a subquery that reads a table
+        self.assertLessEqual(refused, {"(VALUES (1 + 4), (NEW.i))", "(SELECT i FROM t)", "(SELECT 5)"})
+        for expression in ("NEW.i IN ()", "NEW.g NOT IN ()", "NEW.nc IN (VALUES ('a'), ('B'))", "(NEW.i, NEW.g) IN (VALUES (5, '5'), (1, 'a'))"):
+            self.assertEqual(oracle.judge(expression), "same", expression)
+
+    def test_a_row_value_in_a_values_is_compared_by_element(self) -> None:
+        oracle = RowOracle()
+        for row in ("(NEW.i, NEW.g)", "(NEW.g, NEW.i)", "(NEW.nc, NEW.x, NEW.i)", "(NEW.i, 5)"):
+            width = row.count(",") + 1
+            for values in (
+                "(VALUES " + ", ".join("(" + ", ".join(rest) + ")" for rest in (("5", "'5'", "'a'", "NULL", "5.0")[:width], ("'5'", "5", "'A'", "5", "NULL")[:width])) + ")",
+                "(VALUES " + "(" + ", ".join(("5", "'5'", "'a'")[:width]) + "))",
+            ):
+                for negation in ("", "NOT "):
+                    expression = f"{row} {negation}IN {values}"
+                    with self.subTest(expression=expression):
+                        self.assertEqual(oracle.judge(expression), "same")
+
+
 class OperatorMixTests(unittest.TestCase):
     """Operators written without parentheses are grouped by SQLite, not by sqlglot (``a = x BETWEEN 0 AND 9`` is
     ``(a = x) BETWEEN 0 AND 9`` for the engine): a rewrite of the operand sqlglot sees would edit another expression. Every

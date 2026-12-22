@@ -511,8 +511,30 @@ class _Rewriter:
         """Whether every operand is read without an affinity already (a trigger row, an expression)."""
         return all(self._affinities(n)[1] == "NONE" for n in nodes)
 
+    def _listed(self, node: sqlglot_exp.In) -> List[sqlglot_exp.Expr]:
+        """The values of ``node``: ``IN (VALUES (1), (2))`` is the list ``IN (1, 2)`` (``IN ((1, 2), (3, 4))`` for a row
+        value) where no value has an affinity of its own: the engine compares the operand with the values of a list as
+        ``a = +x`` and with those of a VALUES as ``a = x``, which differ for a column or a CAST
+        (test_sqlite_expression_fidelity.InListTests)."""
+        values = node.args.get("expressions") or []
+        if len(values) != 1 or not isinstance(values[0], sqlglot_exp.Values):
+            return values
+        width = len(self._peel(node.this).expressions) if isinstance(self._peel(node.this), sqlglot_exp.Tuple) else 1
+        rows = values[0].expressions
+        if any(not isinstance(row, sqlglot_exp.Tuple) or len(row.expressions) != width for row in rows):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        listed = [row if width > 1 else row.expressions[0] for row in rows]
+        # a value that has an affinity of its own (a column, a CAST) is compared by it in a VALUES and by none in a list
+        if any(self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+        node.set("expressions", listed)
+        self.changed = True
+        return listed
+
     def _in(self, node: sqlglot_exp.In) -> None:
-        values = node.args.get("expressions")
+        values = self._listed(node)
+        if not values and node.args.get("query") is None:
+            return  # ``x IN ()`` is false and ``x NOT IN ()`` true whatever x is: nothing is compared
         if (node.args.get("query") is not None or not values) and isinstance(self._peel(node.this), sqlglot_exp.Tuple):
             if any(self.carried(c) is not None for c in node.this.find_all(sqlglot_exp.Column)):
                 raise AffinityUnresolved(node.sql(dialect="sqlite"))

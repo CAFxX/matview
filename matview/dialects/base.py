@@ -7851,8 +7851,8 @@ class DialectBaseMixin(MixinHost):
                 f"{str(exc)[:120]!r}. Converting an operand as the original view's column does repeats it, and a "
                 f"comparison inside an operand is repeated with it (five times per level of nesting), so the "
                 f"maintenance SQL would grow without bound. "
-                f"Remedy: move the inner expression into a generated column or a subquery column, so that the "
-                f"comparison compares a column."
+                f"Remedy: move the inner expression into a generated column of the table, so that the comparison "
+                f"compares a column."
             ) from exc
         except UnfaithfulReading as exc:
             raise UnsupportedMaterializedViewError(

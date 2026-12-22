@@ -1647,7 +1647,7 @@ Requirements and behaviour:
   compared with a subquery), an explicit `COLLATE` inside an expression, or an
   operand of more than 400 syntax nodes that the conversion would repeat
   (comparisons nested more than three deep: move the inner expression into a
-  generated column or a subquery column), or operators written without parentheses
+  generated column of the table), or operators written without parentheses
   that sqlglot, which reads the view, ranks otherwise than SQLite (`a = x BETWEEN 0
   AND 9` is `(a = x) BETWEEN 0 AND 9` for SQLite; write the grouping). The ranking
   is SQLite's own table, checked against the engine for every pair of operators

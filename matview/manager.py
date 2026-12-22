@@ -3385,18 +3385,42 @@ class MaterializedViewManager:
             for _, declared, collation in expected
         ]
         if stored != wanted:
-            names = [n for n, _, _ in expected]
-            diff = "; ".join(
-                f"{names[i] if i < len(names) else '?'}: stored {stored[i] if i < len(stored) else 'nothing'}, "
-                f"original {wanted[i] if i < len(wanted) else 'nothing'}"
-                for i in range(max(len(stored), len(wanted)))
-                if stored[i:i + 1] != wanted[i:i + 1]
-            )
             raise UnsupportedMaterializedViewError(
-                f"View {p.view_name!r}: matview would give its columns another affinity or collation than the view "
-                f"has ({diff}); a comparison would select other rows. Nothing was registered. This is a matview "
-                f"defect: please report it."
+                self._stored_sqlite_columns_refusal(p.view_name, [n for n, _, _ in expected], stored, wanted)
             )
+
+    @staticmethod
+    def _stored_sqlite_columns_refusal(
+        view_name: str, names: Sequence[str], stored: Sequence[Tuple[str, str]], wanted: Sequence[Tuple[str, str]]
+    ) -> str:
+        """Why the store of a view cannot be registered: its column would be bound with another affinity or collation
+        than the view's, which decides what a comparison on the materialized view selects. A limitation of the shape the
+        store is built for, never of the user's view; the remedy spells what the view's column has, so that the store
+        declares it."""
+        differing = [i for i in range(max(len(stored), len(wanted))) if stored[i : i + 1] != wanted[i : i + 1]]
+        diff = "; ".join(
+            f"{names[i] if i < len(names) else '?'}: stored {stored[i] if i < len(stored) else 'nothing'}, "
+            f"view {wanted[i] if i < len(wanted) else 'nothing'}"
+            for i in differing
+        )
+        fixes = []
+        for i in differing:
+            if i >= len(stored) or i >= len(wanted) or i >= len(names):
+                continue
+            if stored[i][1] != wanted[i][1]:
+                fixes.append(f"{names[i]}: write the collation the view's column has, `<expression> COLLATE {wanted[i][1]}`")
+            if stored[i][0] != wanted[i][0]:
+                fixes.append(
+                    f"{names[i]}: give the expression the affinity of the view's column, `CAST(<expression> AS {wanted[i][0]})`"
+                    if wanted[i][0] != "NONE"
+                    else f"{names[i]}: drop its affinity, `+<expression>`"
+                )
+        return (
+            f"View {view_name!r}: the materialized view would store its column(s) under another affinity or collation than "
+            f"the view's ({diff}), so a comparison on it would select other rows. Nothing was registered. This is a "
+            f"limitation of the store matview builds for this shape, not an error in the view. Remedy: "
+            f"{'; '.join(fixes) or 'select a column of a base table'}."
+        )
 
     def _stored_plan(
         self,
