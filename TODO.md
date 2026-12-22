@@ -489,20 +489,12 @@ Crafted identifier, keyword, quoting and schema cases (focus 6), each reproduced
 
 ### P1
 
-- [ ] **H22-04 MariaDB 10.11.14: a column named `start` (quoted or not) fails registration with a raw `1054 Unknown column 'BEGIN' in 'SELECT'`.**
-  - Repro: `CREATE TABLE t (id int PRIMARY KEY, g int, start int)`, register `SELECT id, start FROM t` or `` SELECT id, `start` FROM t `` or `SELECT start, COUNT(*) AS n FROM t GROUP BY start`. With `start` in arithmetic or `WHERE` it is a raw sqlglot `ParseError` instead. SQLite and PostgreSQL are exact for the same views.
-  - Somewhere the generated SQL spells the column `BEGIN`. A table with both `start` and `begin` columns still raises (not silently read from `begin`), but `start` is a common column name.
-  - Expected: maintained exactly (it is exact on the other engines), or a refusal with a remedy.
-
 ### P2
 
 - [ ] **H22-05 Raw driver errors for output names that collide with matview's columns, and for duplicate output names (SQLite 3.55.0, PostgreSQL 16.16, MariaDB 10.11.14).**
   - `SELECT g AS __mv_pk, COUNT(*) AS n FROM t GROUP BY g` (also `COUNT(*) AS __mv_pk`, `SELECT DISTINCT g AS __mv_pk` or `AS __mv_row_count`, and a base column named `__mv_pk` used as the group key) raises `DuplicateColumn` / `duplicate column name` / 1060. On SQLite also `AS __mv_fold_dirty` on a grouped `SUM`.
   - SQLite accepts duplicate output names in a view (`SELECT g AS a, v AS a, id FROM t` names them `a`, `a:1`); matview raises a raw `duplicate column name: a`.
   - Expected: internal columns that cannot clash with output names (or renamed when they would), else a refusal with the rename remedy.
-- [ ] **H22-06 PostgreSQL 16.16: a column named `set` inside a hidden `HAVING` aggregate is typed wrong.**
-  - Repro: `CREATE TABLE t (id int PRIMARY KEY, g int, set int)`, register `SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MAX(set) > 0` (or `MIN`): raw `UndefinedFunction: operator does not exist: text > integer` on the hidden `__mv_elem_1`. `HAVING SUM(set) > 0` is refused as `FLOAT_PLAN_DEPENDENT_REFUSED` over an `int` column. The same views over a column named `v`, `year` or `values` are exact, and a projected `MAX(set)` is exact.
-  - Expected: take the hidden aggregate's type from the engine (bound view), or refuse with a remedy.
 - [ ] **H22-07 Unquoted keyword column names raise raw sqlglot `ParseError` on every engine** (extends the SQLite operator item of merge train 3 above): a column named `any`, `qualify`, `glob`, `pivot`, `unpivot`, `tablesample` (all engines that accept it), `lateral`, `ilike` (SQLite, MariaDB), `xor`, `regexp`, `rlike` (SQLite, PostgreSQL), `cross`, `outer`, `like` (SQLite), `notnull` (MariaDB), `values` in arithmetic (PostgreSQL), and `cube`/`rollup` as a `GROUP BY` key fail registration of `SELECT id, any FROM t`, `WHERE any > 1`, `SUM(any)` and the like with a raw `ParseError` or "could not parse ... fell back to an unparsed 'CREATE' node". Each name is accepted by the engine in that position. Expected: resolve the column, or refuse with the remedy to quote it.
 - [ ] **H22-08 SQLite 3.55.0: a TEMP table shadowing the source at registration is reported as a matview defect.** Repro: `CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER) STRICT`, then on the registering connection `CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)`, and register `SELECT g, SUM(v) AS s FROM main.t GROUP BY g`: "the maintenance triggers matview installed do not match the tables the engine reports the view reads (triggers missing) ... This is a matview defect: please report it." (An unqualified `FROM t` gets the proper session-dependence refusal.) Expected: maintain `main.t`, or the temporary-table refusal with its remedy.
 
