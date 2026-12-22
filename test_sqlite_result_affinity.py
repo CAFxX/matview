@@ -91,10 +91,14 @@ def _sequence(cur: sqlite3.Cursor, sql: str, params: Sequence[Any] = ()) -> List
     return [tuple(_norm(v) for v in r) for r in cur.execute(sql, tuple(params)).fetchall()]
 
 
-def read_differences(cur: sqlite3.Cursor, mv: str, live: str) -> List[str]:
+def read_differences(cur: sqlite3.Cursor, mv: str, live: str, unpushed: Optional[str] = None) -> List[str]:
     """Every observable difference between the relation ``mv`` and the live view ``live`` (empty when none).
 
-    Each read runs on both relations; a read that fails on exactly one of them is a difference too."""
+    Each read runs on both relations; a read that fails on exactly one of them is a difference too. ``unpushed`` is
+    the live view behind a ``LIMIT -1``, which SQLite does not push a filter into: for a compound select whose arms
+    differ in affinity the live view's own answer depends on that plan (a filter on the view is compared by each
+    arm's affinity when pushed into the arms, by the view's when not), and a read of ``mv`` is correct when it equals
+    the answer of either plan."""
     names = [r[1] for r in cur.execute(f"PRAGMA table_info({_q(live)})").fetchall()]
     if len(names) != len(cur.execute(f"PRAGMA table_info({_q(mv)})").fetchall()):
         return [f"column count: live {len(names)}"]
@@ -108,12 +112,12 @@ def read_differences(cur: sqlite3.Cursor, mv: str, live: str) -> List[str]:
     def compare(label: str, template: str, params: Sequence[Any] = (), ordered: bool = False) -> None:
         read = _sequence if ordered else _rows
         answers = []
-        for relation in (mv, live):
+        for relation in (mv, live, *([unpushed] if unpushed else [])):
             try:
                 answers.append(read(cur, template.format(R=_q(relation)), params))
             except sqlite3.Error as exc:
                 answers.append([f"error: {exc}"])
-        if answers[0] != answers[1]:
+        if answers[0] not in answers[1:]:
             found.append(f"{label} {tuple(params)!r}: materialized {answers[0][:3]} live {answers[1][:3]}")
 
     compare("rows", f"SELECT {shown} FROM {{R}}")
@@ -200,6 +204,7 @@ class Fixture:
             except sqlite3.Error as exc:  # e.g. a STRICT store that rejects a value the live column holds
                 raise AssertionError(f"{select}: registration failed: {exc}") from exc
         self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        self.conn.execute("CREATE TEMP VIEW lv_unpushed AS SELECT * FROM lv LIMIT -1")
         self.cur = self.conn.cursor()
 
     @staticmethod
@@ -216,7 +221,7 @@ class Fixture:
         )
 
     def differences(self) -> List[str]:
-        found = read_differences(self.cur, "mv", "lv")
+        found = read_differences(self.cur, "mv", "lv", "lv_unpushed")
         mv_aff, live_aff = column_affinities(self.cur, "mv"), column_affinities(self.cur, "lv")
         if mv_aff != live_aff:
             found.append(f"affinity: materialized {mv_aff} live {live_aff}")
@@ -543,9 +548,9 @@ class ResultColumnTests(unittest.TestCase):
             return str(exc)
         self.fail(f"{select} was registered")
 
-    def leftovers(self, select: str) -> List[str]:
+    def leftovers(self, select: str, schema: str = SCHEMA_LOOSE) -> List[str]:
         conn = sqlite3.connect(":memory:")
-        conn.executescript(SCHEMA_LOOSE)
+        conn.executescript(schema)
         conn.commit()
         try:
             with warnings.catch_warnings():
@@ -553,26 +558,80 @@ class ResultColumnTests(unittest.TestCase):
                 MaterializedViewManager(conn, dialect=Dialect.SQLITE).register_view(f"CREATE VIEW mv AS {select};")
         except UnsupportedMaterializedViewError:
             pass
-        names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name NOT IN ('t', 'u') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__matview_catalog%'")]
+        names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name NOT IN ('t', 'u', 'pu') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__matview_catalog%'")]
         conn.close()
         return names
 
-    def test_compound_arms_that_disagree_on_affinity_are_refused_with_a_remedy(self) -> None:
-        for select in (
-            "SELECT gi AS a FROM t UNION ALL SELECT gr FROM t",
-            "SELECT gi AS a FROM t UNION ALL SELECT 0",
-            "SELECT gt AS a FROM t UNION ALL SELECT gi + 0 FROM t",
-            "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gt FROM t)",
-            "SELECT t.id, d.c FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
+    def test_numeric_arms_a_stored_column_would_convert_are_refused_with_a_remedy(self) -> None:
+        """SQLite keeps the INTEGER affinity of the first arm of ``gi UNION ALL gr`` and returns the REAL arm's 5.0 as
+        it is, which an INTEGER table column would store as 5: no stored column can be this column."""
+        setup = "CREATE VIEW pu AS SELECT gi AS x FROM t UNION ALL SELECT gr FROM t;"
+        for select, schema in (
+            ("SELECT gi AS a FROM t UNION ALL SELECT gr FROM t", SCHEMA_LOOSE),
+            ("SELECT gi AS a FROM t UNION ALL SELECT gr FROM t UNION ALL SELECT gn FROM t", SCHEMA_LOOSE),
+            ("SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gr FROM t) AS d", SCHEMA_LOOSE),
+            ("SELECT x FROM pu", SCHEMA_LOOSE + setup),
         ):
             with self.subTest(select=select):
-                self.assertIn("Remedy: make the arms return the same affinity", self.refusal(select))
-                self.assertEqual(self.leftovers(select), [], "a refused registration must leave nothing behind")
+                message = self.refusal(select, schema=schema)
+                self.assertIn("values that its table column would change", message)
+                self.assertIn("unary plus", message)
+                self.assertEqual(self.leftovers(select, schema), [], "a refused registration must leave nothing behind")
 
-    def test_converting_affinities_are_stored_only_for_columns_of_base_tables(self) -> None:
-        """A REAL or NUMERIC table column converts what is written (CAST(x AS NUMERIC) of 5.0 is the REAL 5.0, a
-        NUMERIC column stores the integer 5; CAST('-0.0' AS REAL) is -0.0, a REAL column stores 0.0): refused, unless
-        the value comes from a column of a base table, which converted it already."""
+    def test_the_remedy_of_a_refused_compound_registers_and_is_equal_to_the_live_view(self) -> None:
+        for select in (
+            "SELECT +gi AS a FROM t UNION ALL SELECT +gr FROM t",
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_compound_columns_of_mixed_affinity_are_stored_without_one(self) -> None:
+        """The live view answers a filter on ``gi UNION ALL w`` by how SQLite plans it (compared by each arm's affinity
+        when pushed into the arms, by the view's when not): the default guarantee is any plan-admissible result, and
+        the stored column without affinity equals the unpushed read (``read_differences`` accepts either)."""
+        for select in (
+            "SELECT gi AS a FROM t UNION ALL SELECT w FROM u",  # INTEGER + TEXT
+            "SELECT gn AS a FROM t UNION ALL SELECT gt FROM t",  # NUMERIC + TEXT
+            "SELECT gt FROM t UNION ALL SELECT 'total'",  # TEXT + literal
+            "SELECT gr AS a FROM t UNION ALL SELECT NULL",  # REAL + NULL
+            "SELECT NULL AS a UNION ALL SELECT gr FROM t",
+            "SELECT gr AS a FROM t UNION ALL SELECT gi FROM t",  # REAL + INTEGER
+            "SELECT gi AS a FROM t UNION ALL SELECT gt FROM t UNION ALL SELECT gb FROM t",  # three arms
+            "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gt FROM t) AS d",  # nested
+            "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT gt FROM t)",  # an unaliased derived table
+            "SELECT gi AS a FROM t UNION SELECT gt FROM t",
+            "SELECT gn AS a FROM t INTERSECT SELECT gt FROM t",
+            "SELECT gn AS a FROM t EXCEPT SELECT gt FROM t",
+            "SELECT gi AS a FROM t UNION ALL SELECT gt FROM t ORDER BY 1 LIMIT 5",
+            "SELECT t.id, d.c FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
+            "SELECT gi AS a FROM t UNION ALL SELECT 0",  # an integer literal is what an INTEGER column holds
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_compound_arms_that_agree_are_maintained(self) -> None:
+        for select in (
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
+            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT NULL, NULL",  # NULL has no affinity and matches nothing
+            "SELECT gi AS a FROM t UNION ALL SELECT CAST(0 AS INTEGER)",
+            "SELECT 1 AS a, gt AS b FROM t UNION ALL SELECT 2, w FROM u",
+            "SELECT id FROM t WHERE gi IN (SELECT gi FROM t UNION ALL SELECT gt FROM t)",  # a predicate, not an output
+            "SELECT t.id, d.c || 'x' AS e FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
+            "WITH c AS (SELECT gi AS x FROM t UNION SELECT gt FROM t) SELECT id FROM t WHERE gt IN (SELECT x FROM c)",
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
+    def test_a_derived_table_that_is_aggregated_is_not_refused_whatever_its_alias(self) -> None:
+        for alias in ("AS d", ""):
+            with self.subTest(alias=alias):
+                self.check(f"SELECT g, SUM(x) AS s FROM (SELECT gt AS g, x FROM t UNION ALL SELECT w, k FROM u) {alias} GROUP BY g")
+
+    def test_converting_affinities_are_stored_without_one_and_read_through_the_cast(self) -> None:
+        """A REAL or NUMERIC table column converts what is written (CAST(5.0 AS NUMERIC) is the REAL 5.0, a NUMERIC
+        column stores the integer 5; CAST('-0.0' AS REAL) is -0.0, a REAL column stores 0.0): a CAST is stored in a
+        column without affinity and read through the same CAST, whatever it casts, and a column of a base table is
+        stored with its affinity (it converted already)."""
         for select in (
             "SELECT id, CAST(gr AS NUMERIC) AS k FROM t",
             "SELECT id, CAST(gt AS REAL) AS r FROM t",
@@ -580,38 +639,68 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT CAST(gb AS NUMERIC) AS k FROM t",  # a BLOB column holds REALs and BLOBs
             "SELECT id, CAST(gt || '' AS REAL) AS r FROM t",
             "SELECT gt, CAST(SUM(v) AS NUMERIC) AS s FROM t GROUP BY gt",  # a REAL sum can be integral
+            "SELECT gt, CAST(COUNT(*) AS NUMERIC) AS d FROM t GROUP BY gt",  # NUMERIC, not REAL: stays an integer
             "SELECT d.r FROM (SELECT DISTINCT CAST(gt AS REAL) AS r FROM t) AS d",
             "WITH c AS (SELECT DISTINCT CAST(gt AS REAL) AS r FROM t) SELECT r FROM c",
-        ):
-            with self.subTest(select=select):
-                message = self.refusal(select)
-                self.assertIn("not a column of a base table", message)
-                self.assertIn("Remedy:", message)
-        for select in (
             "SELECT gr, gn, gv, id FROM t",
             "SELECT * FROM t",
             "SELECT t.gr AS a, u.w FROM t JOIN u ON u.k = t.gi",
             "SELECT gn, COUNT(*) AS c FROM t GROUP BY gn",
             "SELECT DISTINCT gr FROM t",
-            "SELECT +CAST(gt AS REAL) AS r, CAST(gt AS INTEGER) AS i, CAST(gi AS TEXT) AS s FROM t",  # the remedies
-            "SELECT CAST(gt AS NUMERIC) AS a, CAST(gi AS NUMERIC) AS b, CAST(gn AS DECIMAL(5, 2)) AS c FROM t",  # stored as is
+            "SELECT +CAST(gt AS REAL) AS r, CAST(gt AS INTEGER) AS i, CAST(gi AS TEXT) AS s FROM t",
+            "SELECT CAST(gt AS NUMERIC) AS a, CAST(gi AS NUMERIC) AS b, CAST(gn AS DECIMAL(5, 2)) AS c FROM t",
             "SELECT CAST(gi AS REAL) AS a, CAST(gr AS DOUBLE) AS b, CAST(gr AS FLOAT) AS c FROM t",
-            "SELECT gt, CAST(SUM(v) AS REAL) AS a, CAST(TOTAL(x) AS REAL) AS b, CAST(AVG(v) AS REAL) AS c FROM t GROUP BY gt",  # never -0.0
+            "SELECT gt, CAST(SUM(v) AS REAL) AS a, CAST(TOTAL(x) AS REAL) AS b, CAST(AVG(v) AS REAL) AS c FROM t GROUP BY gt",
             "SELECT CAST(gt AS NUMERIC) AS k, COUNT(*) AS c FROM t GROUP BY CAST(gt AS NUMERIC)",
+            "SELECT CAST(gi AS REAL) AS a FROM t UNION ALL SELECT CAST(gt AS NUMERIC) FROM t",
         ):
             with self.subTest(select=select):
                 self.check(select)
 
-    def test_compounds_inside_plain_views_and_with_stars_are_refused(self) -> None:
-        for select, setup in (
-            ("SELECT x FROM pu", "CREATE VIEW pu AS SELECT gi AS x FROM t UNION ALL SELECT gr FROM t"),
-            ("SELECT d.g AS z FROM (SELECT * FROM one UNION ALL SELECT gi FROM t) AS d", "CREATE TABLE one (g TEXT)"),
+    def test_a_column_that_is_cast_in_some_arms_and_not_in_others_is_refused(self) -> None:
+        for select in (
+            "SELECT CAST(gi AS REAL) AS a FROM t UNION ALL SELECT gr FROM t",
+            "SELECT gr AS a FROM t UNION ALL SELECT CAST(gi AS REAL) FROM t",
         ):
             with self.subTest(select=select):
-                self.assertIn("arms of a compound SELECT", self.refusal(select, schema=SCHEMA_LOOSE + setup + ";"))
+                self.assertIn("values that its table column would change", self.refusal(select))
 
-    def test_a_compound_in_a_cte_that_is_only_read_by_a_predicate_is_not_refused(self) -> None:
-        self.check("WITH c AS (SELECT gi AS x FROM t UNION SELECT gt FROM t) SELECT id FROM t WHERE gt IN (SELECT x FROM c)")
+    def run_cast_case(self, schema: str, rows: Sequence[Tuple[int, Dict[str, Any]]], select: str,
+                      writes: Sequence[Tuple[str, Sequence[Any]]] = ()) -> None:
+        fixture = Fixture(select, schema=schema, rows=rows)
+        try:
+            self.assertEqual(fixture.differences(), [], f"{select}: after population")
+            for sql, params in writes:
+                fixture.conn.execute(sql, params)
+                self.assertEqual(fixture.differences(), [], f"{select}: after {sql}")
+        finally:
+            fixture.close()
+
+    def test_casts_of_values_a_column_of_the_cast_affinity_would_convert(self) -> None:
+        """The three values the earlier declaration (the affinity of the CAST, with an accept list of operands) got
+        wrong: a float-spelled integer under NUMERIC (the live value is the REAL 1e+16, not the integer), -0.0 under
+        REAL from text that starts with a number, and the average of -5e-324 and 0.0."""
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, i INTEGER, r REAL);"
+        text = [(1, {"g": "1e16", "i": "-0.0x", "r": "-0.0x"}), (2, {"g": "5.0", "i": 5, "r": 2.5}), (3, {"g": "5", "i": None, "r": 0.0})]
+        for select in (
+            "SELECT id, CAST(g AS NUMERIC) AS c FROM t",
+            "SELECT CAST(g AS NUMERIC) AS c, COUNT(*) AS n FROM t GROUP BY CAST(g AS NUMERIC)",
+            "SELECT id, CAST(i AS REAL) AS c FROM t",
+            "SELECT id, CAST(r AS REAL) AS c FROM t",
+            "SELECT id, CAST(r AS DECIMAL(10, 2)) AS c FROM t",
+        ):
+            with self.subTest(select=select):
+                self.run_cast_case(schema, text, select, [
+                    ("INSERT INTO t VALUES (4, '1e16', '-0.0x', '-0.0x')", ()),
+                    ("UPDATE t SET g = '5.0', i = '-0.0', r = 5.0 WHERE id = 1", ()),
+                    ("DELETE FROM t WHERE id = 2", ()),
+                ])
+        averages = [(1, {"g": "a", "r": -5e-324}), (2, {"g": "a", "r": 0.0}), (3, {"g": "b", "r": 1.5})]
+        schema_r = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, r REAL);"
+        self.run_cast_case(
+            schema_r, averages, "SELECT g, CAST(AVG(r) AS REAL) AS a FROM t GROUP BY g ORDER BY g LIMIT 5",
+            [("INSERT INTO t VALUES (4, 'b', -5e-324)", ()), ("DELETE FROM t WHERE id = 3", ())],
+        )
 
     def test_an_offline_plan_has_the_columns_a_registration_has(self) -> None:
         from matview import generate_materialized_view
@@ -635,19 +724,6 @@ class ResultColumnTests(unittest.TestCase):
                 generate_materialized_view("CREATE TABLE t (id INTEGER PRIMARY KEY, gt TEXT, n INT GENERATED BY DEFAULT AS IDENTITY);", view, dialect=Dialect.SQLITE)
         conn.close()
 
-    def test_compound_arms_that_agree_are_maintained(self) -> None:
-        for select in (
-            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
-            "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT NULL, NULL",  # NULL has no affinity and matches nothing
-            "SELECT gi AS a FROM t UNION ALL SELECT CAST(0 AS INTEGER)",  # the remedy of the refusal above
-            "SELECT 1 AS a, gt AS b FROM t UNION ALL SELECT 2, w FROM u",
-            "SELECT id FROM t WHERE gi IN (SELECT gi FROM t UNION ALL SELECT gt FROM t)",  # a predicate, not an output
-            # a derived table that reaches the output only inside an expression: no comparison sees its affinity
-            "SELECT t.id, d.c || 'x' AS e FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
-        ):
-            with self.subTest(select=select):
-                self.check(select)
-
     def test_a_custom_collation_is_declared_on_the_stored_column(self) -> None:
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT COLLATE REVERSE, v INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY);"
         rows = [(i, {"c": c, "v": i}) for i, c in enumerate(["a", "b", "c", "B"], 1)]
@@ -655,7 +731,7 @@ class ResultColumnTests(unittest.TestCase):
             with self.subTest(select=select):
                 fixture = Fixture(select, schema=schema, rows=rows)
                 try:
-                    self.assertIn("COLLATE REVERSE", self.stored_sql(fixture, "__matview_store_mv"))
+                    self.assertIn('COLLATE "REVERSE"', self.stored_sql(fixture, "__matview_store_mv"))
                     # a < b < c under BINARY; the reverse collation orders the stored column the other way.
                     self.assertEqual(
                         [r[0] for r in fixture.conn.execute("SELECT c FROM mv ORDER BY c")],

@@ -21,7 +21,7 @@ from ..engines import (
     ascii_fold,
 )
 from ..logical_ir import SelectItem
-from ..sqlite_affinity import sqlite_result_affinity
+from ..sqlite_affinity import Stored, result_storage, sqlite_result_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
     _sqlite_type_affinity,
@@ -71,34 +71,65 @@ def _ends_declared_type(token: Any) -> bool:
 
 
 def _quote_collation(name: str) -> str:
-    return name if name.isidentifier() else _quote_identifier(name)
+    return _quote_identifier(name)
 
 
 class SQLiteDialectMixin(MixinHost):
-    def _sqlite_result_columns_by_name(self) -> Dict[str, Tuple[str, str]]:
-        """``{lower-case output column: (affinity, collation)}`` of the original view's columns as the engine
-        bound them (empty offline). A column of the materialized view that a user reads must have exactly these:
-        the affinity decides how a comparison converts its operand and the collation which values are equal."""
+    def _sqlite_base_column_affinities(self, table: str) -> Optional[Dict[str, str]]:
+        """``{lower-case column: affinity}`` of the base table ``table``, in column order, or None when it is not one."""
+        schema = self._schemas_lower.get(table.lower())
+        if schema is None:
+            return None
+        return {name.lower(): _sqlite_type_affinity(col.data_type) for name, col in schema.columns.items()}
+
+    def _sqlite_result_columns_by_name(self) -> Dict[str, Tuple[str, str, Stored]]:
+        """``{lower-case output column: (affinity, collation, how it is stored)}`` of the original view's columns as the
+        engine bound them (empty offline without a connection). A column of the materialized view that a user reads
+        must have exactly the affinity and the collation: the first decides how a comparison converts its operand and
+        the second which values are equal. A column that cannot be stored under them is refused."""
         bound = self.view.sqlite_result_columns
-        aliases = [item.alias.lower() for item in self.view.select_items]
+        if not bound:
+            return {}
+        classes = [sqlite_result_affinity(declared) for _, declared, _ in bound]
+        storage, problems = result_storage(self.view.raw_select_sql, classes, self._sqlite_base_column_affinities)
+        if problems:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.view.view_name!r}: a table column cannot hold what the view returns under the affinity "
+                f"of the view's column ({'; '.join(problems)}), and a filter on the materialized view would select "
+                f"other rows than the same filter on the view. Remedy: read a column of a base table, or "
+                f"CAST(<expression> AS REAL|NUMERIC) as the only thing the column is, or give the arms of a compound "
+                f"select columns of the same affinity (CAST them), or drop the affinity with a unary plus, for "
+                f"example +<expression>."
+            )
         # The i-th select item is the i-th column of the view, whatever the engine calls an unaliased expression; a
         # definition with a ``*`` is keyed by the engine's names, which the expanded columns take.
+        aliases = [item.alias.lower() for item in self.view.select_items]
         names = aliases if len(aliases) == len(bound) else [name for name, _, _ in bound]
-        out: Dict[str, Tuple[str, str]] = {}
-        for name, (_, declared, collation) in zip(names, bound):
-            out.setdefault(name, (sqlite_result_affinity(declared), collation.upper()))
+        out: Dict[str, Tuple[str, str, Stored]] = {}
+        for name, klass, (_, _, collation), how in zip(names, classes, bound, storage):
+            out.setdefault(name, (klass, collation.upper(), how))
         return out
 
-    def _sqlite_declare_result_columns(self, col_defs_sql: List[str]) -> List[str]:
-        """``col_defs_sql`` of the backing table with every stored output column declared with the affinity and the
-        collation of the same column of the original view.
+    def _sqlite_read_as(self, column: str, stored: str) -> Optional[str]:
+        """How the reader view reads the stored output column ``column`` (``stored`` is how the caller spells it) when
+        that is not as it is stored: ``STRIPPED`` ones behind a unary plus (a table column always has an affinity, an
+        expression none: ``COUNT(*)``, ``TOTAL(x)``) and ``CAST`` ones through ``CAST(c AS REAL|NUMERIC)``, which gives
+        them the affinity and returns what the cast returned. None for a column read as stored."""
+        expected = self._sqlite_result_columns_by_name().get(column.lower())
+        if expected is None:
+            return None
+        klass, _, how = expected
+        if how == Stored.STRIPPED:
+            return f"+{stored}"
+        if how == Stored.CAST:
+            return f"CAST({stored} AS {klass})"
+        return None
 
-        A value that the original view returns from a column that has an affinity already is what that affinity
-        makes of it (a stored copy converts nothing), so declaring the affinity stores it unchanged (compound
-        selects whose arms disagree, the one exception, are refused when the view is bound). A column
-        of no affinity at all (an expression, an aggregate: ``NONE``, which no table column can be declared with)
-        keeps the declaration it has: the reader view strips the affinity of what it reads
-        (``_sqlite_strip_reader_affinity``)."""
+    def _sqlite_declare_result_columns(self, col_defs_sql: List[str]) -> List[str]:
+        """``col_defs_sql`` of the backing table with every stored output column declared as ``Stored`` says: with the
+        affinity of the same column of the original view (``DECLARED``), without any (``RAW``, ``CAST``) or as it is
+        (``STRIPPED``: an expression, which no table column can be declared like; the reader strips the affinity of
+        what it reads). Each carries the view's collation."""
         wanted = self._sqlite_result_columns_by_name()
         strict_sources = self._sqlite_sources_are_strict()
         strict_types: Dict[str, str] = {}
@@ -109,21 +140,21 @@ class SQLiteDialectMixin(MixinHost):
             if name not in wanted:
                 out.append(line)
                 continue
-            affinity, collation = wanted[name]
+            affinity, collation, how = wanted[name]
             end = next((i for i, t in enumerate(tokens[1:], 1) if _ends_declared_type(t)), len(tokens))
             type_tokens = tokens[1:end]
             declared = [t.text.upper() for t in type_tokens]
-            # ANY is a type of STRICT tables (no affinity); this table is not one, where the word is a NUMERIC type.
-            current = "NUMERIC" if declared == ["ANY"] else _sqlite_type_affinity(" ".join(declared))
+            current = _sqlite_type_affinity(" ".join(declared))
             head = line[: type_tokens[0].start] if type_tokens else line.rstrip() + " "
             tail = line[type_tokens[-1].end + 1 :] if type_tokens else ""
             declaration = line[type_tokens[0].start : type_tokens[-1].end + 1] if type_tokens else ""
-            if affinity != "NONE" and current != affinity:
+            if how in (Stored.RAW, Stored.CAST):
+                declaration = _AFFINITY_DECLARED_TYPE["BLOB"]
+            elif how == Stored.DECLARED and current != affinity:
                 declaration, current = _AFFINITY_DECLARED_TYPE[affinity], affinity
-            if strict_sources and current in _STRICT_RESULT_TYPES:
+            if how == Stored.DECLARED and strict_sources and current in _STRICT_RESULT_TYPES:
                 # the canonical declaration (VARCHAR, DOUBLE, BIGINT have these affinities too) is what STRICT maps
-                if affinity != "NONE":
-                    declaration = _AFFINITY_DECLARED_TYPE[current]
+                declaration = _AFFINITY_DECLARED_TYPE[current]
                 strict_types[name] = _STRICT_RESULT_TYPES[current]
             if collation != "BINARY" and not any(t.token_type == SQLGlotTokenType.COLLATE for t in tokens):
                 declaration += f" COLLATE {_quote_collation(collation)}"
@@ -142,17 +173,16 @@ class SQLiteDialectMixin(MixinHost):
         schemas = (self._schemas_lower.get(name.lower()) for name in self.view.referenced_tables)
         return all(schema is not None and schema.strict for schema in schemas)
 
-    def _sqlite_strip_reader_affinity(self, user_columns: Sequence[str], projection: List[str], stored_as: Callable[[str], str]) -> List[str]:
-        """``projection`` of the reader view with ``+`` in front of each stored output column whose original column
-        has no affinity at all (``COUNT(*)``, ``TOTAL(x)``, an expression): a table column always has one, and unary
-        plus returns the value unchanged without it (and keeps the collation). ``stored_as(name)`` is how the
-        projection spells the stored column ``name``."""
-        wanted = self._sqlite_result_columns_by_name()
+    def _sqlite_reader_projection(self, user_columns: Sequence[str], projection: List[str], stored_as: Callable[[str], str]) -> List[str]:
+        """``projection`` of the reader view with the stored output columns that need it read as their original
+        column is (``_sqlite_read_as``). ``stored_as(name)`` is how the projection spells the stored column ``name``."""
         out = list(projection)
         for i, name in enumerate(user_columns):
-            expected = wanted.get(name.lower())
-            if expected is not None and expected[0] == "NONE" and i < len(out) and out[i] == stored_as(name):
-                out[i] = f"+{out[i]} AS {self._q(name)}"
+            if i >= len(out) or out[i] != stored_as(name):
+                continue
+            read_as = self._sqlite_read_as(name, out[i])
+            if read_as is not None:
+                out[i] = f"{read_as} AS {self._q(name)}"
         return out
 
     def _refuse_sqlite_double_quoted_strings(self) -> None:

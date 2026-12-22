@@ -74,6 +74,7 @@ def _is_word_or_ident_token(tk: Any) -> bool:
 try:
     from sqlglot.dialects.mysql import MySQL as _SQLGlotMySQL
     from sqlglot.dialects.dialect import Dialect as _SQLGlotDialectBase
+    from sqlglot.dialects.sqlite import SQLite as _SQLGlotSQLite
 
     class _MySQLDialect(_SQLGlotMySQL):
         class Tokenizer(_SQLGlotMySQL.Tokenizer):
@@ -89,6 +90,14 @@ try:
                 ),
             }
 
+    class _SQLiteDialect(_SQLGlotSQLite):
+        class Generator(_SQLGlotSQLite.Generator):
+            # sqlglot spells a DECIMAL or NUMERIC type REAL, which has another affinity: ``CAST(x AS NUMERIC)`` keeps
+            # an integer an integer, ``CAST(x AS REAL)`` makes it a float. SQLite derives the affinity of a type from
+            # its name, and NUMERIC (and DECIMAL, which is what NUMERIC parses to) gives the NUMERIC affinity.
+            TYPE_MAPPING = {**_SQLGlotSQLite.Generator.TYPE_MAPPING, sqlglot_exp.DataType.Type.DECIMAL: "NUMERIC"}
+
+    _SQLGlotDialectBase.classes["sqlite"] = _SQLiteDialect
     _SQLGlotDialectBase.classes["mysql"] = _MySQLDialect
     _SQLGlotDialectBase.classes["mariadb"] = _MySQLDialect
 except Exception:

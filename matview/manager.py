@@ -23,7 +23,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 from sqlalchemy.engine import Engine as _SAEngine
 
 from .compiler import IncrementalViewCompiler
-from .sqlite_affinity import compound_problems, sqlite_result_affinity, unstorable_columns
+from .sqlite_affinity import sqlite_result_affinity
 from .native_functions import (
     apply_catalog_classification,
     catalog_set_returning_functions,
@@ -3373,14 +3373,6 @@ class MaterializedViewManager:
         )
         if isinstance(bound, binding.CannotBind):
             raise UnsupportedMaterializedViewError(f"View {p.view_name!r}: the installed view {bound}")
-        refusal = _sqlite_result_refusal(
-            p.view_name,
-            p.view_spec.raw_select_sql,
-            [declared for _, declared, _ in expected],
-            lambda sql: _sqlite_arm_columns(session, sql, self._bind_connect),
-        )
-        if refusal:
-            raise UnsupportedMaterializedViewError(refusal)
         stored = [(sqlite_result_affinity(o.native_type), (o.collation or "BINARY").upper()) for o in bound.outputs]
         wanted = [(sqlite_result_affinity(declared), collation.upper()) for _, declared, collation in expected]
         if stored != wanted:
@@ -6605,39 +6597,6 @@ def _resolve_dialect_and_engine_version(
 
 
 
-def _sqlite_arm_columns(session: Any, sql: str, connect: Any) -> Sequence[str] | str:
-    """The declared types the engine reports for the columns of ``sql`` (one arm of a compound SELECT), or why it
-    cannot report them."""
-    arm = session if isinstance(session, binding.CannotBind) else binding.bind_view(session, sql, connect)
-    return f"{arm}" if isinstance(arm, binding.CannotBind) else [o.native_type for o in arm.outputs]
-
-
-def _sqlite_result_refusal(
-    view_name: str, select_sql: str, declared: Sequence[str], arm_columns: Callable[[str], Sequence[str] | str]
-) -> Optional[str]:
-    """Why a table column cannot hold what the view returns under the view's affinity (the text of the refusal), or
-    None. ``declared`` are the declared types the engine reports for the view's columns."""
-    problems = compound_problems(select_sql, declared, arm_columns)
-    if problems:
-        return (
-            f"View {view_name!r}: the arms of a compound SELECT do not return the same affinity for a column "
-            f"({'; '.join(problems)}). A filter on the view is pushed into each arm and compares by the affinity of "
-            f"the arm's own column, so the live view answers by how SQLite plans the read and no stored column can "
-            f"equal it. Remedy: make the arms return the same affinity, for example "
-            f"CAST(<expression> AS INTEGER|TEXT|REAL|NUMERIC) around the expression of the arm that differs."
-        )
-    unstorable = unstorable_columns(select_sql, declared, arm_columns)
-    if unstorable:
-        return (
-            f"View {view_name!r}: a table column of REAL or NUMERIC affinity converts what is written to it "
-            f"(an integral REAL under NUMERIC, -0.0 under REAL), but the view returns the value of these columns "
-            f"unchanged ({'; '.join(unstorable)}), so no stored column can equal it. Remedy: read a column of a "
-            f"base table, CAST an INTEGER or REAL column to REAL or an INTEGER, REAL or TEXT column to NUMERIC, "
-            f"CAST to INTEGER or TEXT, or drop the affinity with a unary plus, for example +CAST(<expression> AS REAL)."
-        )
-    return None
-
-
 def _load_sqlite_script(conn: sqlite3.Connection, script: str) -> int:
     """Runs the statements of ``script`` on ``conn`` one by one and returns how many SQLite rejected (syntax of another
     engine, a function it does not have): the rest is loaded all the same."""
@@ -6658,8 +6617,7 @@ def _load_sqlite_script(conn: sqlite3.Connection, script: str) -> int:
 
 def _with_offline_sqlite_result_columns(schema_sql: str, spec: ViewSpec) -> ViewSpec:
     """``spec`` with the affinity and the collation of its columns, read from SQLite after loading ``schema_sql`` into
-    a private in-memory database: what a registration on a connection reads, so the plan stores the same columns, and
-    the problems a registration refuses are refused here too (``_sqlite_result_refusal``). A schema text SQLite cannot
+    a private in-memory database: what a registration on a connection reads, so the plan stores the same columns. A schema text SQLite cannot
     load far enough to bind the view gives a plan with the types of the Python model and a warning: such a plan can
     differ from the live view in the rows a filter selects."""
     private = sqlite3.connect(":memory:")
@@ -6675,14 +6633,6 @@ def _with_offline_sqlite_result_columns(schema_sql: str, spec: ViewSpec) -> View
                     raise
                 reason = str(exc)
             else:
-                refusal = _sqlite_result_refusal(
-                    spec.view_name,
-                    spec.raw_select_sql,
-                    [declared for _, declared, _ in bound.sqlite_result_columns],
-                    lambda sql: _sqlite_arm_columns(session, sql, binding.owned_connector(private)),
-                )
-                if refusal:
-                    raise UnsupportedMaterializedViewError(refusal)
                 return bound
         else:
             reason = str(session)

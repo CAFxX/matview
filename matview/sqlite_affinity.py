@@ -1,26 +1,32 @@
-"""Affinity of the columns of a SQLite view, and when a table column can store them unchanged.
+"""How a column of a SQLite view is stored and read back so that it keeps the affinity of the live view's column.
 
-SQLite gives every column of a view an affinity (the affinity of the column or CAST it is, or none for any other
-expression) and a comparison converts its operands by the affinity of the *columns* in it. A stored copy of a view
-column must therefore have the affinity of the view's column; and a table column converts every value written to it
-to its own affinity, so it can have that affinity only when the view returns each value as that affinity makes it.
-Three cases are not:
+A comparison converts its operands by the affinity of the *columns* in it, and every column of a view has one (that of
+the column or ``CAST`` it is, none for any other expression). A stored copy must therefore be read with the same
+affinity, which a table column gives by converting each value written to it. That conversion changes some values the
+live view returns unchanged, so a column is stored in one of four ways (``Stored``), chosen from the affinity the engine
+reports for the view's column and from where its values come from (``output_leaves``):
 
-* a compound SELECT whose arms disagree on the affinity of a column (SQLite reports BLOB or the affinity of the first
-  arm, while the other arms return their own values: ``SELECT int_col UNION ALL SELECT real_col`` returns 5.0 under
-  INTEGER affinity, which a table column would store as 5). A filter on the view is also pushed down into each arm,
-  which compares by the affinity of the arm's own column (``WHERE a = '0'`` is true of the integer 0 of one arm and
-  false of the literal 0 of another), so the live view itself answers by how SQLite plans the read;
-* a ``CAST`` (or a column of a derived table) of ``REAL`` or ``NUMERIC`` affinity: ``CAST(5.0 AS NUMERIC)`` is the
-  REAL 5.0 which a NUMERIC column stores as the integer 5, and ``CAST('-0.0' AS REAL)`` is -0.0 which a REAL column
-  stores as 0.0.
+* ``DECLARED``: the table column has the affinity. The values are what that affinity makes of them already (a column of
+  a base table, a ``CAST`` to INTEGER or TEXT), so storing them converts nothing.
+* ``CAST``: the table column has no affinity and the reader reads it through ``CAST(c AS REAL|NUMERIC)``. The values are
+  results of such a cast, which a REAL or NUMERIC column would convert again (``CAST('1e16' AS NUMERIC)`` is a REAL
+  that a NUMERIC column stores as an integer; ``CAST('-0.0x' AS REAL)`` is -0.0, which a REAL column stores as 0.0)
+  and which the cast does not change a second time.
+* ``RAW``: no affinity, read as stored: the view's column is BLOB (a column declared BLOB or without a type, or the
+  column of a compound select whose arms disagree on text against numbers).
+* ``STRIPPED``: no affinity, read through unary plus, which also gives the column none: the view's column is an
+  expression, and unlike a table column an expression takes the affinity of a TEXT column it is compared with.
 
-Such views are refused (``compound_problems``, ``unstorable_columns``) with a remedy.
+A column that is none of these is refused with a remedy: only a few shapes of REAL and NUMERIC columns (and of
+INTEGER and TEXT columns of a compound select whose arms differ) can be stored so that every value survives, and a
+shape this module cannot trace to its source is not guessed at.
 """
 
 from __future__ import annotations
 
-from typing import Callable, List, Optional, Sequence, Set
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
@@ -28,8 +34,16 @@ from sqlglot import exp as sqlglot_exp
 from .engines import Dialect
 from .sql_frontend import _sqlite_type_affinity, parse_sql_ast
 
-#: Reads the columns of a SELECT: the declared type SQLite reports for each, or why it cannot be read.
-ArmColumns = Callable[[str], "Sequence[str] | str"]
+
+class Stored(str, Enum):
+    DECLARED = "declared"
+    CAST = "cast"
+    RAW = "raw"
+    STRIPPED = "stripped"
+
+
+#: The affinity of each column of a base table (lower-case name to affinity), or None when the table is not known.
+ColumnsOf = Callable[[str], Optional[Dict[str, str]]]
 
 
 def sqlite_result_affinity(declared: str) -> str:
@@ -41,17 +55,33 @@ def sqlite_result_affinity(declared: str) -> str:
     return _sqlite_type_affinity(declared) if declared.strip() else "NONE"
 
 
-def _arms(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
-    """The SELECTs of a compound select, left to right, through parentheses and nested set operations."""
-    while isinstance(node, sqlglot_exp.Subquery) and not node.args.get("alias"):
-        node = node.this
-    if isinstance(node, sqlglot_exp.SetOperation):
-        return _arms(node.this) + _arms(node.expression)
-    return [node]
+@dataclass(frozen=True)
+class Leaf:
+    """Where the values of a view column come from, in one arm of a compound select: ``BASE`` a column of a base table
+    (``affinity`` is its), ``CAST`` the result of a ``CAST`` (``affinity`` is that of its target when sure), ``NULL`` the
+    literal, ``STRING`` a string literal, ``INT`` an integer literal, ``OTHER`` anything else or anything not traced."""
+
+    kind: str
+    affinity: str = ""
 
 
-def _is_star(item: sqlglot_exp.Expr) -> bool:
-    return isinstance(item, sqlglot_exp.Star) or (isinstance(item, sqlglot_exp.Column) and isinstance(item.this, sqlglot_exp.Star))
+_OTHER = Leaf("OTHER")
+
+#: The cast targets whose SQLite spelling (sqlglot renders them INTEGER, TEXT) gives the INTEGER and the TEXT affinity.
+_INTEGER_CAST_TYPES = frozenset(sqlglot_exp.DataType.INTEGER_TYPES) - {sqlglot_exp.DataType.Type.BIT}
+_TEXT_CAST_TYPES = frozenset(sqlglot_exp.DataType.TEXT_TYPES)
+
+#: The affinities of a base column whose values a stored column of the key's affinity keeps unchanged, for a column
+#: that SQLite reports with the key's affinity although the arms of its compound select differ. Found by running every
+#: pair of arms against the live view (a read of it and a read behind ``LIMIT -1``); a REAL arm under an INTEGER or
+#: NUMERIC column is the one that fails (``5.0`` is stored as ``5``), and a numeric arm under TEXT never has this
+#: affinity (SQLite reports BLOB then).
+_STABLE_BASE: Dict[str, FrozenSet[str]] = {
+    "INTEGER": frozenset({"INTEGER", "NUMERIC"}),
+    "NUMERIC": frozenset({"INTEGER", "NUMERIC"}),
+    "REAL": frozenset({"REAL", "INTEGER", "NUMERIC"}),
+    "TEXT": frozenset({"TEXT"}),
+}
 
 
 def _peeled(item: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
@@ -63,215 +93,191 @@ def _peeled(item: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
     return node
 
 
-def _exposed_names(select: sqlglot_exp.Select, names: Set[str]) -> Optional[Set[str]]:
-    """The names under which ``select`` outputs a column of its source named in ``names`` and nothing else (``c``,
-    ``s.c``, with a collation or an alias; ``*`` keeps every name): any expression around it gives the value no
-    affinity, so no comparison sees the affinity of the source column. ``None`` when there is no such item."""
-    out: Set[str] = set()
-    for item in select.expressions:
-        node = _peeled(item)
-        if _is_star(node):
-            return set(names)
-        if isinstance(node, sqlglot_exp.Column) and node.name.lower() in names:
-            out.add(item.alias_or_name.lower())
-    return out or None
+def _is_star(item: sqlglot_exp.Expr) -> bool:
+    return isinstance(item, sqlglot_exp.Star) or (isinstance(item, sqlglot_exp.Column) and isinstance(item.this, sqlglot_exp.Star))
 
 
-def _reaches_output(node: sqlglot_exp.Expr, name: Optional[str], seen: Optional[Set[str]] = None) -> bool:
-    """Whether the column ``name`` of the set operation (or the derived table) ``node`` (``None``: unknown) can reach
-    an output column with its affinity: false inside a predicate (``IN (...)``, ``EXISTS (...)``, WHERE, HAVING, an ON
-    condition), where only comparisons see its values, for a derived table whose column is output only inside an
-    expression, and for a CTE every reference of which is one of these."""
-    names = None if name is None else {name}
-    child, cur = node, node.parent
-    pending = isinstance(node, sqlglot_exp.Table)
-    seen = seen if seen is not None else set()
-    while cur is not None:
-        if isinstance(cur, (sqlglot_exp.Where, sqlglot_exp.Having, sqlglot_exp.In, sqlglot_exp.Exists)):
-            return False
-        if isinstance(cur, sqlglot_exp.Join) and cur.args.get("on") is child:
-            return False
-        if isinstance(cur, sqlglot_exp.CTE):
-            cte = cur.alias.lower()
-            if cte in seen:
-                return True
-            root = cur.root()
-            uses = [t for t in root.find_all(sqlglot_exp.Table) if t.name.lower() == cte and not t.db and t.parent is not cur]
-            # a name this walk cannot trace through (a column renamed on the way) is followed by whatever it is called
-            return any(_reaches_output(t, None if names is None else next(iter(names)), seen | {cte}) for t in uses)
-        if isinstance(cur, sqlglot_exp.Subquery) and cur.alias and isinstance(cur.parent, (sqlglot_exp.From, sqlglot_exp.Join)):
-            pending = True
-        elif isinstance(cur, sqlglot_exp.Select) and pending:
-            pending = False
-            if names is not None:
-                names = _exposed_names(cur, names)
-                if names is None:
-                    return False
-        child, cur = cur, cur.parent
-    return True
+def _arms(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+    """The SELECTs of a compound select, left to right, through parentheses and nested set operations."""
+    while isinstance(node, sqlglot_exp.Subquery) and not node.args.get("alias"):
+        node = node.this
+    if isinstance(node, sqlglot_exp.SetOperation):
+        return _arms(node.this) + _arms(node.expression)
+    return [node]
 
 
-_CONVERTING = frozenset({"REAL", "NUMERIC"})
+class _Tracer:
+    """Resolves the output columns of a SELECT to their ``Leaf`` kinds through compound selects, derived tables and
+    CTEs. Anything it cannot resolve is ``OTHER``: a source it does not know, a column it cannot tell the source of."""
 
+    def __init__(self, root: sqlglot_exp.Expr, columns_of: ColumnsOf) -> None:
+        self.columns_of = columns_of
+        prefix = root.args.get("with_")
+        self.ctes: Dict[str, sqlglot_exp.Expr] = {c.alias.lower(): c.this for c in prefix.expressions} if prefix is not None else {}
 
-def _is_base_table(source: sqlglot_exp.Expr, ctes: Set[str]) -> bool:
-    return isinstance(source, sqlglot_exp.Table) and isinstance(source.this, sqlglot_exp.Identifier) and source.name.lower() not in ctes
+    def columns(self, node: sqlglot_exp.Expr, depth: int = 0) -> List[List[Leaf]]:
+        """The leaves of each output column of ``node`` (a SELECT or a compound of them), one list per column."""
+        out: List[List[Leaf]] = []
+        for arm in _arms(node):
+            row = self._arm(arm, depth)
+            if len(row) != len(out) and out:
+                return [[_OTHER]] * max(len(row), len(out))
+            out = [[*prev, *leaves] for prev, leaves in zip(out, row)] if out else [list(leaves) for leaves in row]
+        return out
 
+    def _sources(self, arm: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+        found = [arm.args.get("from_"), *(arm.args.get("joins") or [])]
+        return [src.this for src in found if src is not None]
 
-def _sources(arm: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
-    found = [src for src in [arm.args.get("from_"), *(arm.args.get("joins") or [])] if src is not None]
-    return [src.this for src in found]
+    def _source_columns(self, source: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
+        """``(name, leaves)`` of each column a source of a FROM clause provides, or None when they are not known."""
+        if isinstance(source, sqlglot_exp.Table):
+            cte = self.ctes.get(source.name.lower()) if not source.db else None
+            if cte is not None:
+                return self._derived(cte, depth)
+            main = not source.db or source.db.lower() == "main"
+            known = self.columns_of(source.name) if isinstance(source.this, sqlglot_exp.Identifier) and main else None
+            return None if known is None else [(name, [Leaf("BASE", aff)]) for name, aff in known.items()]
+        if isinstance(source, sqlglot_exp.Subquery):
+            return self._derived(source.this, depth)
+        return None
 
+    def _derived(self, node: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
+        if depth > 8:
+            return None
+        first = _arms(node)[0]
+        if not isinstance(first, sqlglot_exp.Select):
+            return None
+        names = self._names(first, depth + 1)
+        leaves = self.columns(node, depth + 1)
+        return None if names is None or len(names) != len(leaves) else list(zip(names, leaves))
 
-def _all_base_sources(arm: sqlglot_exp.Expr, ctes: Set[str]) -> bool:
-    return all(_is_base_table(src, ctes) for src in _sources(arm))
+    def _names(self, select: sqlglot_exp.Expr, depth: int) -> Optional[List[str]]:
+        """The output column names of a SELECT, with ``*`` expanded over its sources."""
+        names: List[str] = []
+        for item in select.expressions:
+            if _is_star(_peeled(item)):
+                provided = self._star_columns(select, _peeled(item), depth)
+                if provided is None:
+                    return None
+                names.extend(name for name, _ in provided)
+            else:
+                names.append(item.alias_or_name.lower())
+        return names
 
-
-def _is_base_column(arm: sqlglot_exp.Expr, item: sqlglot_exp.Expr, ctes: Set[str]) -> bool:
-    """Whether the output ``item`` of ``arm`` is a column of a base table: the value a table column of the same
-    affinity holds, which that affinity has converted already (a second conversion changes nothing)."""
-    node = _peeled(item)
-    if not isinstance(node, sqlglot_exp.Column) or isinstance(node.this, sqlglot_exp.Star):
-        return False
-    sources = _sources(arm)
-    if node.table:
-        match = [src for src in sources if src.alias_or_name.lower() == node.table.lower()]
-        return len(match) == 1 and _is_base_table(match[0], ctes)
-    return all(_is_base_table(src, ctes) for src in sources)
-
-
-#: The affinities of the argument of a ``CAST`` to ``REAL`` / ``NUMERIC`` whose result a column of the target affinity
-#: stores unchanged: a base column holds, for these, only values the cast returns as they are (an INTEGER or REAL
-#: column no ``-0.0`` and, for REAL, no integral float; the cast of a TEXT column to NUMERIC is already numeric).
-_CAST_STORES_AS_IS = {"REAL": frozenset({"INTEGER", "REAL"}), "NUMERIC": frozenset({"INTEGER", "TEXT", "NUMERIC"})}
-
-
-def _is_counting_aggregate(node: sqlglot_exp.Expr, target: str) -> bool:
-    """``COUNT`` is an integer; ``SUM``, ``AVG`` and ``TOTAL`` start from ``+0.0`` and so are never ``-0.0``, which is the
-    one value a REAL column does not store as it is."""
-    if isinstance(node, sqlglot_exp.Count):
-        return True
-    named = isinstance(node, sqlglot_exp.Anonymous) and str(node.this).upper() == "TOTAL"
-    return target == "REAL" and (isinstance(node, (sqlglot_exp.Sum, sqlglot_exp.Avg)) or named)
-
-
-def _cast_of_base_column(arm: sqlglot_exp.Expr, item: sqlglot_exp.Expr, target: str, ctes: Set[str], arg_columns: ArmColumns, prefix: Optional[sqlglot_exp.Expr]) -> bool:
-    node = _peeled(item)
-    if not isinstance(node, sqlglot_exp.Cast):
-        return False
-    if _is_counting_aggregate(node.this, target):
-        return True
-    if not _is_base_column(arm, node.this, ctes):
-        return False
-    probe = arm.copy()
-    probe.set("expressions", [node.this.copy()])
-    for clause in ("where", "group", "having", "order", "limit", "offset", "qualify", "distinct", "windows"):
-        probe.set(clause, None)
-    read = arg_columns(_with_prefix(probe, prefix))
-    return not isinstance(read, str) and len(read) == 1 and sqlite_result_affinity(read[0]) in _CAST_STORES_AS_IS[target]
-
-
-def unstorable_columns(select_sql: str, declared: Sequence[str], arg_columns: ArmColumns) -> List[str]:
-    """Why a column of the view cannot be stored under its affinity although no compound select is involved: one entry
-    per output column of ``REAL`` or ``NUMERIC`` affinity that is neither a column of a base table nor the ``CAST`` of
-    one that holds nothing the cast changes (``_CAST_STORES_AS_IS``). A table column of these affinities converts what
-    is written (an integral ``REAL`` into an integer under ``NUMERIC``, ``-0.0`` into ``0.0`` under ``REAL``), whereas
-    ``CAST`` and a column of a derived table return their value unchanged. The other affinities convert only what a
-    column of the same affinity has converted before, or what ``CAST`` returns already.
-
-    ``arg_columns(sql)`` reads the declared types of another SELECT, as in ``compound_problems``."""
-    classes = [sqlite_result_affinity(d) for d in declared]
-    if not any(c in _CONVERTING for c in classes):
-        return []
-    try:
-        root = parse_sql_ast(select_sql, dialect=Dialect.SQLITE)
-    except sqlglot.errors.SqlglotError as exc:
-        return [f"the definition cannot be parsed ({exc})"]
-    prefix = root.args.get("with_")
-    ctes = {c.alias.lower() for c in prefix.expressions} if prefix is not None else set()
-    out: List[str] = []
-    for arm in _arms(root):
-        items = _select_items(arm)
-        if len(items) != len(classes) or any(_is_star(i) for i in items):
-            # a ``*`` expands to columns the text does not list: only base tables' columns are known to be stored as is
-            if not all(_is_star(i) or _is_base_column(arm, i, ctes) for i in items) or not _all_base_sources(arm, ctes):
-                out.append(f"a column of {arm.sql(dialect='sqlite')} has an affinity that converts values and is not a column of a base table")
-            continue
-        for j, item in enumerate(items):
-            if classes[j] in _CONVERTING and not _is_base_column(arm, item, ctes) and not _cast_of_base_column(arm, item, classes[j], ctes, arg_columns, prefix):
-                out.append(f"column {j + 1} has affinity {classes[j]} but is not a column of a base table ({item.sql(dialect='sqlite')})")
-    return out
-
-
-def compound_problems(select_sql: str, declared: Sequence[str], arm_columns: ArmColumns) -> List[str]:
-    """Why the view cannot be stored under its columns' affinities: one entry per column of a compound select
-    (that can reach the output) whose arms do not all have the same affinity. Empty when every one does, and when no
-    output column has an affinity (SQLite gives the compound column none only when no arm has one).
-
-    ``declared`` are the declared types SQLite reports for the output columns of ``select_sql``;
-    ``arm_columns(sql)`` the declared types it reports for the columns of another SELECT, or a string saying why it
-    cannot (a reference to something that exists only inside the statement). An arm that cannot be read is a
-    problem too: nothing is stored under an affinity unless it is proved to keep every value. The ``NULL`` literal
-    has no affinity of its own and selects nothing under any comparison, so it agrees with every arm."""
-    if all(sqlite_result_affinity(d) == "NONE" for d in declared):
-        return []
-    try:
-        root = parse_sql_ast(select_sql, dialect=Dialect.SQLITE)
-    except sqlglot.errors.SqlglotError as exc:
-        return [f"the definition cannot be parsed ({exc})"]
-    prefix = root.args.get("with_")
-    problems: List[str] = []
-    for chain in root.find_all(sqlglot_exp.SetOperation):
-        if isinstance(chain.parent, sqlglot_exp.SetOperation):
-            continue
-        arms = _arms(chain)
-        columns: List[Sequence[str]] = []
-        for arm in arms:
-            read = arm_columns(_with_prefix(arm, prefix))
-            if isinstance(read, str):
-                problems.append(f"{arm.sql(dialect='sqlite')}: {read}")
-                break
-            columns.append(read)
-        else:
-            problems.extend(_disagreements(chain, arms, columns))
-    return problems
-
-
-def _with_prefix(node: sqlglot_exp.Expr, prefix: Optional[sqlglot_exp.Expr]) -> str:
-    copy = node.copy()
-    while isinstance(copy, sqlglot_exp.Subquery) and not copy.args.get("alias"):
-        copy = copy.this
-    if prefix is not None and copy.args.get("with_") is None and not isinstance(node.parent, sqlglot_exp.CTE):
-        copy.set("with_", prefix.copy())
-    return copy.sql(dialect="sqlite")
-
-
-def _select_items(arm: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
-    while isinstance(arm, sqlglot_exp.Subquery):
-        arm = arm.this
-    return list(arm.expressions) if isinstance(arm, sqlglot_exp.Select) else []
-
-
-def _disagreements(chain: sqlglot_exp.Expr, arms: Sequence[sqlglot_exp.Expr], columns: Sequence[Sequence[str]]) -> List[str]:
-    width = len(columns[0])
-    if any(len(c) != width for c in columns):
-        return [f"{arms[0].sql(dialect='sqlite')}: its arms return different numbers of columns"]
-    out: List[str] = []
-    for j in range(width):
-        seen = {}
-        for arm, declared in zip(arms, columns):
-            items = _select_items(arm)
-            item = items[j] if len(items) == width else None
-            item = item.this if isinstance(item, sqlglot_exp.Alias) else item
-            if isinstance(item, sqlglot_exp.Null):
+    def _star_columns(self, arm: sqlglot_exp.Expr, star: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
+        qualifier = star.table.lower() if isinstance(star, sqlglot_exp.Column) and star.table else None
+        out: List[Tuple[str, List[Leaf]]] = []
+        for source in self._sources(arm):
+            if qualifier is not None and source.alias_or_name.lower() != qualifier:
                 continue
-            seen.setdefault(sqlite_result_affinity(declared[j]), arm.sql(dialect="sqlite"))
-        first = _select_items(arms[0])
-        named = first[j] if len(first) == width else None
-        # the name of a column a ``*`` expands to is not in the text: unknown, so the column counts as reaching the output
-        name = None if named is None or _is_star(named) else named.alias_or_name.lower()
-        if len(seen) > 1 and _reaches_output(chain, name):
-            out.append(
-                f"column {j + 1} has affinity {' in '.join(f'{a} ({sql})' for a, sql in seen.items())}"
-            )
-    return out
+            provided = self._source_columns(source, depth)
+            if provided is None:
+                return None
+            out.extend(provided)
+        return out
+
+    def _arm(self, arm: sqlglot_exp.Expr, depth: int) -> List[List[Leaf]]:
+        if not isinstance(arm, sqlglot_exp.Select):
+            return [[_OTHER]]
+        row: List[List[Leaf]] = []
+        for item in arm.expressions:
+            node = _peeled(item)
+            if _is_star(node):
+                provided = self._star_columns(arm, node, depth)
+                if provided is None:
+                    return [[_OTHER]]
+                row.extend(leaves for _, leaves in provided)
+            else:
+                row.append(self._item(arm, node, depth))
+        return row
+
+    def _item(self, arm: sqlglot_exp.Expr, node: sqlglot_exp.Expr, depth: int) -> List[Leaf]:
+        if isinstance(node, sqlglot_exp.Neg):
+            node = node.this
+        if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
+            target = node.args.get("to")
+            kind = target.this if isinstance(target, sqlglot_exp.DataType) else None
+            return [Leaf("CAST", "INTEGER" if kind in _INTEGER_CAST_TYPES else "TEXT" if kind in _TEXT_CAST_TYPES else "")]
+        if isinstance(node, sqlglot_exp.Null):
+            return [Leaf("NULL")]
+        if isinstance(node, sqlglot_exp.Literal):
+            if node.is_string:
+                return [Leaf("STRING")]
+            return [Leaf("INT")] if node.name.isdigit() else [_OTHER]
+        if isinstance(node, sqlglot_exp.Subquery) and not node.args.get("alias"):
+            # a scalar subquery has the affinity of its column
+            inner = self.columns(node.this, depth + 1) if depth <= 8 else []
+            return inner[0] if len(inner) == 1 else [_OTHER]
+        if not isinstance(node, sqlglot_exp.Column) or isinstance(node.this, sqlglot_exp.Star):
+            return [_OTHER]
+        wanted = node.name.lower()
+        candidates: List[List[Leaf]] = []
+        for source in self._sources(arm):
+            if node.table and source.alias_or_name.lower() != node.table.lower():
+                continue
+            provided = self._source_columns(source, depth)
+            if provided is None:
+                return [_OTHER]
+            candidates.extend(leaves for name, leaves in provided if name == wanted)
+        # a column named by more than one source (``JOIN ... USING``) can come from any of them
+        return [leaf for leaves in candidates for leaf in leaves] if candidates else [_OTHER]
+
+
+def output_leaves(select_sql: str, columns_of: ColumnsOf) -> Optional[List[List[Leaf]]]:
+    """The leaves of each output column of ``select_sql``, or None when it cannot be parsed."""
+    try:
+        root = parse_sql_ast(select_sql, dialect=Dialect.SQLITE)
+    except sqlglot.errors.SqlglotError:
+        return None
+    return _Tracer(root, columns_of).columns(root)
+
+
+def _stored_as(column: int, klass: str, leaves: Sequence[Leaf]) -> Tuple[Optional[Stored], str]:
+    """How a column of affinity ``klass`` is stored (None and the reason when it cannot be)."""
+    if klass == "NONE":
+        return Stored.STRIPPED, ""
+    if klass == "BLOB":
+        return Stored.RAW, ""
+    kinds = {leaf.kind for leaf in leaves}
+    if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"}:
+        return Stored.CAST, ""
+    if klass in ("INTEGER", "TEXT") and len(leaves) == 1:
+        # one arm: an expression has one of these affinities only as a column, a CAST or a scalar subquery of one,
+        # which return what a column of that affinity holds
+        return Stored.DECLARED, ""
+    stable = _STABLE_BASE.get(klass, frozenset())
+    for leaf in leaves:
+        if leaf.kind == "NULL" or (leaf.kind == "STRING" and klass == "TEXT") or (leaf.kind == "INT" and klass in ("INTEGER", "NUMERIC")):
+            continue
+        # a CAST to the affinity of the column returns what a column of that affinity holds
+        if leaf.kind == "CAST" and leaf.affinity == klass:
+            continue
+        if leaf.kind == "BASE" and leaf.affinity in stable:
+            continue
+        return None, f"column {column + 1} has affinity {klass} but values that its table column would change ({_describe(leaves)})"
+    return Stored.DECLARED, ""
+
+
+def _describe(leaves: Sequence[Leaf]) -> str:
+    return ", ".join(sorted({f"{leaf.kind} {leaf.affinity}".strip() for leaf in leaves}))
+
+
+def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf) -> Tuple[List[Stored], List[str]]:
+    """``(storage, problems)`` of the output columns of ``select_sql`` whose affinity classes (``sqlite_result_affinity``
+    of the declared types the engine reports) are ``classes``: how each is stored (``Stored``), and why the ones that
+    cannot be are not. The first is meaningless for a column that has a problem."""
+    needs_trace = any(c not in ("NONE", "BLOB") for c in classes)
+    traced = output_leaves(select_sql, columns_of) if needs_trace else []
+    if traced is None:
+        return [Stored.RAW] * len(classes), ["the definition cannot be parsed"]
+    storage: List[Stored] = []
+    problems: List[str] = []
+    for j, klass in enumerate(classes):
+        leaves = traced[j] if j < len(traced) else [_OTHER]
+        how, why = _stored_as(j, klass, leaves)
+        storage.append(how or Stored.RAW)
+        if how is None:
+            problems.append(why)
+    return storage, problems
+

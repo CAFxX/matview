@@ -155,7 +155,7 @@ class DialectEmitMixin(MixinHost):
         )
 
         if self.dialect == Dialect.SQLITE:
-            proj_exprs = self._sqlite_strip_reader_affinity(user_columns, proj_exprs, self._q)
+            proj_exprs = self._sqlite_reader_projection(user_columns, proj_exprs, self._q)
 
         if repeat_count_col:
             q_mv_table = _ast_table_expr(mv_table, self.dialect, allow_qualified=False).sql(dialect=sg_d)
@@ -169,7 +169,7 @@ class DialectEmitMixin(MixinHost):
                 else [f"{q_mv_table}.{self._q(c)}" for c in user_columns]
             )
             if self.dialect == Dialect.SQLITE:
-                qual_proj = self._sqlite_strip_reader_affinity(
+                qual_proj = self._sqlite_reader_projection(
                     user_columns, qual_proj, lambda name: f"{q_mv_table}.{self._q(name)}"
                 )
             proj_csv = ", ".join(qual_proj)
