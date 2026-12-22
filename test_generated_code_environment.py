@@ -3659,6 +3659,13 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
             self.assertTrue(mgr.drop_view(mid_first))
             conn.commit()
             self.assertEqual(recorded(), {})
+            # a name far beyond any fixed-width catalog column is recorded whole
+            very_long = "w" * 300
+            register((very_long, "SELECT id FROM t"))
+            conn.commit()
+            self.assertEqual(recorded(), {"w" * 63: very_long})
+            self.assertTrue(mgr.drop_view(very_long))
+            conn.commit()
             # 10. sync_views reads the names the same way (it used to refuse any over-long view name)
             self.assertEqual(mgr.sync_views([f"CREATE VIEW {first} AS SELECT id FROM t"]), {stem: "created"})
             conn.commit()

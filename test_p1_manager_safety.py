@@ -225,7 +225,7 @@ class TestManagerCursorSafety(unittest.TestCase):
                     "function_names_json TEXT NOT NULL", "trigger_ddls_json TEXT NOT NULL",
                     "backfill_cursor_pk BIGINT", "backfill_max_pk BIGINT", "backfill_active INTEGER NOT NULL DEFAULT 0",
                     "backfill_owner VARCHAR(64)", "accepted_limitations_json TEXT", "partitions_json TEXT",
-                    "session_pins_json TEXT", "requested_name VARCHAR(255)",
+                    "session_pins_json TEXT", "requested_name TEXT",
                 ]
                 conn.execute(f"CREATE TABLE __matview_catalog ({', '.join(c for c in cols if not c.startswith(missing))})")
                 conn.commit()

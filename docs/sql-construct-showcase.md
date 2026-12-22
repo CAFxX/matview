@@ -100,7 +100,7 @@ CREATE TABLE __matview_catalog (
     accepted_limitations_json TEXT DEFAULT NULL,
     partitions_json TEXT DEFAULT NULL,
     session_pins_json TEXT DEFAULT NULL,
-    requested_name VARCHAR(255) DEFAULT NULL
+    requested_name TEXT DEFAULT NULL
 );
 ```
 
