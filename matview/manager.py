@@ -1269,6 +1269,11 @@ class MaterializedViewManager:
                 unprefixed = name[len(self.object_prefix) :]
                 if unprefixed in catalog:
                     return unprefixed
+        conn = getattr(self, "conn", None)
+        if self.dialect == Dialect.POSTGRES and conn is not None:
+            trunc = binding.pg_canonicalize_identifier(conn, name)
+            if trunc != name and trunc in catalog:
+                return trunc
         return name
 
     @_manager_read_operation

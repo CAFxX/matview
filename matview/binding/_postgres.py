@@ -712,9 +712,12 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
     if not idents:
         return sql
     raw = _common._innermost(conn)
+    in_tx = _common.dbapi_transaction_state(conn) is True
     with _common.restoring_idle_caller(conn):
         cur = raw.cursor()
         try:
+            if in_tx:
+                cur.execute("SAVEPOINT __mv_canon_ident")
             cur.execute("SELECT current_setting('max_identifier_length')::int")
             row = cur.fetchone()
             max_len = int(row[0]) if row and row[0] is not None else 63
@@ -724,16 +727,31 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
                 )
             )
             if not candidates:
+                if in_tx:
+                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
                 return sql
             cur.execute(
                 "SELECT val, val::name::text FROM unnest(%s::text[]) AS t(val)",
                 (candidates,),
             )
             trunc_map = {str(r[0]): str(r[1]) for r in (cur.fetchall() or [])}
+            if in_tx:
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
         except UnicodeEncodeError:
+            if in_tx:
+                cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
             # E.g. SQL_ASCII connection with a non-ASCII identifier: leave as-is
             # so PostgreSQL reports its own error.
             return sql
+        except Exception:
+            if in_tx:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+                except Exception:
+                    pass
+            raise
         finally:
             cur.close()
     spans: Dict[Tuple[int, int], str] = {}
@@ -748,3 +766,37 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
     for (start, end), repl in sorted(spans.items(), reverse=True):
         sql = sql[:start] + repl + sql[end:]
     return sql
+
+
+def canonicalize_identifier(conn: Any, name: str) -> str:
+    """Truncate a single PostgreSQL identifier string using the live server's
+    ``::name::text`` cast (savepoint-protected if inside a transaction)."""
+    if not name or _common.driver_family(conn) != "postgres":
+        return name
+    raw = _common._innermost(conn)
+    in_tx = _common.dbapi_transaction_state(conn) is True
+    with _common.restoring_idle_caller(conn):
+        cur = raw.cursor()
+        try:
+            if in_tx:
+                cur.execute("SAVEPOINT __mv_canon_ident")
+            cur.execute("SELECT (%s::text)::name::text", (name,))
+            row = cur.fetchone()
+            if in_tx:
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+            return str(row[0]) if row and row[0] is not None else name
+        except UnicodeEncodeError:
+            if in_tx:
+                cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+            return name
+        except Exception:
+            if in_tx:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+                except Exception:
+                    pass
+            raise
+        finally:
+            cur.close()

@@ -3255,7 +3255,7 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
             def __init__(self, max_len: int, trunc_fn: Any) -> None:
                 self._max_len = max_len
                 self._trunc_fn = trunc_fn
-                self._rows: List[Tuple[Any, ...]] = []
+                self._rows: list[tuple[Any, ...]] = []
 
             def execute(self, sql: str, params: Any = None) -> None:
                 if "max_identifier_length" in sql:
@@ -3263,10 +3263,10 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
                 elif "::name::text" in sql:
                     self._rows = [(v, self._trunc_fn(v)) for v in params[0]]
 
-            def fetchone(self) -> Optional[Tuple[Any, ...]]:
+            def fetchone(self) -> tuple[Any, ...] | None:
                 return self._rows[0] if self._rows else None
 
-            def fetchall(self) -> List[Tuple[Any, ...]]:
+            def fetchall(self) -> list[tuple[Any, ...]]:
                 return list(self._rows)
 
             def close(self) -> None:
@@ -3391,6 +3391,9 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
 
             drift = mgr.check_schema_drift()
             self.assertTrue(all(v == "ok" for v in drift.values()), drift)
+            conn.rollback()
+            # Name-only lifecycle calls with the overlong view name resolve to the truncated catalog key.
+            self.assertTrue(mgr.drop_view(lv))
         finally:
             if conn is not None:
                 try:
@@ -3409,7 +3412,6 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
         import psycopg2
 
         assert PG_DSN is not None
-        base_dsn, _ = PG_DSN.rsplit("/", 1)
         admin = psycopg2.connect(PG_DSN)
         admin.autocommit = True
         dbs = ("mv_env_lat1", "mv_env_sqlascii")
@@ -3422,8 +3424,7 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
                     "CREATE DATABASE mv_env_lat1 ENCODING 'LATIN1' "
                     "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
                 )
-            lat_dsn = f"{base_dsn}/mv_env_lat1"
-            conn = psycopg2.connect(lat_dsn)
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_lat1")
             try:
                 c31, c35, c70 = "é" * 31, "é" * 35, "é" * 70
                 _run(
@@ -3475,8 +3476,7 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
                     "CREATE DATABASE mv_env_sqlascii ENCODING 'SQL_ASCII' "
                     "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
                 )
-            asc_dsn = f"{base_dsn}/mv_env_sqlascii"
-            conn = psycopg2.connect(asc_dsn)
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_sqlascii")
             try:
                 lt = "t_" + "x" * 70
                 c60 = "c_" + "y" * 58
