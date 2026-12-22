@@ -1772,123 +1772,353 @@ class WindowKeywordClauseTests(unittest.TestCase):
     misread as a trailing ``WINDOW`` clause by the clause scanner, while real
     ``WINDOW w AS (...)`` and ``LIMIT ... OFFSET ...`` clauses stay recognized."""
 
-    def test_clause_scanner_distinguishes_window_column_from_clause(self) -> None:
+    # A column may carry the name of a clause keyword (`window`, `offset`, `fetch`): the scanner must keep it
+    # in the clause it belongs to. Each case is (select list, expected output names, WHERE expression, tail
+    # after WHERE); `{k}` is the keyword. The oracle is the SQL as written: the parsed WHERE must be the
+    # fragment between WHERE and the tail, the outputs those named.
+    _NAME_CASES: Tuple[Tuple[str, Tuple[str, ...], Optional[str], Optional[str]], ...] = (
+        ("id", ("id",), "{k} > 1", None),
+        ("id", ("id",), "{k} IS NULL", None),
+        ("id", ("id",), "{k} IS NOT NULL", None),
+        ("id", ("id",), "{k} IN (1, 2)", None),
+        ("id", ("id",), "{k} NOT IN (1, 2)", None),
+        ("id", ("id",), "{k} BETWEEN 1 AND 2", None),
+        ("id", ("id",), "{k} LIKE 'a%'", None),
+        ("id", ("id",), "{k} = g", None),
+        ("id", ("id",), "{k} + 1 > 2", None),
+        ("id", ("id",), "{k} - 1 > 0", None),
+        ("id", ("id",), "{k} * 2 > 0", None),
+        ("id", ("id",), "{k} AND g", None),
+        ("id", ("id",), "{k} OR g", None),
+        ("id", ("id",), "{k}", None),
+        ("id", ("id",), "t.{k} > 1", None),
+        ("id", ("id",), "g = 1 AND {k} > 1", None),
+        ("id", ("id",), "g = 1 OR {k}", None),
+        ("id", ("id",), "NOT {k}", None),
+        ("id", ("id",), "g = {k}", None),
+        ("id", ("id",), "g < {k}", None),
+        ("id", ("id",), "g > {k}", None),
+        ("id", ("id",), "1 + {k} > 2", None),
+        ("id", ("id",), "g BETWEEN {k} AND 5", None),
+        ("id", ("id",), "g BETWEEN 1 AND {k}", None),
+        ("id", ("id",), "CASE WHEN {k} > 1 THEN 1 ELSE 0 END = 1", None),
+        ("id", ("id",), "CASE WHEN g > 1 THEN {k} ELSE 0 END = 1", None),
+        ("id", ("id",), "CASE WHEN g > 1 THEN 1 ELSE {k} END = 1", None),
+        ("id", ("id",), "g + {k} - 1 > 0", None),
+        ("id", ("id",), "{k} + abs(1) > 0", None),
+        ("id", ("id",), "{k} + (1) > 0", None),
+        ("id", ("id",), "({k}) AND g", None),
+        ("id", ("id",), "{k} AND (g)", None),
+        ("id", ("id",), "{k} NOT IN (1) OR {k} IS NULL", None),
+        ("id, (g + {k}) AS x", ("id", "x"), None, None),
+        ("id, CAST({k} AS CHAR) AS c", ("id", "c"), None, None),
+        ("{k}", ("{k}",), None, None),
+        ("t.{k}", ("{k}",), None, None),
+        ("id, {k}", ("id", "{k}"), None, None),
+        ("id, {k}, v", ("id", "{k}", "v"), None, None),
+        ("DISTINCT {k}", ("{k}",), None, None),
+        ("ALL {k}", ("{k}",), None, None),
+        ("id, g {k}", ("id", "{k}"), None, None),
+        ("id, g {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, g AS {k}", ("id", "{k}"), None, None),
+        ("id, g + 1 {k}", ("id", "{k}"), None, None),
+        ("id, g + 1 {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, {k} x", ("id", "x"), None, None),
+        ("id, {k} x, v", ("id", "x", "v"), None, None),
+        ("id, {k} AS x, v", ("id", "x", "v"), None, None),
+        ("id, CASE WHEN {k} > 1 THEN 1 END AS c", ("id", "c"), None, None),
+        ("g, COUNT(*) AS n", ("g", "n"), "{k} > 1", "GROUP BY g"),
+        ("{k}, COUNT(*) AS n", ("{k}", "n"), None, "GROUP BY {k}"),
+        ("{k}, g, COUNT(*) AS n", ("{k}", "g", "n"), None, "GROUP BY {k}, g"),
+        ("g, {k}, COUNT(*) AS n", ("g", "{k}", "n"), None, "GROUP BY g, {k}"),
+        ("g, COUNT(*) AS n", ("g", "n"), None, "GROUP BY g HAVING MAX(g) > {k}"),
+        ("g, COUNT(*) AS n", ("g", "n"), None, "GROUP BY g HAVING g > {k}"),
+        ("id", ("id",), None, "ORDER BY {k}"),
+        ("id", ("id",), None, "ORDER BY id, {k} DESC"),
+        ("id", ("id",), "{k} > 1", "ORDER BY {k} LIMIT 2"),
+        ("id", ("id",), "g > 0", "ORDER BY {k}, id LIMIT 2 OFFSET 1"),
+    )
+    # Operators only some engines have, with the keyword on either side.
+    _NAME_OPERATOR_CASES: Dict[Dialect, Tuple[str, ...]] = {
+        Dialect.MYSQL: (
+            "g DIV {k} = 1", "{k} DIV 2 = 1", "g XOR {k}", "{k} XOR g", "g <=> {k}", "{k} <=> g",
+            "(g & {k}) > 0", "({k} & 1) > 0", "(g | {k}) > 1", "({k} | 1) > 1", "(g ^ {k}) > 1", "({k} ^ 1) > 1",
+            "s REGEXP {k}", "{k} REGEXP 'a'", "s RLIKE {k}", "g MOD {k} = 1", "{k} MOD 2 = 0", "g % {k} = 1",
+            "{k} % 2 = 0", "{k} DIV (2) = 1", "{k} XOR (g)", "{k} MOD (2) = 0", "{k} REGEXP ('a')", "BINARY {k} = 1", "s = BINARY {k}", "{k} IS TRUE", "{k} <> 1", "{k} != 1",
+            "{k} NOT BETWEEN 1 AND 2", "{k} NOT LIKE 'a%'",
+        ),
+        Dialect.SQLITE: (
+            "g & {k} > 0", "{k} & 1 > 0", "g | {k} > 1", "{k} | 1 > 1", "{k} || 'x' = 'y'", "s || {k} = 'y'",
+            "{k} IS g", "g IS {k}", "{k} IS NOT g", "{k} GLOB 'a*'", "s GLOB {k}", "{k} <> 1", "{k} != 1",
+            "{k} == 1", "g << {k} > 1", "{k} >> 1 > 1", "{k} NOT BETWEEN 1 AND 2", "{k} NOT LIKE 'a%'",
+            "{k} IS (g)", "{k} GLOB ('a*')", "{k} LIKE ('a%')", "{k} ISNULL", "{k} NOTNULL", "{k} COLLATE NOCASE = 'a'", "~{k} > 1", "-{k} > 1", "+{k} > 1",
+        ),
+    }
+    _NAME_KEYWORDS: Dict[Dialect, Tuple[str, ...]] = {
+        Dialect.MYSQL: ("window", "offset"),
+        Dialect.SQLITE: ("window", "offset", "fetch"),
+    }
+
+    def test_a_keyword_starts_its_clause_only_with_the_clause_shape(self) -> None:
+        """The predicate on token lists, at the boundaries a whole view does not reach: input that ends inside
+        the shape, a sign without a LIMIT count before it, and a token that is none of the three keywords."""
+        from matview.sql_frontend import _starts_trailing_clause, _tokenize_sql
+
+        def starts(fragment: str, read: str = "postgres") -> bool:
+            # The prefix keeps FETCH off the start of the text, where sqlglot reads the whole text as a command.
+            tokens = _tokenize_sql(f"x {fragment}", read=read)
+            keyword = max(i for i, t in enumerate(tokens) if t.token_type.name in ("WINDOW", "OFFSET", "FETCH", "LIMIT"))
+            return _starts_trailing_clause(tokens, keyword)
+
+        for clause in (
+            "WINDOW w AS (x)", "OFFSET 1", "OFFSET (1)", "OFFSET ?", "OFFSET $1", "OFFSET abs(1)",
+            "FETCH FIRST 1 ROWS", "FETCH NEXT ? ROW", "FETCH FIRST (1) ROWS", "FETCH FIRST ROWS", "FETCH NEXT ROW",
+            "LIMIT 1 OFFSET -1", "LIMIT ? OFFSET +1", "LIMIT (1) OFFSET -1", "LIMIT n OFFSET -1",
+        ):
+            with self.subTest(clause=clause):
+                self.assertTrue(starts(clause))
+        for name in (
+            "WINDOW", "WINDOW w", "WINDOW w AS", "WINDOW w AS x", "WINDOW w x (", "WINDOW + 1 (",
+            "OFFSET", "OFFSET x", "OFFSET x y (", "OFFSET IN (1)",
+            "FETCH", "FETCH FIRST", "FETCH NEXT", "FETCH FIRST FROM", "FETCH x ROWS", "FETCH FIRST x",
+            "LIMIT 5", "g > 1 + OFFSET - 1", "g = OFFSET + 1",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(starts(name))
+        self.assertFalse(starts("OFFSET DIV (1)", read="mysql"))
+        # No token before the keyword: the sign has no LIMIT count to follow.
+        tokens = _tokenize_sql("OFFSET -1)", read="postgres")
+        self.assertFalse(_starts_trailing_clause(tokens, 0))
+
+    def test_names_are_quoted_for_the_engine_and_clauses_are_left_alone(self) -> None:
+        """The text the parser reads: a keyword that is a name gets the engine's identifier quote (MySQL reads a
+        double-quoted word as a string), a clause keyword and every PostgreSQL text stay as written."""
+        from matview.sql_frontend import _keyword_is_a_name, _strip_sql_comments, _tokenize_sql
+
+        name_text = "SELECT id, g window, offset, t.fetch FROM t WHERE offset > 1 GROUP BY window"
+        clause_text = "SELECT id FROM t WINDOW w AS (ORDER BY id) ORDER BY id LIMIT 2 OFFSET 1"
+        self.assertEqual(
+            _strip_sql_comments(name_text, Dialect.MYSQL),
+            "SELECT id, g `window`, `offset`, t.`fetch` FROM t WHERE `offset` > 1 GROUP BY `window`",
+        )
+        self.assertEqual(
+            _strip_sql_comments(name_text, Dialect.SQLITE),
+            'SELECT id, g "window", "offset", t."fetch" FROM t WHERE "offset" > 1 GROUP BY "window"',
+        )
+        self.assertEqual(_strip_sql_comments(name_text, Dialect.POSTGRES), name_text)
+        for dialect in (Dialect.MYSQL, Dialect.SQLITE, Dialect.POSTGRES):
+            self.assertEqual(_strip_sql_comments(clause_text, dialect), clause_text)
+
+        # SQLite has no FETCH clause: even the shape of one is a name there.
+        fetch_clause = "x FETCH FIRST 1 ROWS ONLY"
+        for dialect, read, is_name in ((Dialect.SQLITE, "sqlite", True), (Dialect.MYSQL, "mysql", False)):
+            with self.subTest(dialect=dialect.name):
+                self.assertEqual(_keyword_is_a_name(_tokenize_sql(fetch_clause, read=read), 1, dialect), is_name)
+        # Only the three keywords can be names: any other token is not.
+        self.assertFalse(_keyword_is_a_name(_tokenize_sql("x LIMIT 1", read="mysql"), 1, Dialect.MYSQL))
+
+    @staticmethod
+    def _definition(select: str, where: Optional[str], tail: Optional[str]) -> str:
+        return f"CREATE VIEW v AS SELECT {select} FROM t" + (f" WHERE {where}" if where else "") + (f" {tail}" if tail else "")
+
+    def test_keyword_named_column_stays_in_its_clause(self) -> None:
         from matview.sql_frontend import parse_view_definition
 
-        for sql, expected_where in (
-            ("CREATE VIEW v AS SELECT id FROM t WHERE window > 1", "window > 1"),
-            ("CREATE VIEW v AS SELECT id FROM t WHERE window IS NULL", "window IS NULL"),
-            ("CREATE VIEW v AS SELECT id FROM t WHERE t.window > 1", "t.window > 1"),
-            ("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g", "window > 1"),
-            # The keyword after a comparison operator, and OFFSET / FETCH as qualified columns.
-            ("CREATE VIEW v AS SELECT id FROM t WHERE g = window", "g = window"),
-            ("CREATE VIEW v AS SELECT id FROM t WHERE t.offset > 1", "t.offset > 1"),
-            ("CREATE VIEW v AS SELECT id FROM t WHERE t.fetch > 1", "t.fetch > 1"),
-        ):
-            with self.subTest(sql=sql):
-                vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.MYSQL)
-                self.assertEqual(vs.where_clause, expected_where)
+        for dialect, keywords in self._NAME_KEYWORDS.items():
+            cases = list(self._NAME_CASES) + [("id", ("id",), w, None) for w in self._NAME_OPERATOR_CASES[dialect]]
+            for k in keywords:
+                for select, names, where, tail in cases:
+                    sql = self._definition(select.format(k=k), where and where.format(k=k), tail and tail.format(k=k))
+                    with self.subTest(dialect=dialect.name, sql=sql):
+                        vs = parse_view_definition(sql, known_tables={"t"}, dialect=dialect)
+                        self.assertEqual([it.alias.lower() for it in vs.select_items], [n.format(k=k) for n in names])
+                        expected_where = where and where.format(k=k)
+                        # The keyword is read quoted ("window", `window`), which names the same column.
+                        got_where = vs.where_clause and vs.where_clause.replace('"', "").replace("`", "")
+                        self.assertEqual(got_where, expected_where)
 
-        vs_proj = parse_view_definition("CREATE VIEW v AS SELECT id, window FROM t", known_tables={"t"}, dialect=Dialect.MYSQL)
-        self.assertEqual([it.alias.lower() for it in vs_proj.select_items], ["id", "window"])
-        for sql, expected_aliases in (
-            ("CREATE VIEW v AS SELECT window FROM t", ["window"]),
-            ("CREATE VIEW v AS SELECT id, t.offset FROM t", ["id", "offset"]),
-        ):
-            with self.subTest(sql=sql):
-                vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.MYSQL)
-                self.assertEqual([it.alias.lower() for it in vs.select_items], expected_aliases)
-                self.assertIsNone(vs.where_clause)
+    # A real clause starts at its keyword; whatever the keyword's name-or-clause reading, the WHERE ends there.
+    _CLAUSE_CASES: Dict[Dialect, Tuple[str, ...]] = {
+        Dialect.MYSQL: (
+            "WINDOW w AS (PARTITION BY g)",
+            "WINDOW `w` AS (PARTITION BY g)",
+            "WINDOW w AS (ORDER BY id) ORDER BY id",
+            "ORDER BY id LIMIT 2 OFFSET 1",
+            "ORDER BY id LIMIT 2 OFFSET ?",
+            "ORDER BY id LIMIT 2 OFFSET (1)",
+            "ORDER BY id FETCH FIRST 2 ROWS ONLY",
+            "ORDER BY id FETCH NEXT ROW ONLY",
+        ),
+        Dialect.SQLITE: (
+            "WINDOW w AS (PARTITION BY g)",
+            "WINDOW \"w\" AS (PARTITION BY g)",
+            "WINDOW w AS (ORDER BY id) ORDER BY id",
+            "ORDER BY id LIMIT 2 OFFSET 1",
+            "ORDER BY id LIMIT 2 OFFSET ?",
+            "ORDER BY id LIMIT 2 OFFSET (1)",
+            "ORDER BY id LIMIT 2 OFFSET @n",
+            "ORDER BY id LIMIT 2 OFFSET -1",
+            "ORDER BY id LIMIT (2) OFFSET -1",
+            "ORDER BY id LIMIT ? OFFSET -1",
+            "ORDER BY id LIMIT :n OFFSET -1",
+            "ORDER BY id LIMIT 2 OFFSET abs(1)",
+        ),
+        Dialect.POSTGRES: (
+            "WINDOW w AS (PARTITION BY g)",
+            "WINDOW \"w\" AS (PARTITION BY g)",
+            "OFFSET 1",
+            "OFFSET 1 ROWS",
+            "OFFSET 1 ROW",
+            "OFFSET ?",
+            "OFFSET (1)",
+            "OFFSET -1",
+            "OFFSET +1",
+            "OFFSET abs(1)",
+            "OFFSET CAST(1 AS INT)",
+            "OFFSET $1",
+            "FETCH FIRST 2 ROWS ONLY",
+            "FETCH NEXT 2 ROWS ONLY",
+            "FETCH FIRST ROW ONLY",
+            "FETCH NEXT ROWS ONLY",
+            "FETCH FIRST (2) ROWS ONLY",
+            "FETCH FIRST ? ROWS ONLY",
+            "OFFSET 1 ROW FETCH NEXT 1 ROW ONLY",
+            "ORDER BY id FETCH FIRST 2 ROWS ONLY",
+            "ORDER BY id LIMIT 2 OFFSET 1",
+        ),
+    }
 
-        # A real trailing WINDOW clause after WHERE must still terminate the WHERE clause.
-        vs_win = parse_view_definition(
-            "CREATE VIEW v AS SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
-            known_tables={"t"},
-            dialect=Dialect.MYSQL,
-        )
-        self.assertEqual(vs_win.where_clause, "g > 0")
-        self.assertEqual(vs_win.referenced_tables, ("t",))
+    def test_real_trailing_clauses_end_the_where(self) -> None:
+        from matview.sql_frontend import parse_view_definition
 
-    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
-    def test_native_mariadb_window_column_in_where_and_select_matches_live_view(self) -> None:
+        for dialect, tails in self._CLAUSE_CASES.items():
+            for tail in tails:
+                select = "id, SUM(v) OVER w AS s" if tail.startswith("WINDOW") else "id"
+                sql = self._definition(select, "g > 0", tail)
+                with self.subTest(dialect=dialect.name, sql=sql):
+                    vs = parse_view_definition(sql, known_tables={"t"}, dialect=dialect)
+                    self.assertEqual(vs.where_clause, "g > 0")
+                    self.assertEqual([it.alias.lower() for it in vs.select_items], ["id", "s"] if "OVER" in select else ["id"])
+                    self.assertEqual(vs.referenced_tables, ("t",))
+
+    # Native MySQL and MariaDB: the keywords a column can carry unquoted (bare) and those the server reserves,
+    # which are only readable as `t.<name>`. Values are never 0 (the shapes divide by them).
+    _NATIVE_KEYWORD_COLUMNS = {"mariadb": (("window",), ("offset", "fetch")), "mysql": (("offset",), ("window", "fetch"))}
+    _NATIVE_EXPRESSION_SHAPES = (
+        "SELECT id FROM t WHERE {e} > 1",
+        "SELECT id FROM t WHERE {e} IS NULL",
+        "SELECT id FROM t WHERE {e} IN (1, 2)",
+        "SELECT id FROM t WHERE {e} BETWEEN 1 AND 2",
+        "SELECT id FROM t WHERE g = 1 AND {e} > 1",
+        "SELECT id FROM t WHERE g = {e}",
+        "SELECT id FROM t WHERE g DIV {e} = 0",
+        "SELECT id FROM t WHERE {e} DIV 2 = 1",
+        "SELECT id FROM t WHERE g XOR {e}",
+        "SELECT id FROM t WHERE {e} <=> g",
+        "SELECT id FROM t WHERE (g & {e}) > 0",
+        "SELECT id FROM t WHERE ({e} | 1) > 1",
+        "SELECT id FROM t WHERE s REGEXP {e}",
+        "SELECT id FROM t WHERE CASE WHEN {e} > 1 THEN 1 ELSE 0 END = 1",
+        "SELECT g, COUNT(*) AS n FROM t WHERE {e} > 1 GROUP BY g",
+        "SELECT id, {e} FROM t",
+        "SELECT {e} FROM t",
+    )
+    _NATIVE_QUALIFIED_SHAPES = _NATIVE_EXPRESSION_SHAPES[:2] + _NATIVE_EXPRESSION_SHAPES[-2:-1]
+    _NATIVE_NAME_SHAPES = (
+        "SELECT id, g {k} FROM t",
+        "SELECT id, g {k}, v FROM t",
+        "SELECT id, g + 1 {k}, v FROM t",
+        "SELECT id, {k} x, v FROM t",
+        "SELECT {k}, COUNT(*) AS n FROM t GROUP BY {k}",
+        "SELECT g, MAX({k}) AS m FROM t GROUP BY g",
+    )
+    # The real clauses, which must still end the clause before them.
+    _NATIVE_CLAUSE_SHAPES = (
+        "SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
+        "SELECT id, v FROM t ORDER BY id LIMIT 2 OFFSET 1",
+    )
+    _NATIVE_BATCH = 11  # views registered together: bounds the triggers on one table (a 2 GB server is enough)
+
+    def _native_keyword_views(self, engine: str) -> List[Tuple[str, str]]:
+        bare, qualified = self._NATIVE_KEYWORD_COLUMNS[engine]
+        selects = [shape.format(e=k) for k in bare for shape in self._NATIVE_EXPRESSION_SHAPES]
+        selects += [shape.format(k=k) for k in bare for shape in self._NATIVE_NAME_SHAPES]
+        selects += [shape.format(e=f"t.{k}") for k in qualified for shape in self._NATIVE_QUALIFIED_SHAPES]
+        selects += self._NATIVE_CLAUSE_SHAPES
+        return [(f"v{i}", select) for i, select in enumerate(selects)]
+
+    def _check_native_batch(self, h: Harness, views: List[Tuple[str, str]]) -> None:
         from matview_sync import MaterializedViewManager
 
-        mariadb_harnesses = _native("mariadb")
-        if not mariadb_harnesses:
-            self.skipTest("window is a reserved keyword in MySQL 8+; test targets MariaDB")
-        for h in mariadb_harnesses:
-            with self.subTest(engine=h.label):
-                tag = uuid.uuid4().hex[:8]
-                conn = h.connect()
-                try:
-                    cur = conn.cursor()
-                    cur.execute(f"CREATE DATABASE h2202_{tag}")
-                    cur.execute(f"USE h2202_{tag}")
-                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, window INT, `offset` INT, `fetch` INT)")
-                    cur.execute("INSERT INTO t VALUES (1, 1, 1, 1, 2), (2, 1, 2, 2, 1), (3, 2, NULL, NULL, 3)")
-                    conn.commit()
+        tag = uuid.uuid4().hex[:8]
+        conn = h.connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"CREATE DATABASE h2202_{tag}")
+            cur.execute(f"USE h2202_{tag}")
+            cur.execute(
+                "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, s VARCHAR(20), "
+                "`window` INT, `offset` INT, `fetch` INT)"
+            )
+            cur.execute("INSERT INTO t VALUES (1, 1, 10, '1', 1, 1, 2), (2, 1, 20, '2', 2, 2, 1), (3, 2, 30, NULL, NULL, NULL, 3)")
+            conn.commit()
 
-                    mgr = MaterializedViewManager(conn)
-                    accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
-                    views = [
-                        ("v_gt", "SELECT id FROM t WHERE window > 1"),
-                        ("v_null", "SELECT id FROM t WHERE window IS NULL"),
-                        ("v_in", "SELECT id FROM t WHERE window IN (1, 2)"),
-                        ("v_between", "SELECT id FROM t WHERE window BETWEEN 1 AND 2"),
-                        ("v_grp", "SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g"),
-                        ("v_proj", "SELECT id, window FROM t"),
-                        ("v_and", "SELECT id FROM t WHERE g = 1 AND window > 1"),
-                        ("v_qual", "SELECT id FROM t WHERE t.window > 1"),
-                        ("v_first", "SELECT window FROM t"),
-                        ("v_rhs", "SELECT id FROM t WHERE g = window"),
-                        ("v_offset", "SELECT id FROM t WHERE t.offset > 1"),
-                        ("v_fetch", "SELECT id FROM t WHERE t.fetch > 1"),
-                        ("v_offset_proj", "SELECT id, t.offset FROM t"),
-                    ]
-                    for name, sel in views:
-                        mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
-                        cur.execute(f"CREATE VIEW live_{name} AS {sel}")
-                    conn.commit()
+            mgr = MaterializedViewManager(conn)
+            for name, select in views:
+                mgr.register_view(f"CREATE VIEW {name} AS {select}", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"])
+                cur.execute(f"CREATE VIEW live_{name} AS {select}")
+            conn.commit()
 
-                    def _key(row: Tuple[Any, ...]) -> Tuple[Tuple[bool, Any], ...]:
-                        return tuple((x is None, x) for x in row)
+            def _key(row: Tuple[Any, ...]) -> Tuple[Tuple[bool, Any], ...]:
+                return tuple((x is None, x) for x in row)
 
-                    def _check(step: str) -> None:
-                        for name, _ in views:
-                            cur.execute(f"SELECT * FROM {name}")
-                            mv_rows = sorted(cur.fetchall(), key=_key)
-                            mv_cols = [(d[0].lower(), d[1]) for d in cur.description]
-                            cur.execute(f"SELECT * FROM live_{name}")
-                            live_rows = sorted(cur.fetchall(), key=_key)
-                            live_cols = [(d[0].lower(), d[1]) for d in cur.description]
-                            self.assertEqual(mv_cols, live_cols, f"{step} {name} column names and types")
-                            self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
+            def _check(step: str) -> None:
+                for name, select in views:
+                    cur.execute(f"SELECT * FROM {name}")
+                    mv_rows = sorted(cur.fetchall(), key=_key)
+                    mv_cols = [(d[0].lower(), d[1]) for d in cur.description]
+                    cur.execute(f"SELECT * FROM live_{name}")
+                    live_rows = sorted(cur.fetchall(), key=_key)
+                    live_cols = [(d[0].lower(), d[1]) for d in cur.description]
+                    self.assertEqual(mv_cols, live_cols, f"{step} {select}: column names and types")
+                    self.assertEqual(mv_rows, live_rows, f"{step} {select}: rows")
 
-                    _check("initial")
-                    cur.execute("INSERT INTO t VALUES (4, 2, 0, 3, 0), (5, 2, 3, 0, 5)")
-                    conn.commit()
-                    _check("insert")
-                    cur.execute("UPDATE t SET window = 5 WHERE id = 1")
-                    cur.execute("UPDATE t SET window = 0 WHERE id = 2")
-                    cur.execute("UPDATE t SET t.offset = 0, t.fetch = 7 WHERE id = 3")
-                    conn.commit()
-                    _check("update")
-                    cur.execute("DELETE FROM t WHERE id = 5")
-                    conn.commit()
-                    _check("delete")
-                    cur.execute("INSERT INTO t VALUES (9, 9, 99, 99, 99)")
-                    conn.rollback()
-                    _check("rollback")
-                finally:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-                    try:
-                        conn.cursor().execute(f"DROP DATABASE IF EXISTS h2202_{tag}")
-                        conn.commit()
-                    finally:
-                        conn.close()
+            _check("initial")
+            cur.execute("INSERT INTO t VALUES (4, 2, 40, 'a', 3, 3, 4), (5, 2, 50, 'b', 4, 4, 5)")
+            conn.commit()
+            _check("insert")
+            cur.execute("UPDATE t SET `window` = 5, `offset` = 5, v = 11, s = '5' WHERE id = 1")
+            cur.execute("UPDATE t SET `window` = 7, `offset` = 1 WHERE id = 2")
+            cur.execute("UPDATE t SET t.`offset` = 6, t.`fetch` = 7, g = 1 WHERE id = 3")
+            conn.commit()
+            _check("update")
+            cur.execute("DELETE FROM t WHERE id = 5")
+            conn.commit()
+            _check("delete")
+            cur.execute("INSERT INTO t VALUES (9, 9, 99, 'z', 99, 99, 99)")
+            conn.rollback()
+            _check("rollback")
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                conn.cursor().execute(f"DROP DATABASE IF EXISTS h2202_{tag}")
+                conn.commit()
+            finally:
+                conn.close()
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    def test_native_keyword_named_columns_match_the_live_view(self) -> None:
+        harnesses = _native("mariadb", "mysql")
+        if not harnesses:
+            self.skipTest("no MySQL or MariaDB server")
+        for h in harnesses:
+            views = self._native_keyword_views(h.engine)
+            for first in range(0, len(views), self._NATIVE_BATCH):
+                with self.subTest(engine=h.label, views=first):
+                    self._check_native_batch(h, views[first : first + self._NATIVE_BATCH])
 
 
 class BindObjectNameTests(unittest.TestCase):

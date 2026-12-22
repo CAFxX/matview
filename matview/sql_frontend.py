@@ -1119,38 +1119,69 @@ def _refuse_mysql_executable_comments(sql: str) -> None:
         )
 
 
-# SQLite keywords that its grammar also accepts as a column name (`SELECT offset FROM t`), and the tokens
-# after which an operand, never a clause, must follow: an `OFFSET` or `WINDOW` token right after one of these
-# is a name. sqlglot's parser reads some of those names as clause keywords (`GROUP BY offset`, `WHERE window`).
-_SQLITE_KEYWORD_NAMES = frozenset({SQLGlotTokenType.OFFSET, SQLGlotTokenType.WINDOW})
-_OPERAND_EXPECTED_AFTER = frozenset({
-    SQLGlotTokenType.SELECT, SQLGlotTokenType.DISTINCT, SQLGlotTokenType.ALL, SQLGlotTokenType.COMMA,
-    SQLGlotTokenType.L_PAREN, SQLGlotTokenType.WHERE, SQLGlotTokenType.GROUP_BY, SQLGlotTokenType.HAVING,
-    SQLGlotTokenType.ORDER_BY, SQLGlotTokenType.PARTITION_BY, SQLGlotTokenType.ON, SQLGlotTokenType.ALIAS,
-    SQLGlotTokenType.AND, SQLGlotTokenType.OR, SQLGlotTokenType.NOT, SQLGlotTokenType.IS, SQLGlotTokenType.IN,
-    SQLGlotTokenType.LIKE, SQLGlotTokenType.GLOB, SQLGlotTokenType.BETWEEN, SQLGlotTokenType.CASE,
-    SQLGlotTokenType.WHEN, SQLGlotTokenType.THEN, SQLGlotTokenType.ELSE, SQLGlotTokenType.EQ,
-    SQLGlotTokenType.NEQ, SQLGlotTokenType.LT, SQLGlotTokenType.LTE, SQLGlotTokenType.GT,
-    SQLGlotTokenType.GTE, SQLGlotTokenType.PLUS, SQLGlotTokenType.DASH, SQLGlotTokenType.STAR,
-    SQLGlotTokenType.SLASH, SQLGlotTokenType.MOD, SQLGlotTokenType.DPIPE, SQLGlotTokenType.DOT,
+# Keywords that name a trailing clause and that engines also accept as a column name (`SELECT offset FROM t`,
+# `WHERE window > 1`): sqlglot reads them as clause keywords wherever they stand.
+_CLAUSE_OR_NAME_KEYWORDS = frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH})
+# What can start the count of an OFFSET or FETCH clause: a literal, a parenthesised expression or a parameter.
+_CLAUSE_COUNT_STARTS = frozenset({
+    SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,
+})
+# What ends the count of a LIMIT clause: after one, a sign starts the OFFSET count (`LIMIT 1 OFFSET -1`); after
+# any other token it is arithmetic on a column named `offset`.
+_LIMIT_COUNT_ENDS = frozenset({
+    SQLGlotTokenType.NUMBER, SQLGlotTokenType.VAR, SQLGlotTokenType.R_PAREN, SQLGlotTokenType.PLACEHOLDER,
 })
 
 
-def _sqlite_keyword_is_a_name(tokens: Sequence[Any], index: int) -> bool:
-    """Whether the SQLite keyword token ``tokens[index]`` is a column name, not a clause keyword.
+def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
+    """Whether the WINDOW, OFFSET or FETCH token ``tokens[index]`` starts the clause it names, not a column name.
 
-    SQLite has no FETCH clause, so `fetch` is always a name. `offset` and `window` start a clause only
-    after an operand (`LIMIT 1 OFFSET 2`, `FROM t WINDOW w AS (...)`); where an operand is expected they
-    are names.
+    The decision is made by what follows the keyword, never by what precedes it (`g window` is an alias, and
+    after `DIV`, `XOR`, `<=>` or `|` an operand follows as after any operator): a clause needs its own shape,
+    a name is anything else.
+
+    - `WINDOW name AS (`;
+    - `OFFSET` and a count: a number, `(`, a parameter, a function call (`OFFSET abs(1)`) or a sign after the count of a
+      LIMIT (`LIMIT 1 OFFSET -1`; elsewhere `offset - 1` is arithmetic on the column);
+    - `FETCH {FIRST | NEXT}` and a count, `ROW` or `ROWS`.
     """
     token_type = tokens[index].token_type
+    after = [token.token_type for token in tokens[index + 1 : index + 4]]
+    if token_type == SQLGlotTokenType.WINDOW:
+        return len(after) == 3 and after[1] == SQLGlotTokenType.ALIAS and after[2] == SQLGlotTokenType.L_PAREN
+    if not after:
+        return False
     if token_type == SQLGlotTokenType.FETCH:
+        return (
+            after[0] in (SQLGlotTokenType.FIRST, SQLGlotTokenType.NEXT)
+            and len(after) > 1
+            and after[1] in (*_CLAUSE_COUNT_STARTS, SQLGlotTokenType.ROW, SQLGlotTokenType.ROWS)
+        )
+    if token_type != SQLGlotTokenType.OFFSET:
+        return False
+    if after[0] in _CLAUSE_COUNT_STARTS:
         return True
-    return (
-        token_type in _SQLITE_KEYWORD_NAMES
-        and index > 0
-        and tokens[index - 1].token_type in _OPERAND_EXPECTED_AFTER
-    )
+    if after[0] in (SQLGlotTokenType.DASH, SQLGlotTokenType.PLUS):
+        return index > 0 and tokens[index - 1].token_type in _LIMIT_COUNT_ENDS
+    return after[0] == SQLGlotTokenType.VAR and len(after) > 1 and after[1] == SQLGlotTokenType.L_PAREN
+
+
+def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect) -> bool:
+    """Whether the clause-or-name keyword token ``tokens[index]`` is a column name in ``dialect``.
+
+    SQLite has no FETCH clause, so there `fetch` is always a name; elsewhere, as for `offset` and `window`
+    everywhere, a keyword is a name unless it starts its clause (`LIMIT 1 OFFSET 2`, `WINDOW w AS (...)`).
+    """
+    if tokens[index].token_type not in _CLAUSE_OR_NAME_KEYWORDS:
+        return False
+    if tokens[index].token_type == SQLGlotTokenType.FETCH and dialect == Dialect.SQLITE:
+        return True
+    return not _starts_trailing_clause(tokens, index)
+
+
+# The quote that makes a keyword a plain name for sqlglot's parser, which would otherwise read `GROUP BY window`
+# as a GROUP BY and a WINDOW clause. PostgreSQL reserves all three keywords: an unquoted one is a clause.
+_KEYWORD_NAME_QUOTES = {Dialect.SQLITE: '"', Dialect.MYSQL: "`"}
 
 
 def _strip_sql_comments(
@@ -1159,9 +1190,9 @@ def _strip_sql_comments(
 ) -> str:
     """Strips `-- ...` line comments and `/* ... */` block comments via `sqlglot.tokenize`.
 
-    For SQLite it also double-quotes the keywords that SQLite reads as column names (`fetch`, and `offset`
-    or `window` where an operand is expected), which sqlglot's parser would take for clause keywords: the
-    quoted name resolves to the same column.
+    For SQLite and MySQL/MariaDB it also quotes the keywords that the engine reads as column names (`window`,
+    `offset`, and SQLite's `fetch`) where they do not start their clause, which sqlglot's parser would take for
+    clause keywords: the quoted name resolves to the same column.
     """
     if not sql:
         return ""
@@ -1178,7 +1209,8 @@ def _strip_sql_comments(
             else:
                 out.append(gap)
         text = sql[tok.start : tok.end + 1]
-        out.append(f'"{text}"' if dialect == Dialect.SQLITE and _sqlite_keyword_is_a_name(toks, index) else text)
+        quote = _KEYWORD_NAME_QUOTES.get(dialect)
+        out.append(f"{quote}{text}{quote}" if quote and _keyword_is_a_name(toks, index, dialect) else text)
         cursor = tok.end + 1
     return "".join(out).strip()
 
@@ -4464,22 +4496,13 @@ def _parse_single_create_view_stmt(
                     group_tok_i = t_i
                 elif tt == SQLGlotTokenType.HAVING and having_tok_i == -1:
                     having_tok_i = t_i
-                elif (
-                    tt
-                    in (
-                        SQLGlotTokenType.WINDOW,
-                        SQLGlotTokenType.ORDER_BY,
-                        SQLGlotTokenType.LIMIT,
-                        SQLGlotTokenType.OFFSET,
-                        SQLGlotTokenType.FETCH,
-                    )
-                    and trail_tok_i == -1
-                    and not (
-                        tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)
-                        and t_i > 0
-                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER
-                    )
-                ):
+                elif tt in (
+                    SQLGlotTokenType.WINDOW,
+                    SQLGlotTokenType.ORDER_BY,
+                    SQLGlotTokenType.LIMIT,
+                    SQLGlotTokenType.OFFSET,
+                    SQLGlotTokenType.FETCH,
+                ) and trail_tok_i == -1:
                     trail_tok_i = t_i
 
     clause_tok_positions = [
