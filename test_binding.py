@@ -1459,6 +1459,112 @@ class GenerateOnDefaultConnectionTests(unittest.TestCase):
                     h.release(conn)
 
 
+class WindowKeywordClauseTests(unittest.TestCase):
+    """H22-02: unquoted column ``window`` in ``WHERE`` / ``SELECT`` must not be
+    misread as a trailing ``WINDOW`` clause by the clause scanner, while real
+    ``WINDOW w AS (...)`` and ``LIMIT ... OFFSET ...`` clauses stay recognized."""
+
+    def test_clause_scanner_distinguishes_window_column_from_clause(self) -> None:
+        from matview.sql_frontend import parse_view_definition
+
+        for sql, expected_where in (
+            ("CREATE VIEW v AS SELECT id FROM t WHERE window > 1", "window > 1"),
+            ("CREATE VIEW v AS SELECT id FROM t WHERE window IS NULL", "window IS NULL"),
+            ("CREATE VIEW v AS SELECT id FROM t WHERE t.window > 1", "t.window > 1"),
+            ("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g", "window > 1"),
+        ):
+            with self.subTest(sql=sql):
+                vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.MYSQL)
+                self.assertEqual(vs.where_clause, expected_where)
+
+        vs_proj = parse_view_definition("CREATE VIEW v AS SELECT id, window FROM t", known_tables={"t"}, dialect=Dialect.MYSQL)
+        self.assertEqual([it.alias.lower() for it in vs_proj.select_items], ["id", "window"])
+
+        # A real trailing WINDOW clause after WHERE must still terminate the WHERE clause.
+        vs_win = parse_view_definition(
+            "CREATE VIEW v AS SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
+            known_tables={"t"},
+            dialect=Dialect.MYSQL,
+        )
+        self.assertEqual(vs_win.where_clause, "g > 0")
+        self.assertEqual(vs_win.referenced_tables, ("t",))
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    def test_native_mariadb_window_column_in_where_and_select_matches_live_view(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        mariadb_harnesses = _native("mariadb")
+        if not mariadb_harnesses:
+            self.skipTest("window is a reserved keyword in MySQL 8+; test targets MariaDB")
+        for h in mariadb_harnesses:
+            with self.subTest(engine=h.label):
+                tag = uuid.uuid4().hex[:8]
+                conn = h.connect()
+                try:
+                    cur = conn.cursor()
+                    cur.execute(f"CREATE DATABASE h2202_{tag}")
+                    cur.execute(f"USE h2202_{tag}")
+                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, window INT)")
+                    cur.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, NULL)")
+                    conn.commit()
+
+                    mgr = MaterializedViewManager(conn)
+                    accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
+                    views = [
+                        ("v_gt", "SELECT id FROM t WHERE window > 1"),
+                        ("v_null", "SELECT id FROM t WHERE window IS NULL"),
+                        ("v_in", "SELECT id FROM t WHERE window IN (1, 2)"),
+                        ("v_between", "SELECT id FROM t WHERE window BETWEEN 1 AND 2"),
+                        ("v_grp", "SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g"),
+                        ("v_proj", "SELECT id, window FROM t"),
+                        ("v_and", "SELECT id FROM t WHERE g = 1 AND window > 1"),
+                        ("v_qual", "SELECT id FROM t WHERE t.window > 1"),
+                    ]
+                    for name, sel in views:
+                        mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
+                        cur.execute(f"CREATE VIEW live_{name} AS {sel}")
+                    conn.commit()
+
+                    def _key(row: Tuple[Any, ...]) -> Tuple[Tuple[bool, Any], ...]:
+                        return tuple((x is None, x) for x in row)
+
+                    def _check(step: str) -> None:
+                        for name, _ in views:
+                            cur.execute(f"SELECT * FROM {name}")
+                            mv_rows = sorted(cur.fetchall(), key=_key)
+                            mv_cols = [d[0].lower() for d in cur.description]
+                            cur.execute(f"SELECT * FROM live_{name}")
+                            live_rows = sorted(cur.fetchall(), key=_key)
+                            live_cols = [d[0].lower() for d in cur.description]
+                            self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
+                            self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
+
+                    _check("initial")
+                    cur.execute("INSERT INTO t VALUES (4, 2, 0), (5, 2, 3)")
+                    conn.commit()
+                    _check("insert")
+                    cur.execute("UPDATE t SET window = 5 WHERE id = 1")
+                    cur.execute("UPDATE t SET window = 0 WHERE id = 2")
+                    conn.commit()
+                    _check("update")
+                    cur.execute("DELETE FROM t WHERE id = 5")
+                    conn.commit()
+                    _check("delete")
+                    cur.execute("INSERT INTO t VALUES (9, 9, 99)")
+                    conn.rollback()
+                    _check("rollback")
+                finally:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.cursor().execute(f"DROP DATABASE IF EXISTS h2202_{tag}")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:
         names = binding._common

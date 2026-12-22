@@ -4464,13 +4464,22 @@ def _parse_single_create_view_stmt(
                     group_tok_i = t_i
                 elif tt == SQLGlotTokenType.HAVING and having_tok_i == -1:
                     having_tok_i = t_i
-                elif tt in (
-                    SQLGlotTokenType.WINDOW,
-                    SQLGlotTokenType.ORDER_BY,
-                    SQLGlotTokenType.LIMIT,
-                    SQLGlotTokenType.OFFSET,
-                    SQLGlotTokenType.FETCH,
-                ) and trail_tok_i == -1:
+                elif (
+                    tt
+                    in (
+                        SQLGlotTokenType.WINDOW,
+                        SQLGlotTokenType.ORDER_BY,
+                        SQLGlotTokenType.LIMIT,
+                        SQLGlotTokenType.OFFSET,
+                        SQLGlotTokenType.FETCH,
+                    )
+                    and trail_tok_i == -1
+                    and not (
+                        tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)
+                        and t_i > 0
+                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER
+                    )
+                ):
                     trail_tok_i = t_i
 
     clause_tok_positions = [

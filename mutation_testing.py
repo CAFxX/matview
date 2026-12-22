@@ -4890,6 +4890,42 @@ MUTANTS = (
             "test_default_refuses_with_computed_remedies_on_every_engine"
         ),
     ),
+    Mutant(
+        name="clause-scanner-treats-where-window-as-clause",
+        source_path="matview/sql_frontend.py",
+        original=(
+            "                    and not (\n"
+            "                        tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)\n"
+            "                        and t_i > 0\n"
+            "                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER\n"
+            "                    )"
+        ),
+        replacement=(
+            "                    and not (\n"
+            "                        False\n"
+            "                        and tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)\n"
+            "                        and t_i > 0\n"
+            "                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER\n"
+            "                    )"
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_clause_scanner_distinguishes_window_column_from_clause",
+    ),
+    Mutant(
+        name="clause-scanner-ignores-real-window-clause",
+        source_path="matview/sql_frontend.py",
+        original=(
+            "                    tt\n"
+            "                    in (\n"
+            "                        SQLGlotTokenType.WINDOW,\n"
+            "                        SQLGlotTokenType.ORDER_BY,"
+        ),
+        replacement=(
+            "                    tt\n"
+            "                    in (\n"
+            "                        SQLGlotTokenType.ORDER_BY,"
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_clause_scanner_distinguishes_window_column_from_clause",
+    ),
 )
 
 
