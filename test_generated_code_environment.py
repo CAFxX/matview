@@ -3555,6 +3555,22 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
                     )
                 conn.commit()
                 self.assertEqual(_run(conn, "SELECT v FROM w"), [(42,)])
+                # The same with an explicit BEGIN on an autocommit connection, with
+                # a UTF8 client so that the server (not the driver) rejects the name.
+                conn.rollback()
+                conn.set_client_encoding("UTF8")
+                conn.autocommit = True
+                _run(conn, "BEGIN")
+                _run(conn, "INSERT INTO w VALUES (43)")
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(
+                        conn,
+                        f'CREATE VIEW mv AS SELECT id, x AS "{euro22}" FROM t',
+                        dialect=Dialect.POSTGRES,
+                    )
+                _run(conn, "COMMIT")
+                self.assertEqual(_run(conn, "SELECT v FROM w ORDER BY v"), [(42,), (43,)])
+                conn.autocommit = False
             finally:
                 conn.rollback()
                 conn.close()
