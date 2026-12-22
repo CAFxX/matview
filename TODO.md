@@ -478,7 +478,13 @@ Crafted identifier, keyword, quoting and schema cases (focus 6), each reproduced
   - Tables named `"[x]"` or `"""x"""` are exact, but a single-table `GROUP BY` over one registers as `atomic_query_sync` (full refresh).
   - Likely cause: a name that is already bare is unquoted again (`_strip_outer_ident_quotes` and its twin in `matview/sql_frontend.py`, `is_quoted` in `matview/dialects/base.py`), which strips the outer `[]`, `""`, backquotes or spaces that belong to the name.
   - Expected: names are kept as the catalog spells them (unquote only tokens, through sqlglot), so these views are maintained exactly.
-- [ ] **H22-02 (remaining non-P0 ParseError) MariaDB: unquoted column `window` inside `CASE` or `GROUP BY` raises a raw sqlglot `ParseError`** (P0 `WHERE` filter loss and `SELECT id, window` refusal fixed in [TODO-DONE.md](TODO-DONE.md)): sqlglot's MySQL dialect reserves `WINDOW`, so `GROUP BY window` and `CASE WHEN window ...` fail parsing unless quoted (`` `window` ``). Expected: resolve the column or refuse with the remedy to quote it.
+- [ ] **H22-02 DIVERGENCE (residual), MariaDB 11.8.10: an unquoted `window` used as an alias without `AS` is dropped.**
+  - Repro: `CREATE TABLE t (id INT PRIMARY KEY, g INT, window INT)`, register `SELECT id, g window FROM t`.
+  - Observed: the view's columns are `id, g`; the live view's are `id, window`. `SELECT id, g + 1 window FROM t` gives `col_1` instead of `window`. The clause scanner in `parse_view_definition` still reads a `WINDOW` token that follows an operand as a trailing clause.
+  - Expected: the alias is kept, or the view is refused with the remedy to write `AS window` or quote it.
+- [ ] **H22-02 raw errors (no wrong rows), MariaDB 11.8.10: unquoted `window` after some operators or in `GROUP BY` raises a raw error instead of a refusal.**
+  - `GROUP BY window`, `WHERE g <=> window`, `g & window` and `g = 1 XOR window = 2` raise a raw sqlglot `ParseError`; `g DIV window = 1` raises a raw MariaDB 1064 during registration. Bare `offset` is reserved on MariaDB 11.8 (only `t.offset` works); bare `offset` on MySQL 8.4 was not run natively.
+  - Expected: the column is resolved, or the view is refused with the remedy to quote it.
 - [ ] **H22-03 (remaining non-P0 parts) Misleading errors for user tables prefixed `__mv_` or `__matview_`** (PostgreSQL transition-table shadowing P0 divergence fixed in [TODO-DONE.md](TODO-DONE.md)):
   - A single-table view over a user table named `__mv_x`, `__mv_new_rows` or `__matview_x` is refused on all three engines with "does not reference any known base tables" because catalog introspection skips `__mv_*` / `__matview_*`; a SQLite join with a grouped `SUM` over one is refused for float accumulation over a STRICT `INTEGER` column.
   - Expected: user tables are recognised by the engine's dependencies rather than excluded by name prefix, or refused with a message naming the reserved prefixes and the rename remedy.
