@@ -99,6 +99,13 @@ def _fresh_objects(conn: Any) -> FrozenSet[Tuple[str, str, Optional[str]]]:
         _common.close_quietly(fresh)
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
+
+
 def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -112,7 +119,7 @@ def capture_session(conn: Any, engine: str, owned_transaction: bool = False) -> 
         attached = frozenset(str(r[1]).lower() for r in _rows(conn, "PRAGMA database_list")
                              if str(r[1]).lower() not in ("main", "temp"))
         temp_rows = _rows(conn, "SELECT name, sql FROM temp.sqlite_schema WHERE type IN ('table', 'view') ORDER BY rowid")
-        temp = frozenset(str(r[0]).lower() for r in temp_rows)
+        temp = frozenset(_ascii_lower(str(r[0])) for r in temp_rows)
         temp_schema = tuple(str(r[1]) for r in temp_rows if r[1] is not None)
         try:
             functions = frozenset(
@@ -446,6 +453,17 @@ def _read_back(
         if entry is not None:
             relations.add(RelationRef(schema="main", name=entry[0], kind=entry[1]))
             tables_read.setdefault(entry[0], set())
+    shadowed = sorted(
+        r.name
+        for r in relations
+        if r.is_base and session.temp_relations and _ascii_lower(r.name) in session.temp_relations
+    )
+    if shadowed:
+        return CannotBind(
+            BindFailure.SESSION_DEPENDENT,
+            f"the registering session has temporary relations named {', '.join(shadowed)}, which would shadow "
+            "the source table(s) when installing triggers or reading the view",
+        )
     foreign: Set[str] = set()
     for text in [body] + [str(kinds[r.name.lower()][2]) for r in relations]:
         named = _text_deps.collation_names(text, "sqlite")
