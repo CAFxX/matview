@@ -1837,6 +1837,12 @@ class WindowKeywordClauseTests(unittest.TestCase):
         ("id", ("id",), None, "ORDER BY id, {k} DESC"),
         ("id", ("id",), "{k} > 1", "ORDER BY {k} LIMIT 2"),
         ("id", ("id",), "g > 0", "ORDER BY {k}, id LIMIT 2 OFFSET 1"),
+        # A LIMIT inside parentheses, or of an earlier SELECT, is closed before the keyword.
+        ("id", ("id",), "id IN (SELECT id FROM t LIMIT 3) AND {k} > 1", None),
+        ("id", ("id",), "id IN (SELECT id FROM t LIMIT 3 OFFSET 1) AND {k} > 1", None),
+        ("id, (SELECT MAX(g) FROM t LIMIT 1) {k}", ("id", "{k}"), None, None),
+        ("id, (SELECT MAX(g) FROM t LIMIT 1) {k}, v", ("id", "{k}", "v"), None, None),
+        ("id, {k}", ("id", "{k}"), None, "ORDER BY id LIMIT 2"),
     )
     # Operators only some engines have, with the keyword on either side.
     _NAME_OPERATOR_CASES: Dict[Dialect, Tuple[str, ...]] = {
@@ -1871,17 +1877,22 @@ class WindowKeywordClauseTests(unittest.TestCase):
             return _starts_trailing_clause(tokens, keyword)
 
         for clause in (
-            "WINDOW w AS (x)", "OFFSET 1", "OFFSET (1)", "OFFSET ?", "OFFSET $1", "OFFSET abs(1)",
+            "WINDOW w AS (x)", "OFFSET 1", "OFFSET (1)", "OFFSET ?", "OFFSET $1",
             "FETCH FIRST 1 ROWS", "FETCH NEXT ? ROW", "FETCH FIRST (1) ROWS", "FETCH FIRST ROWS", "FETCH NEXT ROW",
             "LIMIT 1 OFFSET -1", "LIMIT ? OFFSET +1", "LIMIT (1) OFFSET -1", "LIMIT n OFFSET -1",
+            "LIMIT 1 OFFSET abs(1)", "LIMIT 1 OFFSET '1'", "LIMIT 1 OFFSET x", "LIMIT f(1, (2)) OFFSET x",
+            "SELECT 1 LIMIT 1 OFFSET x", "(SELECT 1) LIMIT 1 OFFSET x", "(SELECT 1 LIMIT 1) UNION (SELECT 2 LIMIT 1 OFFSET x",
         ):
             with self.subTest(clause=clause):
                 self.assertTrue(starts(clause))
         for name in (
             "WINDOW", "WINDOW w", "WINDOW w AS", "WINDOW w AS x", "WINDOW w x (", "WINDOW + 1 (",
-            "OFFSET", "OFFSET x", "OFFSET x y (", "OFFSET IN (1)",
+            "OFFSET", "OFFSET x", "OFFSET x y (", "OFFSET IN (1)", "OFFSET abs(1)", "OFFSET - 1", "OFFSET '1'",
             "FETCH", "FETCH FIRST", "FETCH NEXT", "FETCH FIRST FROM", "FETCH x ROWS", "FETCH FIRST x",
             "LIMIT 5", "g > 1 + OFFSET - 1", "g = OFFSET + 1",
+            # The LIMIT is closed (parenthesis, SELECT or statement ends) or is not a clause (a qualified name).
+            "(SELECT 1 LIMIT 1) OFFSET - 1", "LIMIT 1) OFFSET - 1", "SELECT 1 LIMIT 1; SELECT OFFSET - 1",
+            "(SELECT 1 LIMIT 1) UNION SELECT OFFSET - 1", "SELECT (SELECT 1 LIMIT 1) OFFSET, 2", "t.LIMIT OFFSET - 1",
         ):
             with self.subTest(name=name):
                 self.assertFalse(starts(name))
@@ -1889,6 +1900,9 @@ class WindowKeywordClauseTests(unittest.TestCase):
         # No token before the keyword: the sign has no LIMIT count to follow.
         tokens = _tokenize_sql("OFFSET -1)", read="postgres")
         self.assertFalse(_starts_trailing_clause(tokens, 0))
+        # A LIMIT that opens the text has no token before it to be a dot.
+        tokens = _tokenize_sql("LIMIT OFFSET .", read="postgres")
+        self.assertTrue(_starts_trailing_clause(tokens, 1))
 
     def test_names_are_quoted_for_the_engine_and_clauses_are_left_alone(self) -> None:
         """The text the parser reads: a keyword that is a name gets the engine's identifier quote (MySQL reads a
@@ -1946,6 +1960,7 @@ class WindowKeywordClauseTests(unittest.TestCase):
             "ORDER BY id LIMIT 2 OFFSET 1",
             "ORDER BY id LIMIT 2 OFFSET ?",
             "ORDER BY id LIMIT 2 OFFSET (1)",
+            "ORDER BY id LIMIT 2, 5",
             "ORDER BY id FETCH FIRST 2 ROWS ONLY",
             "ORDER BY id FETCH NEXT ROW ONLY",
         ),
@@ -1962,6 +1977,17 @@ class WindowKeywordClauseTests(unittest.TestCase):
             "ORDER BY id LIMIT ? OFFSET -1",
             "ORDER BY id LIMIT :n OFFSET -1",
             "ORDER BY id LIMIT 2 OFFSET abs(1)",
+            "ORDER BY id LIMIT 2 OFFSET '1'",
+            "ORDER BY id LIMIT 2 OFFSET 0x1",
+            "ORDER BY id LIMIT 2 OFFSET ~-2",
+            "ORDER BY id LIMIT 2 OFFSET true",
+            "ORDER BY id LIMIT 2 OFFSET NOT 0",
+            "ORDER BY id LIMIT 2 OFFSET CASE WHEN 1 THEN 1 ELSE 0 END",
+            "ORDER BY id LIMIT '2' OFFSET -1",
+            "ORDER BY id LIMIT 0x2 OFFSET -1",
+            "ORDER BY id LIMIT true OFFSET -1",
+            "ORDER BY id LIMIT CASE WHEN 1 THEN 2 ELSE 3 END OFFSET -1",
+            "ORDER BY id LIMIT 2, 5",
         ),
         Dialect.POSTGRES: (
             "WINDOW w AS (PARTITION BY g)",
@@ -2032,10 +2058,16 @@ class WindowKeywordClauseTests(unittest.TestCase):
         "SELECT {k}, COUNT(*) AS n FROM t GROUP BY {k}",
         "SELECT g, MAX({k}) AS m FROM t GROUP BY g",
     )
-    # The real clauses, which must still end the clause before them.
+    # The real clauses, which must still end the clause before them, and the keyword after a LIMIT that is closed.
     _NATIVE_CLAUSE_SHAPES = (
         "SELECT id, SUM(v) OVER w AS s FROM t WHERE g > 0 WINDOW w AS (PARTITION BY g)",
         "SELECT id, v FROM t ORDER BY id LIMIT 2 OFFSET 1",
+        "SELECT id, v FROM t ORDER BY id LIMIT 5 OFFSET 2",
+        "SELECT id, v FROM t ORDER BY id LIMIT 2, 1",
+        "SELECT id, g {k} FROM t ORDER BY id LIMIT 2",
+        "SELECT id, (SELECT MAX(v) FROM t LIMIT 1) {k} FROM t",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t ORDER BY id LIMIT 3) s) AND {k} > 1",
+        "SELECT s.id, t.{k} FROM (SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 1) s JOIN t ON t.id = s.id",
     )
     _NATIVE_BATCH = 11  # views registered together: bounds the triggers on one table (a 2 GB server is enough)
 
@@ -2044,7 +2076,7 @@ class WindowKeywordClauseTests(unittest.TestCase):
         selects = [shape.format(e=k) for k in bare for shape in self._NATIVE_EXPRESSION_SHAPES]
         selects += [shape.format(k=k) for k in bare for shape in self._NATIVE_NAME_SHAPES]
         selects += [shape.format(e=f"t.{k}") for k in qualified for shape in self._NATIVE_QUALIFIED_SHAPES]
-        selects += self._NATIVE_CLAUSE_SHAPES
+        selects += [shape.format(k=bare[0]) for shape in self._NATIVE_CLAUSE_SHAPES]
         return [(f"v{i}", select) for i, select in enumerate(selects)]
 
     def _check_native_batch(self, h: Harness, views: List[Tuple[str, str]]) -> None:

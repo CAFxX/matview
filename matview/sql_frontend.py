@@ -1126,23 +1126,18 @@ _CLAUSE_OR_NAME_KEYWORDS = frozenset({SQLGlotTokenType.WINDOW, SQLGlotTokenType.
 _CLAUSE_COUNT_STARTS = frozenset({
     SQLGlotTokenType.NUMBER, SQLGlotTokenType.L_PAREN, SQLGlotTokenType.PARAMETER, SQLGlotTokenType.PLACEHOLDER,
 })
-# What ends the count of a LIMIT clause: after one, a sign starts the OFFSET count (`LIMIT 1 OFFSET -1`); after
-# any other token it is arithmetic on a column named `offset`.
-_LIMIT_COUNT_ENDS = frozenset({
-    SQLGlotTokenType.NUMBER, SQLGlotTokenType.VAR, SQLGlotTokenType.R_PAREN, SQLGlotTokenType.PLACEHOLDER,
-})
 
 
 def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
     """Whether the WINDOW, OFFSET or FETCH token ``tokens[index]`` starts the clause it names, not a column name.
 
-    The decision is made by what follows the keyword, never by what precedes it (`g window` is an alias, and
-    after `DIV`, `XOR`, `<=>` or `|` an operand follows as after any operator): a clause needs its own shape,
-    a name is anything else.
+    The decision is made by what follows the keyword and, for OFFSET, by the LIMIT of its own SELECT, never by
+    the token just before it (`g window` is an alias, and after `DIV`, `XOR`, `<=>` or `|` an operand follows as
+    after any operator): a clause needs its own shape, a name is anything else.
 
     - `WINDOW name AS (`;
-    - `OFFSET` and a count: a number, `(`, a parameter, a function call (`OFFSET abs(1)`) or a sign after the count of a
-      LIMIT (`LIMIT 1 OFFSET -1`; elsewhere `offset - 1` is arithmetic on the column);
+    - `OFFSET` after a LIMIT of the same SELECT (any count expression may follow: `OFFSET -1`, `OFFSET '1'`,
+      `OFFSET abs(1)`), or, without a LIMIT, followed by a number, `(` or a parameter (`OFFSET 1 ROWS`);
     - `FETCH {FIRST | NEXT}` and a count, `ROW` or `ROWS`.
     """
     token_type = tokens[index].token_type
@@ -1159,11 +1154,27 @@ def _starts_trailing_clause(tokens: Sequence[Any], index: int) -> bool:
         )
     if token_type != SQLGlotTokenType.OFFSET:
         return False
-    if after[0] in _CLAUSE_COUNT_STARTS:
-        return True
-    if after[0] in (SQLGlotTokenType.DASH, SQLGlotTokenType.PLUS):
-        return index > 0 and tokens[index - 1].token_type in _LIMIT_COUNT_ENDS
-    return after[0] == SQLGlotTokenType.VAR and len(after) > 1 and after[1] == SQLGlotTokenType.L_PAREN
+    return after[0] in _CLAUSE_COUNT_STARTS or _follows_limit(tokens, index)
+
+
+def _follows_limit(tokens: Sequence[Any], index: int) -> bool:
+    """Whether a LIMIT clause is open before ``tokens[index]``: found going back at the same parenthesis depth
+    before the SELECT (or statement) that holds the token. `LIMIT 1 OFFSET <count>` takes any expression as the
+    count, so no token that follows decides; a column named `offset` cannot follow a LIMIT of its own SELECT."""
+    depth = 0
+    for at in range(index - 1, -1, -1):
+        token_type = tokens[at].token_type
+        if token_type == SQLGlotTokenType.R_PAREN:
+            depth += 1
+        elif token_type == SQLGlotTokenType.L_PAREN:
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0 and token_type in (SQLGlotTokenType.SELECT, SQLGlotTokenType.SEMICOLON):
+            return False
+        elif depth == 0 and token_type == SQLGlotTokenType.LIMIT:
+            return at == 0 or tokens[at - 1].token_type != SQLGlotTokenType.DOT
+    return False
 
 
 def _keyword_is_a_name(tokens: Sequence[Any], index: int, dialect: Dialect) -> bool:
