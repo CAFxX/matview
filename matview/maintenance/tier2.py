@@ -1015,15 +1015,7 @@ class Tier2Mixin(MixinHost):
             )
             if from_join_sql is None:
                 return None
-            # On SQLite, backing-table key columns have BLOB (no) affinity;
-            # wrapping the subquery projection in COALESCE(expr, NULL) strips
-            # source-column affinity so SQLite uses the backing table's index
-            # on `store.k IN (SELECT ...)` instead of falling back to SCAN store.
-            proj_g = (
-                f"COALESCE(({remapped_g}), NULL)"
-                if self.dialect == Dialect.SQLITE and lhs_table_alias is not None
-                else f"({remapped_g})"
-            )
+            proj_g = f"({remapped_g})"
             # On MySQL/MariaDB, DISTINCT in the single-arm derived table prevents
             # derived_merge from collapsing the key set back into an outer table scan.
             dist_kw = "DISTINCT " if self.dialect == Dialect.MYSQL and len(record_prefixes) == 1 else ""

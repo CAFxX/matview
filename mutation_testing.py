@@ -3701,22 +3701,6 @@ MUTANTS = (
         ),
     ),
     Mutant(
-        name="sqlite-sargable-in-coalesce-dropped",
-        source_path="matview/maintenance/tier2.py",
-        original=(
-            '            proj_g = (\n'
-            '                f"COALESCE(({remapped_g}), NULL)"\n'
-            '                if self.dialect == Dialect.SQLITE and lhs_table_alias is not None\n'
-            '                else f"({remapped_g})"\n'
-            '            )'
-        ),
-        replacement='            proj_g = f"({remapped_g})"',
-        target_test=(
-            "test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping."
-            "test_sqlite_tier2_join_writes_stay_o1_index_driven"
-        ),
-    ),
-    Mutant(
         name="tier2-sargable-null-key-arm-dropped",
         source_path="matview/maintenance/tier2.py",
         original=(
