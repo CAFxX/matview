@@ -179,6 +179,9 @@ class ComparisonTests(unittest.TestCase):
             "SELECT gn, COUNT(*) AS n FROM t GROUP BY gn HAVING gn = '5' OR COUNT(*) = 1",
             "SELECT gt, MAX(gi) AS m FROM t GROUP BY gt HAVING MAX(gi) = '5'",
             "SELECT gt, COUNT(*) AS n FROM t GROUP BY gt HAVING COUNT(*) IN ('1', 2)",
+            "SELECT t.gt, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.gt HAVING EXISTS (SELECT 1 FROM u AS z WHERE z.w = t.gt)",
+            "SELECT gt, COUNT(*) AS n FROM t GROUP BY gt HAVING COUNT(*) IN (SELECT w FROM u)",
+            "SELECT t.gi, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.gi HAVING EXISTS (SELECT 1 FROM u AS z WHERE z.k = t.gi)",
             "SELECT gi, COUNT(*) AS n FROM t GROUP BY gi HAVING gi IN (SELECT k FROM u)",
             "WITH w AS (SELECT gt AS c, gi AS a FROM t UNION ALL SELECT gt, gi FROM t WHERE v > 1) "
             "SELECT c, COUNT(*) AS cnt, SUM(a) AS sa FROM w WHERE c IS NOT NULL GROUP BY c HAVING COUNT(*) >= 1",
@@ -237,6 +240,58 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("Remedy", str(raised.exception))
 
 
+class PointedTests(unittest.TestCase):
+    """Each case is one state in which a missing conversion shows: the live view is the oracle."""
+
+    def compare(self, schema: str, select: str, statements: Sequence[str]) -> None:
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(schema)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+        for statement in statements:
+            conn.execute(statement)
+            self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), f"{select}\n  after {statement}")
+        conn.close()
+
+    def test_a_column_that_keeps_its_affinity_is_read_without_it_when_the_original_applies_none(self) -> None:
+        # BLOB column against TEXT column: no conversion in the view; the TEXT column would convert the trigger row's 5
+        self.compare(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, gb BLOB); "
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, w TEXT);",
+            "SELECT a.k, COUNT(*) AS n FROM a JOIN b ON b.k = a.k AND a.gb = b.w GROUP BY a.k",
+            ["INSERT INTO b VALUES (1, 1, '5')", "INSERT INTO a VALUES (1, 1, 5)", "INSERT INTO a VALUES (2, 1, '5')",
+             "UPDATE a SET gb = 5 WHERE id = 2", "DELETE FROM a WHERE id = 1"],
+        )
+
+    def test_a_stored_aggregate_is_compared_with_a_subquery_as_the_original_does(self) -> None:
+        # COUNT(*) has no affinity: against the TEXT column w it is converted to text ('5' = '05' is false), where the
+        # INTEGER column that stores it would convert w to a number (5 = 5). A join aggregate keeps such a HAVING in
+        # its reader view.
+        schema = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY); "
+            "CREATE TABLE z (id INTEGER PRIMARY KEY, w TEXT);"
+        )
+        statements = ["INSERT INTO z VALUES (1, '05')"]
+        for i in range(1, 6):
+            statements += [f"INSERT INTO t VALUES ({i}, 'x')", f"INSERT INTO u VALUES ({i})"]
+        statements += ["INSERT INTO z VALUES (2, 'x')", "DELETE FROM u WHERE id = 5"]
+        for having in (
+            "COUNT(*) IN (SELECT w FROM z)",
+            "COUNT(*) = (SELECT MIN(w) FROM z)",
+            "EXISTS (SELECT 1 FROM z WHERE z.w = t.g)",
+            "EXISTS (SELECT 1 FROM z WHERE z.w = n)",
+        ):
+            with self.subTest(having=having):
+                self.compare(
+                    schema,
+                    f"SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.g HAVING {having}",
+                    statements,
+                )
+
+
 class RewriteTests(unittest.TestCase):
     """The rewrite itself, for what the databases above cannot reach."""
 
@@ -271,6 +326,17 @@ class RewriteTests(unittest.TestCase):
         for rewritten in ("u.k = NEW.id", "u.w = NEW.id", "u.k = NEW.gt"):
             self.assertNotEqual(exact_comparisons(rewritten, carried), rewritten)
 
+    def test_the_reader_filter_leaves_the_columns_of_a_subquery_alone(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA)
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        plan = manager.register_view(
+            view_sql="CREATE VIEW mv AS SELECT t.gi, COUNT(*) AS n FROM t JOIN u ON u.id = t.id GROUP BY t.gi "
+            "HAVING EXISTS (SELECT 1 FROM u AS z WHERE z.k = t.gi)"
+        )
+        self.assertIn("z.k = gi", plan.reader_view_ddl or "")
+        conn.close()
+
     def test_a_join_view_keeps_the_indexes_of_the_joined_table(self) -> None:
         conn = sqlite3.connect(":memory:")
         conn.executescript(
@@ -282,6 +348,18 @@ class RewriteTests(unittest.TestCase):
         )
         self.assertFalse([ddl for ddl in plan.readonly_trigger_ddls + tuple(plan.trigger_ddls) if "+(" in ddl])
         conn.close()
+
+    def test_an_operand_the_engine_alone_can_resolve_is_left_to_it_and_the_carried_one_read_as_the_original(self) -> None:
+        def carried(column: Any) -> Optional[Tuple[str, str]]:
+            return {"n": ("NONE", "STORED"), "t": ("TEXT", "NONE"), "i": ("INTEGER", "INTEGER")}.get(column.name)
+
+        # an aggregate has no affinity in the original: read behind a unary plus, the engine converts as it did
+        self.assertEqual(exact_comparisons("n = (SELECT MIN(w) FROM z)", carried), "+(n) = (SELECT MIN(w) FROM z)")
+        self.assertEqual(exact_comparisons("(SELECT MIN(w) FROM z) >= n", carried), "(SELECT MIN(w) FROM z) >= +(n)")
+        self.assertEqual(exact_comparisons("i = (SELECT MIN(w) FROM z)", carried), "i = (SELECT MIN(w) FROM z)")
+        # a column with another affinity than the original's cannot be read as the original is without knowing the other
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("t = (SELECT MIN(w) FROM z)", carried)
 
     def test_a_row_value_is_refused(self) -> None:
         with self.assertRaises(AffinityUnresolved):

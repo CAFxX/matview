@@ -123,8 +123,10 @@ class _Rewriter:
             return node.copy()
         return sqlglot_exp.Pos(this=sqlglot_exp.Paren(this=node.copy()))
 
-    @staticmethod
-    def _is_number_or_null(node: sqlglot_exp.Expr) -> bool:
+    @classmethod
+    def _is_number_or_null(cls, node: sqlglot_exp.Expr) -> bool:
+        if isinstance(node, (sqlglot_exp.Neg, sqlglot_exp.Pos)):
+            return cls._is_number_or_null(node.this)
         return isinstance(node, sqlglot_exp.Null) or (isinstance(node, sqlglot_exp.Literal) and not node.is_string)
 
     @staticmethod
@@ -192,17 +194,30 @@ class _Rewriter:
             return "NUMERIC"
         return "TEXT" if column == "TEXT" else "NONE"
 
-    def _converts_alike(self, left: Tuple[str, str], right: Tuple[str, str]) -> bool:
-        """Whether the engine, reading the operands as they are (``(original, actual)`` affinities), converts each as it
-        would the original's: a conversion to the affinity an operand has already changes nothing (a value of a
-        numeric column is not numeric text, a value of a TEXT column is not a number)."""
-        if not {left[1], right[1]} <= _KNOWN:
+    def _held(self, node: sqlglot_exp.Expr, own: str) -> str:
+        """The class of value the operand ``node`` (of original affinity ``own``) is known to hold already: a numeric
+        literal is a number, a string literal text, NULL nothing a conversion changes; a column holds what its
+        affinity makes of what it was given."""
+        node = self._peel(node)
+        if isinstance(node, sqlglot_exp.Null):
+            return "ANY"
+        if self._is_number_or_null(node):
+            return "NUMERIC"
+        if isinstance(node, sqlglot_exp.Literal):
+            return "TEXT"
+        return "NUMERIC" if own in _NUMERIC else own
+
+    def _converts_alike(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, pairs: Tuple[Tuple[str, str], Tuple[str, str]]) -> bool:
+        """Whether the engine, reading the operands as they are (``pairs``: the ``(original, actual)`` affinities of
+        each), converts each as it would in the original: a conversion to what an operand holds already changes nothing
+        (a value of a numeric column is not numeric text, a value of a TEXT column is not a number)."""
+        if not {pairs[0][1], pairs[1][1]} <= _KNOWN:
             return False  # an actual affinity that is not known (a stored column's: the declared type of its table)
-        wanted = self._applied(left[0], right[0])
-        actual = self._applied(left[1], right[1])
-        for own, _ in (left, right):
-            held = "NUMERIC" if own in _NUMERIC else own
-            effect = [None if kind == held or kind == "NONE" else kind for kind in (wanted, actual)]
+        wanted = self._applied(pairs[0][0], pairs[1][0])
+        actual = self._applied(pairs[0][1], pairs[1][1])
+        for node, (own, _) in ((left, pairs[0]), (right, pairs[1])):
+            held = self._held(node, own)
+            effect = [None if kind == held or kind == "NONE" or held == "ANY" else kind for kind in (wanted, actual)]
             if effect[0] != effect[1]:
                 return False
         return True
@@ -250,7 +265,7 @@ class _Rewriter:
                 if self._is_carried(operand):
                     self._replace(operand, operand)
             return
-        if self._converts_alike(*pairs):
+        if self._converts_alike(left, right, pairs):
             return  # the engine's own conversions are the original's
         pair = self._converted(left, right, self.affinity(left), self.affinity(right))
         if pair is None and self._affinity_free(left, right):
