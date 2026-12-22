@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from matview import Dialect, MaterializedViewManager
 from matview.engines import UnsupportedMaterializedViewError
-from matview.sqlite_trigger_affinity import AffinityUnresolved, exact_comparisons
+from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, exact_comparisons
 
 SCHEMA = """
 CREATE TABLE t (id INTEGER PRIMARY KEY, gi INTEGER, gt TEXT, gr REAL, gn NUMERIC, gb BLOB, gx, v INTEGER);
@@ -246,6 +246,114 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("Remedy", str(raised.exception))
 
 
+COLLATION_SCHEMA = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM, bn TEXT, i INTEGER, v INTEGER);
+CREATE TABLE u (id INTEGER PRIMARY KEY, nc TEXT COLLATE NOCASE, bn TEXT, i INTEGER, k INTEGER);
+"""
+# Two spellings of one word, a trailing blank, a number written as text and a NULL: the values on which BINARY, NOCASE
+# and RTRIM disagree, and on which an INTEGER column converts or not.
+COLLATION_ROWS = [
+    ("abc", "a", "ABC", "ABC", 1),
+    ("ABC", "A", "abc", 5, 1),
+    ("Abc ", "a ", "abc ", "ABC", 2),
+    ("5", "a  ", "5", 5, 2),
+    (None, None, None, None, 3),
+]
+COLLATION_OPERANDS = (
+    "nc", "rt", "bn", "i", "'ABC'", "'abc '", "nc COLLATE BINARY", "bn COLLATE NOCASE", "i COLLATE NOCASE", "(rt)", "+nc",
+)
+
+
+class CollationCase(Case):
+    """Like ``Case``, over columns of three collations: the rewrite of a comparison must keep the collation the engine
+    chose for the original (explicit COLLATE, then the left operand's column, then the right's)."""
+
+    def __init__(self, test: unittest.TestCase, select: str) -> None:
+        self.test = test
+        self.select = select
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.conn.executescript(COLLATION_SCHEMA)
+        self.manager = MaterializedViewManager(self.conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        self.conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+
+    def run(self) -> None:
+        conn = self.conn
+        self.check("registration")
+        for n, (nc, rt, bn, i, v) in enumerate(COLLATION_ROWS, 1):
+            conn.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", (n, nc, rt, bn, i, v))
+            self.check(f"insert t {n}")
+        for n, (nc, _, bn, i, k) in enumerate(COLLATION_ROWS, 1):
+            conn.execute("INSERT INTO u VALUES (?, ?, ?, ?, ?)", (n, nc, bn, i, k))
+            self.check(f"insert u {n}")
+        for n in range(1, 6):
+            nc, rt, bn, i, v = COLLATION_ROWS[(n * 2) % 5]
+            conn.execute("UPDATE t SET nc = ?, rt = ?, bn = ?, i = ? WHERE id = ?", (nc, rt, bn, i, n))
+            self.check(f"update t {n}")
+            conn.execute("UPDATE u SET nc = ?, bn = ?, i = ? WHERE id = ?", (nc, bn, i, n))
+            self.check(f"update u {n}")
+        conn.execute("DELETE FROM u WHERE id % 2 = 1")
+        self.check("delete u")
+        conn.execute("DELETE FROM t WHERE id % 2 = 0")
+        self.check("delete t")
+        conn.close()
+
+
+class CollationTests(unittest.TestCase):
+    def run_all(self, selects: Sequence[str]) -> None:
+        for select in selects:
+            with self.subTest(select=select):
+                CollationCase(self, select).run()
+
+    def test_a_comparison_of_every_pair_of_operands(self) -> None:
+        self.run_all([
+            f"SELECT id FROM t WHERE {a} {op} {b}"
+            for a in COLLATION_OPERANDS for b in COLLATION_OPERANDS for op in ("=", "<", "IS NOT")
+            if (a, b) != ("'ABC'", "'abc '")
+        ])
+
+    def test_every_position_of_a_comparison(self) -> None:
+        self.run_all([
+            "SELECT id, nc = i AS c FROM t",
+            "SELECT id, i = nc AS c FROM t",
+            "SELECT v, SUM(nc = i) AS s FROM t GROUP BY v",
+            "SELECT v, SUM(CASE WHEN rt = i THEN 1 ELSE 0 END) AS s FROM t GROUP BY v",
+            "SELECT id, CASE nc WHEN i THEN 'y' WHEN 'ABC' THEN 'n' ELSE 'z' END AS c FROM t",
+            "SELECT id FROM t WHERE nc IS i",
+            "SELECT id FROM t WHERE nc BETWEEN i AND 'zzz'",
+            "SELECT id FROM t WHERE nc NOT BETWEEN 'a' AND i",
+            "SELECT id FROM t WHERE nc IN (i, 'abc')",
+            "SELECT id FROM t WHERE rt IN (i, 'a')",
+            "SELECT id FROM t WHERE bn COLLATE NOCASE IN (i, 'ABC')",
+            "SELECT id FROM t WHERE bn IN (i, 'ABC')",
+            "SELECT id FROM t WHERE nc = i AND rt = i OR bn = i",
+        ])
+
+    def test_joins_and_aggregates_over_two_tables(self) -> None:
+        self.run_all([
+            "SELECT t.v, COUNT(*) AS n FROM t JOIN u ON t.nc = u.i GROUP BY t.v",
+            "SELECT t.v, COUNT(*) AS n FROM t JOIN u ON u.i = t.nc GROUP BY t.v",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON t.bn = u.nc",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON u.nc = t.bn",
+            "SELECT t.id, u.id AS uid FROM t JOIN u ON t.rt = u.nc AND t.i = u.bn",
+            "SELECT t.v, COUNT(*) AS n FROM t JOIN u ON t.nc = u.i WHERE u.nc = t.i GROUP BY t.v",
+            "SELECT t.v, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.nc = u.i GROUP BY t.v",
+        ])
+
+    def test_a_stored_group_key_of_another_collation_in_having(self) -> None:
+        self.run_all([
+            "SELECT bn, COUNT(*) AS n FROM t GROUP BY bn HAVING bn = 'ABC' COLLATE NOCASE",
+            "SELECT bn, MAX(nc) AS m FROM t GROUP BY bn HAVING bn = MAX(nc)",
+            "SELECT bn, MAX(nc) AS m FROM t GROUP BY bn HAVING MAX(nc) = bn",
+            "SELECT bn, MAX(rt) AS m FROM t GROUP BY bn HAVING bn = m",
+            "SELECT i, MAX(nc) AS m FROM t GROUP BY i HAVING i = m",
+            "SELECT i, MAX(nc) AS m FROM t GROUP BY i HAVING m = i",
+            "SELECT bn, COUNT(*) AS n FROM t GROUP BY bn HAVING COUNT(*) = bn",
+        ])
+
+
 class PointedTests(unittest.TestCase):
     """Each case is one state in which a missing conversion shows: the live view is the oracle."""
 
@@ -338,8 +446,10 @@ class RewriteTests(unittest.TestCase):
     """The rewrite itself, for what the databases above cannot reach."""
 
     @staticmethod
-    def columns(column: Any) -> Optional[Tuple[str, str]]:
-        return ({"gt": "TEXT", "gi": "INTEGER", "gb": "BLOB"}.get(column.name.lower()) or "NONE", "NONE") if column.table == "NEW" else None
+    def columns(column: Any) -> Optional[CarriedColumn]:
+        if column.table != "NEW":
+            return None
+        return CarriedColumn({"gt": "TEXT", "gi": "INTEGER", "gb": "BLOB"}.get(column.name.lower()) or "NONE", "NONE")
 
     def test_a_comparison_without_a_trigger_row_is_left_as_it_is(self) -> None:
         self.assertEqual(exact_comparisons("a = 5 AND lower(b) = 'x'", self.columns), "a = 5 AND lower(b) = 'x'")
@@ -358,10 +468,11 @@ class RewriteTests(unittest.TestCase):
     def test_a_comparison_the_engine_converts_as_the_original_is_not_rewritten(self) -> None:
         """Unary plus on a column disables its index: only a comparison that would convert differently is rewritten."""
 
-        def carried(column: Any) -> Optional[Tuple[str, str]]:
+        def carried(column: Any) -> Optional[CarriedColumn]:
             if column.table == "NEW":
-                return ({"id": "INTEGER", "gt": "TEXT"}[column.name], "NONE")
-            return ({"id": "INTEGER", "k": "NONE", "w": "TEXT"}[column.name], {"id": "INTEGER", "k": "NONE", "w": "TEXT"}[column.name])
+                return CarriedColumn({"id": "INTEGER", "gt": "TEXT"}[column.name], "NONE")
+            affinity = {"id": "INTEGER", "k": "NONE", "w": "TEXT"}[column.name]
+            return CarriedColumn(affinity, affinity)
 
         for same in ("u.id = NEW.id", "u.id = NEW.gt", "u.w = NEW.gt", "u.k = 5", "u.id = 5", "NEW.id = u.id"):
             self.assertEqual(exact_comparisons(same, carried), same)
@@ -370,6 +481,51 @@ class RewriteTests(unittest.TestCase):
             self.assertEqual(exact_comparisons(number, carried), number)
         for rewritten in ("u.k = NEW.id", "u.w = NEW.id", "u.k = NEW.gt", "NEW.gt = 5"):
             self.assertNotEqual(exact_comparisons(rewritten, carried), rewritten)
+
+    def test_the_collation_of_the_original_comparison_is_named_on_the_converted_operand(self) -> None:
+        collations = {"nc": "NOCASE", "rt": "RTRIM"}
+
+        def carried(column: Any) -> Optional[CarriedColumn]:
+            if column.table != "NEW":
+                return None
+            return CarriedColumn("TEXT" if column.name in collations or column.name == "bn" else "INTEGER", "NONE", collations.get(column.name, "BINARY"))
+
+        # the left operand's column decides: NOCASE for nc against an INTEGER, BINARY for i against a NOCASE column
+        self.assertIn('COLLATE "NOCASE"', exact_comparisons("NEW.nc = NEW.i", carried))
+        self.assertIn('COLLATE "BINARY"', exact_comparisons("NEW.i = NEW.nc", carried))
+        # an explicit COLLATE decides, the left one before the right one
+        self.assertIn('COLLATE "RTRIM"', exact_comparisons("NEW.i = NEW.nc COLLATE RTRIM", carried))
+        self.assertIn('COLLATE "BINARY"', exact_comparisons("NEW.nc COLLATE BINARY = NEW.i COLLATE RTRIM", carried))
+        # seen through parentheses, a unary plus and a CAST
+        self.assertIn('COLLATE "NOCASE"', exact_comparisons("(+CAST(NEW.nc AS TEXT)) = NEW.i", carried))
+        # nothing to say when every collation is BINARY, and none of a comparison that is not rewritten
+        self.assertNotIn("COLLATE", exact_comparisons("NEW.bn = NEW.i", carried))
+        self.assertNotIn("COLLATE", exact_comparisons("NEW.nc = 'x'", carried))
+        # an operand that is not a column has none: the other one's decides
+        self.assertIn('COLLATE "NOCASE"', exact_comparisons("lower(NEW.i) = NEW.nc", carried))
+        self.assertNotIn("COLLATE", exact_comparisons("NEW.nc IN (NEW.i, 'a')", carried))  # the operand keeps its own
+        # an explicit COLLATE inside an expression is not resolved
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("lower(NEW.nc COLLATE BINARY) = NEW.i", carried)
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("NEW.bn IN (NEW.i, 'a' COLLATE NOCASE)", carried)
+
+    def test_an_in_list_and_a_between_the_engine_converts_as_the_original_are_not_rewritten(self) -> None:
+        def carried(column: Any) -> Optional[CarriedColumn]:
+            if column.table == "NEW":
+                return CarriedColumn("INTEGER", "NONE")
+            return CarriedColumn("INTEGER", "INTEGER")
+
+        # the values of a list have no affinity and the operand keeps its own: the engine does what the original does,
+        # with the index on the operand
+        self.assertEqual(exact_comparisons("u.k IN (NEW.lo, NEW.hi)", carried), "u.k IN (NEW.lo, NEW.hi)")
+        self.assertEqual(exact_comparisons("u.k BETWEEN NEW.lo AND NEW.hi", carried), "u.k BETWEEN NEW.lo AND NEW.hi")
+        self.assertEqual(exact_comparisons("NEW.i BETWEEN 1 AND 5", carried), "NEW.i BETWEEN 1 AND 5")
+        self.assertIn("BETWEEN", exact_comparisons("NEW.i BETWEEN 1 AND 5 AND NEW.i = '5'", carried))  # not split
+        # an upper bound that is text converts differently: the bound alone is rewritten
+        out = exact_comparisons("NEW.i BETWEEN 1 AND '5'", carried)
+        self.assertNotEqual(out, "NEW.i BETWEEN 1 AND '5'")
+        self.assertIn("<=", out)
 
     def test_the_reader_filter_leaves_the_columns_of_a_subquery_alone(self) -> None:
         conn = sqlite3.connect(":memory:")
@@ -395,8 +551,9 @@ class RewriteTests(unittest.TestCase):
         conn.close()
 
     def test_an_operand_the_engine_alone_can_resolve_is_left_to_it_and_the_carried_one_read_as_the_original(self) -> None:
-        def carried(column: Any) -> Optional[Tuple[str, str]]:
-            return {"n": ("NONE", "STORED"), "t": ("TEXT", "NONE"), "i": ("INTEGER", "INTEGER")}.get(column.name)
+        def carried(column: Any) -> Optional[CarriedColumn]:
+            found = {"n": ("NONE", "STORED"), "t": ("TEXT", "NONE"), "i": ("INTEGER", "INTEGER")}.get(column.name)
+            return None if found is None else CarriedColumn(*found)
 
         # an aggregate has no affinity in the original: read behind a unary plus, the engine converts as it did
         self.assertEqual(exact_comparisons("n = (SELECT MIN(w) FROM z)", carried), "+(n) = (SELECT MIN(w) FROM z)")

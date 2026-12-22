@@ -23,7 +23,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
-from ..sqlite_trigger_affinity import AffinityUnresolved, exact_comparisons
+from ..sqlite_trigger_affinity import AffinityUnresolved, Carried, CarriedColumn, exact_comparisons
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -7849,20 +7849,21 @@ class DialectBaseMixin(MixinHost):
         true (``sqlite_trigger_affinity``). ``schema`` is the table the row is of (default: the view's base table)."""
         schema = schema or self.primary_schema
         columns = {
-            name.lower(): _sqlite_type_affinity(col.data_type) for name, col in (schema.columns.items() if schema else ())
+            name.lower(): (_sqlite_type_affinity(col.data_type), (col.effective_collation or "BINARY").upper())
+            for name, col in (schema.columns.items() if schema else ())
         }
         prefix = record_prefix.lower()
 
-        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+        def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             if column.table.lower() != prefix:
                 return None
             name = column.name.lower()
-            found = columns.get(name) or ("INTEGER" if self._is_implicit_sqlite_rowid(name) else None)
-            return None if found is None else (found, "NONE")
+            found = columns.get(name) or (("INTEGER", "BINARY") if self._is_implicit_sqlite_rowid(name) else None)
+            return None if found is None else CarriedColumn(found[0], "NONE", found[1])
 
         return self._exact_comparisons_or_refusal(expr, carried, f"a column of {self.view.base_table!r}")
 
-    def _exact_comparisons_or_refusal(self, expr: str, carried: Callable[[sqlglot_exp.Column], Optional[Tuple[str, str]]], what: str) -> str:
+    def _exact_comparisons_or_refusal(self, expr: str, carried: Carried, what: str) -> str:
         try:
             return exact_comparisons(expr, carried)
         except AffinityUnresolved as exc:

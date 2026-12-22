@@ -22,7 +22,7 @@ from ..engines import (
 )
 from ..logical_ir import SelectItem
 from ..sqlite_affinity import Stored, disagreeing_columns, result_storage, sqlite_result_affinity
-from ..sqlite_trigger_affinity import original_affinity
+from ..sqlite_trigger_affinity import CarriedColumn, original_affinity
 from ..sql_frontend import (
     _fresh_internal_prefix,
     _sqlite_type_affinity,
@@ -140,25 +140,27 @@ class SQLiteDialectMixin(MixinHost):
         """``expr`` of a join, in which the columns of the alias ``target_alias`` were replaced by the trigger row
         ``rec_prefix``, with its comparisons rewritten to compare as the original's do: the row has no affinity and
         the columns of the other tables have their own."""
-        affinities: Dict[str, Dict[str, str]] = {}
+        affinities: Dict[str, Dict[str, Tuple[str, str]]] = {}
         for join in self.view.joins:
             schema = self._schemas_lower.get(join.table_name.lower())
             if schema is not None:
                 affinities[join.alias.lower()] = {
-                    name.lower(): _sqlite_type_affinity(col.data_type) for name, col in schema.columns.items()
+                    name.lower(): (_sqlite_type_affinity(col.data_type), (col.effective_collation or "BINARY").upper())
+                    for name, col in schema.columns.items()
                 }
         target = affinities.get(target_alias.lower(), {})
         prefix = rec_prefix.lower()
 
-        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+        def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             name = column.name.lower()
-            if column.table.lower() == prefix:
-                found = target.get(name) or ("INTEGER" if self._is_implicit_sqlite_rowid(name) else None)
-                return None if found is None else (found, "NONE")
-            found = affinities.get(column.table.lower(), {}).get(name)
-            if found is None and self._is_implicit_sqlite_rowid(name) and column.table.lower() in affinities:
-                found = "INTEGER"
-            return None if found is None else (found, found)
+            row = column.table.lower() == prefix
+            table = target if row else affinities.get(column.table.lower(), {})
+            found = table.get(name)
+            if found is None and self._is_implicit_sqlite_rowid(name) and (row or column.table.lower() in affinities):
+                found = ("INTEGER", "BINARY")
+            if found is None:
+                return None
+            return CarriedColumn(found[0], "NONE" if row else found[0], found[1])
 
         return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table")
 
@@ -171,23 +173,27 @@ class SQLiteDialectMixin(MixinHost):
         outputs = self._sqlite_result_columns_by_name()
         hidden_keys = {self._group_col_alias(g).lower(): g for g in self._effective_group_by_exprs}
 
-        def key_affinities(group_expr: str) -> Tuple[str, str]:
+        def key_column(group_expr: str) -> CarriedColumn:
             c_def = self._lookup_col_def(group_expr)
-            return (_sqlite_type_affinity(c_def.data_type) if c_def is not None else original_affinity(group_expr)), "STORED"
+            if c_def is None:  # an expression: the affinity it has in the original is that of a CAST, else none
+                return CarriedColumn(original_affinity(group_expr), "STORED", None)
+            return CarriedColumn(_sqlite_type_affinity(c_def.data_type), "STORED", (c_def.effective_collation or "BINARY").upper())
 
-        def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+        def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             if column.table:  # the store's columns are named bare in the filter: this is a column of a subquery's table
                 return None
             name = column.name.lower()
             output = outputs.get(name)
             if output is not None:
-                klass, _, how = output
+                klass, collation, how = output
                 if how in (Stored.DECLARED, Stored.RAW):
-                    return klass, klass
-                return (klass, "NONE") if how == Stored.CAST else ("NONE", "STORED")
+                    return CarriedColumn(klass, klass, collation)
+                if how == Stored.CAST:
+                    return CarriedColumn(klass, "NONE", collation)
+                return CarriedColumn("NONE", "STORED", None)  # an expression: no collation of its own
             # a group key the view does not output, or any column offline; else an aggregate's own column, whose
             # original has no affinity
-            return key_affinities(hidden_keys[name]) if name in hidden_keys else ("NONE", "STORED")
+            return key_column(hidden_keys[name]) if name in hidden_keys else CarriedColumn("NONE", "STORED", None)
 
         return self._exact_comparisons_or_refusal(filter_sql, carried, "a stored column")
 
