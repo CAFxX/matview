@@ -601,13 +601,16 @@ class PinnedSessionSettings(unittest.TestCase):
         term cannot reproduce them on MySQL 8.4 and MariaDB 11.8): SUM, AVG, MIN, MAX and COUNT(DISTINCT) of
         an argument with a division. The announcement is the fixed lead phrase with the code, reason and cost."""
         recomputed = (
-            "SELECT g, SUM(v / 3) AS q FROM t GROUP BY g",
-            "SELECT g, AVG(v / 3) AS q FROM t GROUP BY g",
-            "SELECT g, MIN(v / 7) AS q FROM t GROUP BY g",
-            "SELECT g, MAX(v / 7) AS q FROM t GROUP BY g",
-            "SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g",
-            "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
-            "SELECT SUM(v / 3) AS q FROM t",
+            ("SELECT g, SUM(v / 3) AS q FROM t GROUP BY g", "SUM(v / 3)"),
+            ("SELECT g, AVG(v / 3) AS q FROM t GROUP BY g", "AVG(v / 3)"),
+            ("SELECT g, MIN(v / 7) AS q FROM t GROUP BY g", "MIN(v / 7)"),
+            ("SELECT g, MAX(v / 7) AS q FROM t GROUP BY g", "MAX(v / 7)"),
+            ("SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g", "COUNT(DISTINCT v / 7)"),
+            (
+                "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
+                "SUM(CASE WHEN v > 2 THEN v / 3 END)",
+            ),
+            ("SELECT SUM(v / 3) AS q FROM t", "SUM(v / 3)"),
         )
         algebraic = (
             "SELECT g, SUM(v * 3) AS q FROM t GROUP BY g",
@@ -616,11 +619,17 @@ class PinnedSessionSettings(unittest.TestCase):
             "SELECT g, MAX(v) AS q FROM t GROUP BY g",
             "SELECT g, v / 3 AS q FROM t",
         )
-        for select in recomputed:
+        for select, aggregate in recomputed:
             with self.subTest(select=select):
                 plan = self._plan(select)
                 diag = [d for d in plan.strategy_diagnostics if d.code == "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"]
                 self.assertEqual(len(diag), 1, plan.strategy_diagnostics)
+                # The announcement is decided apart from the maintenance code, so it must be checked against what
+                # the triggers do: every write re-reads the aggregate from the base table with the engine's own
+                # call, under the group's lock, instead of folding a stored rounded term.
+                triggers = " ".join(" ".join(plan.trigger_ddls).split())
+                self.assertIn(aggregate, triggers)
+                self.assertIn("LOCK IN SHARE MODE", triggers)
                 self.assertTrue(
                     diag[0].message.startswith("exact result required: falling back to strategy group-scoped recompute."),
                     diag[0].message,
