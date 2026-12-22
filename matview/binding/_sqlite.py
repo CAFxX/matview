@@ -446,6 +446,17 @@ def _read_back(
         if entry is not None:
             relations.add(RelationRef(schema="main", name=entry[0], kind=entry[1]))
             tables_read.setdefault(entry[0], set())
+    shadowed = sorted(
+        r.name
+        for r in relations
+        if r.is_base and session.temp_relations and r.name.lower() in session.temp_relations
+    )
+    if shadowed:
+        return CannotBind(
+            BindFailure.SESSION_DEPENDENT,
+            f"the registering session has temporary relations named {', '.join(shadowed)}, which would shadow "
+            "the source table(s) when installing triggers or reading the view",
+        )
     foreign: Set[str] = set()
     for text in [body] + [str(kinds[r.name.lower()][2]) for r in relations]:
         named = _text_deps.collation_names(text, "sqlite")
