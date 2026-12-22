@@ -66,8 +66,6 @@ __all__ = [
     "dependency_remedies",
     "driver_family",
     "owned_connector",
-    "pg_canonicalize_identifier",
-    "pg_canonicalize_overlong_identifiers",
     "postgres_creatable_schemas",
     "relation_outputs",
     "resolve_relations",
@@ -586,19 +584,3 @@ def postgres_creatable_schemas(conn: Any, schemas: Sequence[str]) -> FrozenSet[s
         return _postgres.creatable_schemas(cur, schemas)
     finally:
         cur.close()
-
-
-def pg_canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
-    """Normalize PostgreSQL identifiers exceeding the live server's
-    ``max_identifier_length`` using PostgreSQL's own ``::name::text`` cast."""
-    from matview.binding import _postgres
-
-    return _postgres.canonicalize_overlong_identifiers(conn, sql)
-
-
-def pg_canonicalize_identifier(conn: Any, name: str) -> str:
-    """Truncate a single PostgreSQL identifier string via the live server's
-    ``::name::text`` cast."""
-    from matview.binding import _postgres
-
-    return _postgres.canonicalize_identifier(conn, name)
