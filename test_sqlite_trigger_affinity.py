@@ -29,13 +29,13 @@ CREATE TABLE u (id INTEGER PRIMARY KEY, k, w TEXT, n NUMERIC);
 # text, text, NULL, a BLOB. Which of these a column converts on its own is the point.
 VALUES: Dict[str, Tuple[Any, ...]] = {
     "gi": (5, "5", "05", 5.5, "a", None, 0, 16, -5, "-5", 9007199254740993),
-    "gt": ("5", 5, "05", 5.0, "a", None, b"5", "16", "-5", "9007199254740993", "inf"),
+    "gt": ("5", 5, "05", 5.0, "a", None, b"5", "16", "-5", "9007199254740993", "inf", "5a"),
     "gr": (5.0, 5, "5", "5.5", "a", None, -0.0),
     "gn": ("5", 5, "05", 5.5, "a", None, "1e1", "16", -5),
     "gb": (b"5", "5", 5, 5.5, "a", None, "05"),
-    "gx": ("5", 5, "05", 5.5, "a", None, b"5"),
+    "gx": ("5", 5, "05", 5.5, "a", None, b"5", "5a"),
 }
-U_ROWS = [(5, "5", 5), ("5", 5, "5"), ("05", "a", "05"), (None, "5", None), ("a", None, "a"), (5.0, "05", 5.0)]
+U_ROWS = [(5, "5", 5), ("5", 5, "5"), ("05", "a", "05"), (None, "5", None), ("a", None, "a"), (5.0, "05", 5.0), ("5a", "5a", "5a")]
 COLUMNS = tuple(VALUES)
 OPERANDS = ("5", "'5'", "5.0", "'a'", "NULL")
 OPERATORS = ("=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT")
@@ -93,7 +93,7 @@ class Case:
         self.conn.execute("DELETE FROM t WHERE id % 2 = 0")
         self.conn.execute("DELETE FROM u WHERE id % 2 = 1")
         self.check("delete")
-        for values in (("5", 5, "5", 5), (5, "5", 5, "5")):
+        for values in (("5", 5, "5", 5), (5, "5", 5, "5"), ("5a", 5, 5, 5), ("5.0", 5, "5", 5.0)):
             self.conn.execute(
                 "INSERT INTO t (id, gt, gi, gn, gr, v) VALUES (1000, ?, ?, ?, ?, 1) "
                 "ON CONFLICT (id) DO UPDATE SET gt = excluded.gt, gi = excluded.gi, gn = excluded.gn",
@@ -167,6 +167,21 @@ class ComparisonTests(unittest.TestCase):
                 f"SELECT id FROM t WHERE {column} = 'inf' OR {column} = 'nan' OR {column} = 'e' OR {column} = '5e0'",
             ]
         self.run_all(selects)
+
+    def test_a_text_expression_of_the_row_against_a_number_of_the_same_row(self) -> None:
+        # the text of another column ('5a', '5.0') is converted only when it is the number it spells
+        self.run_all([
+            f"SELECT id FROM t WHERE {number} {op} {text}"
+            for number in ("gi", "gn", "gr") for op in ("=", "<")
+            for text in ("CAST(gt AS TEXT)", "gt || ''", "+gt", "(gt)")
+        ])
+
+    def test_a_text_of_the_trigger_row_against_a_column_of_another_table(self) -> None:
+        # text that starts like a number but is not one ('5a') must not be read as the number it starts with
+        self.run_all([
+            f"SELECT t.id, u.id AS uid FROM t JOIN u ON t.{column} {op} u.{other}"
+            for column in COLUMNS for other in ("k", "w", "n") for op in ("=", "<")
+        ])
 
     def test_every_position_of_an_expression(self) -> None:
         self.run_all([

@@ -5393,7 +5393,7 @@ MUTANTS = (
         source_path='matview/sqlite_trigger_affinity.py',
         original="typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN",
         replacement="typeof({x}) = 'text' THEN",
-        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_every_operator_on_every_column_against_every_operand',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_text_expression_of_the_row_against_a_number_of_the_same_row',
     ),
     Mutant(
         name='sqlite-trigger-text-conversion-skips-reals',
