@@ -97,6 +97,7 @@ Each journal holds the brief and every follow-up verbatim, the final report(s) v
 
 Agent ids are not recorded in the saved files below (the runs wrote their own journals); entries say so instead of inventing one. The reviews of `fix/b12`, `fix/b12b` and `fix/b13` are the record of reviews of work that is not in merge train 6; they are kept because their findings drive the open TODO items.
 
+- [Assemble merge train 6](journal/2026-12-22-train-6-assembly.md): sonnet, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
 - [Periodic tidy and quality branches](journal/2026-12-22-periodic-tidy-quality.md): sonnet, depth 1, journal written by the agent itself (agent id not recorded)
 - [Post-merge adversarial audit of the PRs landed by the maintainer (beb29b56..0ea9a65b)](journal/2026-12-22-post-merge-audit-of-landed-prs.md): model not recorded, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
 - [Adversarial review of fix/b12 (SQLite result affinity), first look](journal/2026-12-22-review-of-fix-b12-sqlite-affinity.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
