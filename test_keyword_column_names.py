@@ -190,7 +190,8 @@ def _native_names(dsn: str) -> List[str]:
             engine_words = []
     finally:
         conn.close()
-    return sorted({w.lower() for w in engine_words if _WORD.fullmatch(w) and len(w) <= 60} | {*KEYWORDS, *KNOWN_BAD})
+    names = {w.lower() for w in engine_words if _WORD.fullmatch(w) and len(w) <= 60} | {*KEYWORDS, *KNOWN_BAD}
+    return sorted(names - {"id"})  # `id` is the tests' own primary-key column
 
 
 def mysql_dsn() -> Optional[str]:
