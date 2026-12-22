@@ -342,7 +342,12 @@ class _Rewriter:
         return rewritten
 
     def _involves_row(self, *nodes: sqlglot_exp.Expr) -> bool:
-        return any(self._is_carried(n) for n in nodes if n is not None)
+        """Whether an operand is a carried column or a row value that has one (a comparison of it needs the rewrite)."""
+        return any(self._is_carried(n) or self._is_row_value_of_carried(n) for n in nodes if n is not None)
+
+    def _is_row_value_of_carried(self, node: sqlglot_exp.Expr) -> bool:
+        node = self._peel(node)
+        return isinstance(node, sqlglot_exp.Tuple) and any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column))
 
     def _comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         left, right = node.this, node.expression

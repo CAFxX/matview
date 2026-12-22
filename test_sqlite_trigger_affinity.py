@@ -280,6 +280,16 @@ class ComparisonTests(unittest.TestCase):
             "SELECT t.gt, COUNT(*) AS c FROM t JOIN u ON (t.gt, t.gn) = (u.w, u.n) GROUP BY t.gt",
         ])
 
+    def test_row_values_in_between_and_case_are_compared_element_by_element(self) -> None:
+        self.run_all([
+            "SELECT id FROM t WHERE (gt, gi) BETWEEN (5, 1) AND (5, 9)",
+            "SELECT id FROM t WHERE (gt, gi) BETWEEN ('5', '1') AND ('5', '9')",
+            "SELECT id FROM t WHERE (gt, gi) NOT BETWEEN (5, 1) AND (5, 9)",
+            "SELECT id FROM t WHERE (5, 5) BETWEEN (gt, gi) AND (gt, gi)",
+            "SELECT id, CASE (gt, gi) WHEN (5, 5) THEN 1 WHEN ('5', 5) THEN 2 ELSE 0 END AS c FROM t",
+            "SELECT id, CASE (5, 5) WHEN (gt, gi) THEN 1 ELSE 0 END AS c FROM t",
+        ])
+
     def test_a_row_value_compared_with_a_subquery_stays_equal_to_the_live_view(self) -> None:
         self.run_all([
             "SELECT id FROM t WHERE (gt, gi) = (SELECT w, k FROM u LIMIT 1)",
@@ -768,6 +778,8 @@ class RewriteTests(unittest.TestCase):
             exact_comparisons("(NEW.i, NEW.bn) = (1, 'a', 3)", carried)
         with self.assertRaises(AffinityUnresolved):
             exact_comparisons("(NEW.i, NEW.bn) IN (SELECT 1, 'a')", carried)
+        with self.assertRaises(AffinityUnresolved):
+            exact_comparisons("(NEW.i, NEW.bn) BETWEEN (SELECT 1, 'a') AND (2, 'b')", carried)
 
     def test_an_in_list_and_a_between_the_engine_converts_as_the_original_are_not_rewritten(self) -> None:
         def carried(column: Any) -> Optional[CarriedColumn]:

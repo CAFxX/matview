@@ -5683,6 +5683,13 @@ MUTANTS = (
         target_test='test_sqlite_trigger_affinity.RewriteSizeTests.test_the_text_a_rewrite_makes_is_bounded_and_what_would_exceed_it_is_refused',
     ),
     Mutant(
+        name='sqlite-trigger-a-row-value-in-between-or-case-is-not-a-row',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        return any(self._is_carried(n) or self._is_row_value_of_carried(n) for n in nodes if n is not None)\n',
+        replacement='        return any(self._is_carried(n) for n in nodes if n is not None)\n',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_row_values_in_between_and_case_are_compared_element_by_element',
+    ),
+    Mutant(
         name='sqlite-trigger-collation-the-conversion-is-not-distributed-over-the-comparison',
         source_path='matview/sqlite_trigger_affinity.py',
         original='        if collated and isinstance((pair.left, pair.right)[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation\n',
