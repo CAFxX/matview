@@ -1645,7 +1645,11 @@ Requirements and behaviour:
   compared with a subquery), an explicit `COLLATE` inside an expression, or an
   operand of more than 400 syntax nodes that the conversion would repeat
   (comparisons nested more than three deep: move the inner expression into a
-  generated column or a subquery column). A join condition the group probe cannot
+  generated column or a subquery column), or operators written without parentheses
+  that sqlglot, which reads the view, ranks otherwise than SQLite (`a = x BETWEEN 0
+  AND 9` is `(a = x) BETWEEN 0 AND 9` for SQLite; write the grouping). The ranking
+  is SQLite's own table, checked against the engine for every pair of operators
+  (`test_sqlite_expression_fidelity`). A join condition the group probe cannot
   rewrite leaves the probe unscoped, so every group is recomputed.
   A compound `SELECT` whose arms are columns of different affinities has no
   affinity in SQLite 3.44 and later, and a filter on it is answered by the plan (a

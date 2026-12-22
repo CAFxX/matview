@@ -8,15 +8,19 @@ class as the text it was parsed from, for every function, operator and CAST type
 
 from __future__ import annotations
 
+import collections
 import itertools
+import random
 import sqlite3
 import unittest
 import warnings
-from typing import List, Sequence
+from typing import Any, List, Optional, Sequence
 
 from matview import Dialect, MaterializedViewManager
-from matview.sqlite_trigger_affinity import original_affinity
-from matview.sqlite_expression import parse_expression, print_expression
+from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, exact_comparisons, original_affinity
+from matview.sqlite_expression import (
+    SQLITE_PRECEDENCE, UnfaithfulReading, parse_expression, print_expression, require_sqlite_grouping,
+)
 
 ARGUMENTS = ("5", "'5.5'", "'abc'", "-2.5", "NULL", "'2024-01-02'", "'{\"a\":[1,2]}'", "'$.a'", "'%Y'", "x'35'")
 # Functions the corpus does not evaluate: not deterministic, or they read or write something outside the expression.
@@ -175,6 +179,207 @@ class RewrittenComparisonTests(unittest.TestCase):
         ):
             with self.subTest(select=select):
                 self.run_case(select)
+
+COMPARING = ("=", "==", "<>", "!=", "LIKE", "NOT LIKE", "GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP", "MATCH", "NOT MATCH")
+ARITHMETIC = ("&", "|", "<<", ">>", "+", "-", "*", "/", "%", "||", "->", "->>")
+# Pairs for which no grid value tells the two groupings apart: the associative ones (``OR``, ``AND``, ``|``, ``&``,
+# ``+``, ``*``, ``||``, and ``+`` then ``-``), a COLLATE after an operator that compares no text by collation (a connective,
+# LIKE, GLOB, REGEXP and MATCH, arithmetic); the pair of two JSON operators is left to the engine (the operands of one kind
+# are not those of the other).
+INDISTINGUISHABLE_PAIRS = frozenset(
+    {(op, op) for op in ("OR", "AND", "|", "&", "+", "*", "||")}
+    | {("+", "-")}
+    | {(a, b) for a in ("->", "->>") for b in ("->", "->>")}
+    | {(first, "COLLATE") for first in ("OR", "AND") + COMPARING[4:] + ARITHMETIC}
+)
+
+
+class PrecedenceTableTests(unittest.TestCase):
+    """``SQLITE_PRECEDENCE`` is data about the engine, not about sqlglot: every pair of operators written without
+    parentheses is grouped by the engine as the table says (the operator of the higher level binds its operands, one of
+    the same level groups to the left). The oracle is the engine: ``a o1 b o2 c`` against ``(a o1 b) o2 c`` and
+    ``a o1 (b o2 c)`` over a grid of values, for which the two groupings differ in at least one row."""
+
+    GENERAL = (None, 0, 1, 5, "0", "a", "A", "", 1.5)
+    DOCUMENTS = (None, '{"a":{"a":1}}', '{"a":5}', "5", 1)  # a JSON operator takes JSON on its left and a path on its right
+    LABELS = (None, "a", "$.a", 0, "5")
+    ARROWS = ("->", "->>")
+    BINARY = (
+        "OR", "AND", "=", "==", "<>", "!=", "IS", "IS NOT", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "LIKE", "NOT LIKE",
+        "GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP", "MATCH", "NOT MATCH", "<", "<=", ">", ">=", "&", "|", "<<", ">>", "+",
+        "-", "*", "/", "%", "||", "->", "->>",
+    )
+    # what follows the left operand of an operator; {r} is its right operand
+    TAILS = {
+        **{name: f"{name} {{r}}" for name in BINARY},
+        "BETWEEN": "BETWEEN 0 AND {r}",
+        "NOT BETWEEN": "NOT BETWEEN 0 AND {r}",
+    }
+    CLOSED = {  # a postfix that takes no right operand
+        "IN": "IN (0, 1)", "NOT IN": "NOT IN (0, 1)", "ISNULL": "ISNULL", "NOTNULL": "NOTNULL", "NOT NULL": "NOT NULL",
+        "COLLATE": "COLLATE NOCASE",
+    }
+    PREFIX = {"NOT": "NOT", "-": "~", "+": "~", "~": "~"}  # the spelling, and the table's name for the level
+    INDISTINGUISHABLE = INDISTINGUISHABLE_PAIRS
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = sqlite3.connect(":memory:")
+        # REGEXP and MATCH are operators that call an application function: any total function serves as the oracle
+        cls.conn.create_function("regexp", 2, lambda pattern, value: None if None in (pattern, value) else int(str(pattern) == str(value)))
+        cls.conn.create_function("match", 2, lambda pattern, value: None if None in (pattern, value) else int(str(pattern) <= str(value)))
+        for name, values in (("general", cls.GENERAL), ("documents", cls.DOCUMENTS), ("labels", cls.LABELS)):
+            cls.conn.execute(f"CREATE TEMP TABLE {name} (v)")
+            cls.conn.executemany(f"INSERT INTO {name} VALUES (?)", [(v,) for v in values])
+
+    def grouping(self, grids: Sequence[str], unparenthesized: str, left: str, right: str) -> str:
+        """``left``, ``right``, ``same`` (the two groupings are one) or ``unknown``: how the engine groups
+        ``unparenthesized``. ``grids`` name the table of each of the operands a, b, c."""
+        source = ", ".join(f"(SELECT v AS {name} FROM {grid})" for name, grid in zip("abc", grids))
+        try:
+            rows, reads_left, reads_right, differ = self.conn.execute(
+                f"SELECT count(*), sum(u IS l), sum(u IS r), sum(l IS NOT r) FROM "
+                f"(SELECT ({unparenthesized}) AS u, ({left}) AS l, ({right}) AS r FROM {source})"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return "error"  # a JSON operator given what is not JSON in one of the groupings
+        if not differ:
+            return "same"
+        if reads_left == rows:
+            return "left"
+        return "right" if reads_right == rows else "unknown"
+
+    def expected(self, inner: str, outer: str) -> str:
+        return "right" if SQLITE_PRECEDENCE[outer] > SQLITE_PRECEDENCE[inner] else "left"
+
+    def test_two_operators_without_parentheses_group_as_the_table_says(self) -> None:
+        wrong, same, errors = [], set(), set()
+        for first, first_tail in self.TAILS.items():
+            for second, second_tail in {**self.TAILS, **self.CLOSED}.items():
+                grids = (
+                    "documents" if first in self.ARROWS else "general",
+                    "labels" if first in self.ARROWS else "documents" if second in self.ARROWS else "general",
+                    "labels" if second in self.ARROWS else "general",
+                )
+                tail = second_tail.format(r="c")
+                inner = f"(b {tail})"
+                unparenthesized = f"a {first_tail.format(r='b')} {tail}"
+                found = self.grouping(
+                    grids, unparenthesized, f"(a {first_tail.format(r='b')}) {tail}", f"a {first_tail.format(r=inner)}"
+                ) if not (first in self.ARROWS and second in self.ARROWS) else "same"
+                if found == "error":
+                    errors.add((first, second))
+                elif found == "same":
+                    same.add((first, second))
+                elif found != self.expected(first, second):
+                    wrong.append((first, second, found))
+        self.assertEqual(wrong, [])
+        self.assertEqual(same ^ self.INDISTINGUISHABLE, set(), "the pairs that the grid cannot tell apart")
+        self.assertEqual({pair for pair in errors if not set(pair) & set(self.ARROWS)}, set())
+        self.assertGreater(len(self.TAILS) * (len(self.TAILS) + len(self.CLOSED)) - len(same) - len(errors), 1300)
+
+    def test_a_prefix_operator_before_an_operator_groups_as_the_table_says(self) -> None:
+        wrong = []
+        for prefix, level in self.PREFIX.items():
+            for second, second_tail in {**self.TAILS, **self.CLOSED}.items():
+                grids = ("documents", "general", "labels" if second in self.ARROWS else "general")
+                tail = second_tail.format(r="c")
+                found = self.grouping(grids, f"{prefix} a {tail}", f"({prefix} a) {tail}", f"{prefix} (a {tail})")
+                if found not in ("same", self.expected(level, second)):
+                    wrong.append((prefix, second, found))
+        self.assertEqual(wrong, [])
+
+    def test_the_table_names_exactly_the_operators_probed(self) -> None:
+        probed = set(self.TAILS) | set(self.CLOSED) | set(self.PREFIX.values())
+        self.assertEqual(probed, set(SQLITE_PRECEDENCE))
+
+
+class RowOracle:
+    """An expression over a trigger row (``NEW.g``: the value of the TEXT column ``g``, without its affinity) against
+    the same expression over the table itself: the engine, evaluating the original expression, is the oracle."""
+
+    COLUMNS = (("g", "TEXT", "BINARY"), ("i", "INTEGER", "BINARY"), ("nc", "TEXT", "NOCASE"), ("x", "", "BINARY"))
+    VALUES = (None, 0, 1, 5, "5", "05", "a", "A", "", 5.5, "1e1", " 5", -1)
+
+    def __init__(self) -> None:
+        self.conn = sqlite3.connect(":memory:")
+        columns = ", ".join(f"{name} {kind} COLLATE {collation}" for name, kind, collation in self.COLUMNS)
+        self.conn.execute(f"CREATE TABLE t (id INTEGER PRIMARY KEY, {columns})")
+        rng = random.Random(3)
+        rows = [(n + 1, a, b, rng.choice(self.VALUES), rng.choice(self.VALUES)) for n, (a, b) in enumerate(itertools.product(self.VALUES, repeat=2))]
+        self.conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?)", rows)
+        # the original reads the columns of the table; the maintenance reads a trigger row, whose values have no affinity
+        self.original = "(SELECT * FROM t)"
+        self.trigger_row = "(SELECT id, " + ", ".join(f"+{name} AS {name}" for name, _, _ in self.COLUMNS) + " FROM t)"
+
+    @staticmethod
+    def carried(column: Any) -> Optional[CarriedColumn]:
+        kinds = {"g": "TEXT", "i": "INTEGER", "nc": "TEXT", "x": "BLOB"}
+        collations = {"nc": "NOCASE"}
+        if column.table.upper() != "NEW" or column.name.lower() not in kinds:
+            return None
+        return CarriedColumn(kinds[column.name.lower()], "NONE", collations.get(column.name.lower(), "BINARY"))
+
+    def values(self, source: str, expression: str) -> List[str]:
+        query = f"SELECT id, ({expression}), typeof({expression}) FROM {source} AS NEW ORDER BY id"
+        return [repr(row) for row in self.conn.execute(query)]
+
+    def judge(self, expression: str) -> str:
+        """``invalid`` (the engine rejects it), ``refused`` (the rewrite does), ``same`` or the first difference."""
+        try:
+            wanted = self.values(self.original, expression)
+        except sqlite3.Error:
+            return "invalid"
+        try:
+            rewritten = exact_comparisons(expression, self.carried)
+        except (AffinityUnresolved, UnfaithfulReading):
+            return "refused"
+        found = self.values(self.trigger_row, rewritten)
+        if wanted == found:
+            return "same"
+        row = next(i for i, (w, f) in enumerate(zip(wanted, found)) if w != f)
+        return f"{expression}  ->  {rewritten}: {wanted[row]} instead of {found[row]}"
+
+
+class OperatorMixTests(unittest.TestCase):
+    """Operators written without parentheses are grouped by SQLite, not by sqlglot (``a = x BETWEEN 0 AND 9`` is
+    ``(a = x) BETWEEN 0 AND 9`` for the engine): a rewrite of the operand sqlglot sees would edit another expression. Every
+    mix of two operators, in both orders, with every kind of operand, is evaluated by the engine before and after the
+    rewrite (``PrecedenceTableTests`` shows that the table the guard uses is the engine's)."""
+
+    BINARY = tuple(operator for operator in PrecedenceTableTests.BINARY if operator not in ("REGEXP", "NOT REGEXP", "MATCH", "NOT MATCH", "->", "->>"))
+    POSTFIX = ("ISNULL", "NOTNULL", "NOT NULL", "IS NULL", "IS NOT NULL", "COLLATE NOCASE")
+    CLOSED = ("IN (0, 1)", "NOT IN (0, 1)", "LIKE 'a' ESCAPE '!'")
+
+    @classmethod
+    def tails(cls, operand: str) -> List[str]:
+        return [f"{op} {operand}" for op in cls.BINARY] + ["BETWEEN 0 AND 9", "NOT BETWEEN 0 AND 9", *cls.CLOSED, *cls.POSTFIX]
+
+    @classmethod
+    def mixes(cls) -> List[str]:
+        left = ("NEW.g", "NEW.i", "NEW.nc")
+        mixes = []
+        for n, (first, second) in enumerate(itertools.product(cls.tails("NEW.x"), cls.tails("NEW.i"))):
+            mixes.append(f"{left[n % 3]} {first} {second}")
+            mixes.append(f"{left[(n + 1) % 3]} {cls.tails(repr('5'))[n % len(cls.tails('5'))]} {second}")
+        for n, (prefix, tail) in enumerate(itertools.product(("NOT", "-", "+", "~"), cls.tails("NEW.x"))):
+            mixes.append(f"{prefix} {left[n % 3]} {tail}")
+            mixes.append(f"{left[n % 3]} {tail} {prefix} NEW.i")
+        return mixes
+
+    def test_every_mix_of_two_operators_is_evaluated_as_the_original_is_or_refused(self) -> None:
+        oracle = RowOracle()
+        outcomes = collections.Counter()
+        different = []
+        for expression in self.mixes():
+            outcome = oracle.judge(expression)
+            outcomes[outcome if outcome in ("same", "refused", "invalid") else "different"] += 1
+            if outcome not in ("same", "refused", "invalid"):
+                different.append(outcome)
+        self.assertEqual(different[:5], [])
+        # the guard refuses the mixes that sqlglot groups otherwise and no others of consequence: most are kept
+        self.assertGreater(outcomes["same"], 6 * outcomes["refused"])
+        self.assertGreater(outcomes["same"], 2500)
 
 
 if __name__ == "__main__":

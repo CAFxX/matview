@@ -30,10 +30,10 @@ from __future__ import annotations
 
 from typing import Callable, List, NamedTuple, Optional, Tuple
 
-from sqlglot import exp as sqlglot_exp
+from sqlglot import errors as sqlglot_errors, exp as sqlglot_exp
 
 from .sql_frontend import _sqlite_type_affinity
-from .sqlite_expression import parse_expression, print_expression
+from .sqlite_expression import UnfaithfulReading, parse_expression, print_expression, require_sqlite_grouping
 
 _NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
 _KNOWN = _NUMERIC | {"NONE", "BLOB", "TEXT"}
@@ -95,9 +95,13 @@ def exact_comparisons(expr: str, carried: Carried) -> str:
     """``expr`` with every comparison that has a carried column as an operand rewritten to compare as the original
     view's column does. ``carried(column)`` is ``(original affinity, actual affinity)`` of a column that stands for
     another, None for any other column. Raises ``AffinityUnresolved``."""
-    item = parse_expression(expr)
+    try:
+        item = parse_expression(expr)
+    except sqlglot_errors.ParseError as exc:
+        raise UnfaithfulReading(f"sqlglot does not parse {expr!r}: {str(exc).splitlines()[0]}") from exc
     if not any(carried(n) is not None for n in item.find_all(sqlglot_exp.Column)):
         return expr
+    require_sqlite_grouping(item)
     wrapper = sqlglot_exp.Paren(this=item)  # the root has a parent, so that it can be replaced like any other node
     walker = _Rewriter(carried)
     for node in reversed(list(wrapper.find_all(*_COMPARISONS, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Case))):

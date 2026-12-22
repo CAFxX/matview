@@ -23,6 +23,7 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
+from ..sqlite_expression import UnfaithfulReading
 from ..sqlite_trigger_affinity import AffinityUnresolved, Carried, CarriedColumn, ExpressionTooLarge, exact_comparisons
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
@@ -7852,6 +7853,14 @@ class DialectBaseMixin(MixinHost):
                 f"maintenance SQL would grow without bound. "
                 f"Remedy: move the inner expression into a generated column or a subquery column, so that the "
                 f"comparison compares a column."
+            ) from exc
+        except UnfaithfulReading as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: the maintenance must edit a comparison of {what}, and sqlglot, which "
+                f"reads the view, does not read its expression as SQLite does: {exc}. Editing its tree would not edit the "
+                f"expression the engine evaluates. Remedy: write the grouping of the operators with parentheses, as in "
+                f"``(a = x) BETWEEN 0 AND 9`` (they change nothing for SQLite), or move the expression into a generated "
+                f"column, so that the comparison compares a column."
             ) from exc
         except AffinityUnresolved as exc:
             raise UnsupportedMaterializedViewError(

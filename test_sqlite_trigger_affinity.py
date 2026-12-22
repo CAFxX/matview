@@ -751,6 +751,45 @@ class PointedTests(unittest.TestCase):
                 )
 
 
+class OperatorGroupingTests(unittest.TestCase):
+    """SQLite groups operators written without parentheses by its own ranking (``a = x BETWEEN 0 AND 9`` is
+    ``(a = x) BETWEEN 0 AND 9``), sqlglot by another: a view whose comparison the maintenance must edit and whose operators
+    the two rank differently is refused with the remedy of writing the grouping; its parenthesized form is maintained."""
+
+    DISAGREEING = (
+        "gt = gx BETWEEN 0 AND 9", "gt = gx IN (0, 1)", "gt = gx LIKE 1", "gi <> gx NOT IN (0, 1)",
+        "gt LIKE gx < 5", "gx BETWEEN 0 AND 9 >= gt",
+    )
+
+    def test_the_operators_sqlglot_ranks_otherwise_are_refused_with_the_remedy(self) -> None:
+        for condition in self.DISAGREEING:
+            with self.subTest(condition=condition):
+                with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+                    Case(self, f"SELECT id FROM t WHERE {condition}")
+                self.assertIn("parenthes", str(raised.exception))
+
+    def run_all(self, selects: Sequence[str]) -> None:
+        ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
+
+    def test_the_parenthesized_grouping_of_the_engine_is_maintained(self) -> None:
+        self.run_all([
+            "SELECT id FROM t WHERE (gt = gx) BETWEEN 0 AND 9",
+            "SELECT id FROM t WHERE (gt = gx) IN (0, 1)",
+            "SELECT id FROM t WHERE (gt = gx) LIKE 1",
+            "SELECT id FROM t WHERE (gi <> gx) NOT IN (0, 1)",
+            "SELECT id FROM t WHERE (gt LIKE gx) < 5",
+            "SELECT id FROM t WHERE (gx BETWEEN 0 AND 9) >= gt",
+        ])
+
+    def test_operators_that_sqlglot_ranks_as_the_engine_does_are_maintained(self) -> None:
+        self.run_all([
+            "SELECT id FROM t WHERE gt = 5 AND gi BETWEEN 1 AND 9 OR gx IN (5, '5')",
+            "SELECT id FROM t WHERE gi + gx * 2 = 7 OR gt || gi = '55' OR gt < gx = 1",
+            "SELECT id FROM t WHERE NOT gt = 5 AND gi <> gx",
+            "SELECT id FROM t WHERE gt = gx COLLATE NOCASE OR gi < gx + 1",
+        ])
+
+
 class EngineFactTests(unittest.TestCase):
     """What the rewrite relies on of the engine, probed on the engine in use so that a change of SQLite fails loudly."""
 
