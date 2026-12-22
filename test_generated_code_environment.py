@@ -3519,3 +3519,91 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
                 for db in dbs:
                     cur.execute(f"DROP DATABASE IF EXISTS {db}")
             admin.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_canonicalize_probe_keeps_caller_transaction_and_honors_euc_jp(self) -> None:
+        import psycopg2
+
+        assert PG_DSN is not None
+        admin = psycopg2.connect(PG_DSN)
+        admin.autocommit = True
+        dbs = ("mv_env_lat1_tx", "mv_env_eucjp")
+        try:
+            # 1) LATIN1 database with client_encoding UTF8 and an open caller
+            #    transaction: an untranslatable identifier (€ * 22) must not
+            #    abort the caller's transaction or raise a raw driver error;
+            #    generate_materialized_view refuses with UnsupportedMaterializedViewError
+            #    and the caller's uncommitted row survives commit().
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_lat1_tx")
+                cur.execute(
+                    "CREATE DATABASE mv_env_lat1_tx ENCODING 'LATIN1' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_lat1_tx")
+            try:
+                _run(conn, "CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL)")
+                _run(conn, "CREATE TABLE w (v INT PRIMARY KEY)")
+                conn.commit()
+                _run(conn, "INSERT INTO w VALUES (42)")
+                euro22 = "€" * 22
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(
+                        conn,
+                        f'CREATE VIEW mv AS SELECT id, x AS "{euro22}" FROM t',
+                        dialect=Dialect.POSTGRES,
+                    )
+                conn.commit()
+                self.assertEqual(_run(conn, "SELECT v FROM w"), [(42,)])
+            finally:
+                conn.rollback()
+                conn.close()
+
+            # 2) EUC_JP database: "é" is 3 bytes in EUC_JP (25 * 3 = 75 > 63
+            #    bytes, though only 50 bytes in UTF-8), so the server truncates
+            #    "é"*25 to 21 chars (63 bytes). Registration and maintenance must
+            #    match the live view in names, types, and rows.
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_eucjp")
+                cur.execute(
+                    "CREATE DATABASE mv_env_eucjp ENCODING 'EUC_JP' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_eucjp")
+            try:
+                c25 = "é" * 25
+                _run(conn, f'CREATE TABLE t (id INT PRIMARY KEY, "{c25}" INT NOT NULL)')
+                _run(conn, "INSERT INTO t VALUES (1, 10), (2, 20)")
+                _run(conn, f'CREATE VIEW live_ejp AS SELECT id, "{c25}" FROM t')
+                conn.commit()
+                mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+                mgr.register_view(f'CREATE VIEW v_ejp AS SELECT id, "{c25}" FROM t')
+
+                def check_ejp(step: str) -> None:
+                    self.assertEqual(
+                        _typed(conn, "SELECT * FROM v_ejp"),
+                        _typed(conn, "SELECT * FROM live_ejp"),
+                        f"EUC_JP v_ejp after {step}",
+                    )
+
+                check_ejp("populate")
+                _run(conn, "INSERT INTO t VALUES (3, 30)")
+                conn.commit()
+                check_ejp("insert")
+                _run(conn, f'UPDATE t SET "{c25}" = 99 WHERE id = 1')
+                conn.commit()
+                check_ejp("update")
+                _run(conn, "DELETE FROM t WHERE id = 2")
+                conn.commit()
+                check_ejp("delete")
+                _run(conn, "INSERT INTO t VALUES (9, 999)")
+                conn.rollback()
+                check_ejp("rollback")
+            finally:
+                conn.rollback()
+                conn.close()
+        finally:
+            with admin.cursor() as cur:
+                for db in dbs:
+                    cur.execute(f"DROP DATABASE IF EXISTS {db}")
+            admin.close()

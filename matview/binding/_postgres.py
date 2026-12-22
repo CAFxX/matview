@@ -683,6 +683,68 @@ def _read_key(read: ColumnRead) -> Tuple[str, str, str]:
     return (read.schema, read.table, read.column or "")
 
 
+def _server_identifier_spellings(
+    conn: Any, candidates: Sequence[str]
+) -> Optional[Dict[str, str]]:
+    """Ask the live PostgreSQL server for each candidate's ``::name::text``
+    spelling, using a savepoint whenever the connection is not autocommit.
+    On any driver/encoding error, roll back to the savepoint and return
+    ``None`` so the caller fails open to its original text without aborting
+    the caller's transaction."""
+    raw = _common._innermost(conn)
+    guarded = getattr(raw, "autocommit", False) is not True
+    with _common.restoring_idle_caller(conn):
+        cur = raw.cursor()
+        try:
+            if guarded:
+                cur.execute("SAVEPOINT __mv_canon_ident")
+            cur.execute(
+                "SELECT val, val::name::text FROM unnest(%s::text[]) AS t(val)",
+                (list(candidates),),
+            )
+            result = {str(r[0]): str(r[1]) for r in (cur.fetchall() or [])}
+            if guarded:
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+            return result
+        except Exception:
+            if guarded:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+                except Exception:
+                    pass
+            return None
+        finally:
+            cur.close()
+
+
+def _server_max_identifier_length(conn: Any) -> Optional[int]:
+    """Read ``max_identifier_length`` from the live PostgreSQL connection,
+    savepoint-protected when not autocommit; returns ``None`` on error."""
+    raw = _common._innermost(conn)
+    guarded = getattr(raw, "autocommit", False) is not True
+    with _common.restoring_idle_caller(conn):
+        cur = raw.cursor()
+        try:
+            if guarded:
+                cur.execute("SAVEPOINT __mv_canon_ident")
+            cur.execute("SELECT current_setting('max_identifier_length')::int")
+            row = cur.fetchone()
+            if guarded:
+                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+            return int(row[0]) if row and row[0] is not None else 63
+        except Exception:
+            if guarded:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
+                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
+                except Exception:
+                    pass
+            return None
+        finally:
+            cur.close()
+
+
 def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
     """Normalize PostgreSQL SQL identifiers exceeding the server's
     ``max_identifier_length`` using the live server's own ``::name::text`` cast
@@ -693,7 +755,7 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
     spelling differs from the written identifier, formatting each replacement
     through ``sqlglot.exp.Identifier.sql(dialect="postgres")``. Returns ``sql``
     unchanged if the connection is not PostgreSQL, if ``sql`` does not parse,
-    or if no identifier exceeds the server's ``max_identifier_length``.
+    if no identifier can exceed ``max_identifier_length``, or if the probe fails.
     """
     if not sql or _common.driver_family(conn) != "postgres":
         return sql
@@ -711,49 +773,22 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
                 idents.append((start, end + 1, ident.name, bool(ident.args.get("quoted"))))
     if not idents:
         return sql
-    raw = _common._innermost(conn)
-    in_tx = _common.dbapi_transaction_state(conn) is True
-    with _common.restoring_idle_caller(conn):
-        cur = raw.cursor()
-        try:
-            if in_tx:
-                cur.execute("SAVEPOINT __mv_canon_ident")
-            cur.execute("SELECT current_setting('max_identifier_length')::int")
-            row = cur.fetchone()
-            max_len = int(row[0]) if row and row[0] is not None else 63
-            candidates = list(
-                dict.fromkeys(
-                    name for _, _, name, _ in idents if len(name.encode("utf-8")) > max_len
-                )
-            )
-            if not candidates:
-                if in_tx:
-                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-                return sql
-            cur.execute(
-                "SELECT val, val::name::text FROM unnest(%s::text[]) AS t(val)",
-                (candidates,),
-            )
-            trunc_map = {str(r[0]): str(r[1]) for r in (cur.fetchall() or [])}
-            if in_tx:
-                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-        except UnicodeEncodeError:
-            if in_tx:
-                cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
-                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-            # E.g. SQL_ASCII connection with a non-ASCII identifier: leave as-is
-            # so PostgreSQL reports its own error.
-            return sql
-        except Exception:
-            if in_tx:
-                try:
-                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
-                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-                except Exception:
-                    pass
-            raise
-        finally:
-            cur.close()
+    max_len = _server_max_identifier_length(conn)
+    if max_len is None:
+        return sql
+    # ASCII is 1 byte in every PostgreSQL server encoding; non-ASCII characters
+    # can take more bytes than in UTF-8 (e.g. EUC_JP/EUC_TW), so let the server
+    # decide every non-ASCII or >max_len identifier.
+    candidates = list(
+        dict.fromkeys(
+            name for _, _, name, _ in idents if len(name) > max_len or not name.isascii()
+        )
+    )
+    if not candidates:
+        return sql
+    trunc_map = _server_identifier_spellings(conn, candidates)
+    if trunc_map is None:
+        return sql
     spans: Dict[Tuple[int, int], str] = {}
     for start, end, name, quoted in idents:
         trunc = trunc_map.get(name)
@@ -770,33 +805,10 @@ def canonicalize_overlong_identifiers(conn: Any, sql: str) -> str:
 
 def canonicalize_identifier(conn: Any, name: str) -> str:
     """Truncate a single PostgreSQL identifier string using the live server's
-    ``::name::text`` cast (savepoint-protected if inside a transaction)."""
+    ``::name::text`` cast (savepoint-protected, fails open to ``name``)."""
     if not name or _common.driver_family(conn) != "postgres":
         return name
-    raw = _common._innermost(conn)
-    in_tx = _common.dbapi_transaction_state(conn) is True
-    with _common.restoring_idle_caller(conn):
-        cur = raw.cursor()
-        try:
-            if in_tx:
-                cur.execute("SAVEPOINT __mv_canon_ident")
-            cur.execute("SELECT (%s::text)::name::text", (name,))
-            row = cur.fetchone()
-            if in_tx:
-                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-            return str(row[0]) if row and row[0] is not None else name
-        except UnicodeEncodeError:
-            if in_tx:
-                cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
-                cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-            return name
-        except Exception:
-            if in_tx:
-                try:
-                    cur.execute("ROLLBACK TO SAVEPOINT __mv_canon_ident")
-                    cur.execute("RELEASE SAVEPOINT __mv_canon_ident")
-                except Exception:
-                    pass
-            raise
-        finally:
-            cur.close()
+    trunc_map = _server_identifier_spellings(conn, (name,))
+    if trunc_map is None:
+        return name
+    return trunc_map.get(name, name)
