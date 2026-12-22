@@ -178,6 +178,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
             primary_schema=None,
             working_select_items=(),
             compound_reader_exprs=(),
+            extra_having_select_items=(),
             rewritten_having_clause=None,
             decomposed_ok=False,
             effective_group_by_exprs=(),
@@ -231,6 +232,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         (
             work_items,
             comp_reader_exprs,
+            extra_having_items,
             rewritten_having,
             decomposed_ok,
         ) = stage3._decompose_compound_aggregates_and_having()
@@ -239,6 +241,7 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
         stage4 = stage3.with_ir(
             working_select_items=tuple(work_items),
             compound_reader_exprs=tuple(comp_reader_exprs.items()),
+            extra_having_select_items=tuple(extra_having_items),
             rewritten_having_clause=rewritten_having,
             decomposed_ok=decomposed_ok,
             effective_group_by_exprs=eff_group_by,

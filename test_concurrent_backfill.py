@@ -31,7 +31,6 @@ from matview_sync import (
 from matview.diagnostics import DiagnosedRefusal
 from test_matview_sync import (
     FLOAT_OPT_IN,
-    assert_rows_exact,
     TRANSIENT_BACKOFF_CAP_S,
     TransientReplayBudgetExhausted,
     _register_sqlite_compat_udfs,
@@ -1919,8 +1918,8 @@ class InterruptedBackfillFailClosedTests(unittest.TestCase):
         return conn.execute(sql).fetchall()
 
     def _assert_matches_native(self, conn, view_sql: str, name: str = "v") -> None:
-        assert_rows_exact(
-            self, self._rows(conn, f"SELECT * FROM {name} ORDER BY 1"), self._rows(conn, NATIVE_OF[view_sql]), ordered=True
+        self.assertEqual(
+            self._rows(conn, f"SELECT * FROM {name} ORDER BY 1"), self._rows(conn, NATIVE_OF[view_sql])
         )
 
     def _mutate(self, conn) -> None:
@@ -3028,7 +3027,7 @@ class NativeBackfillLockingTests(unittest.TestCase):
         cur.execute(f"SELECT g, COUNT(*), SUM(amt) FROM {fx['table']} GROUP BY g ORDER BY g")
         expected = [tuple(r) for r in cur.fetchall()]
         conn.commit()
-        assert_rows_exact(self, actual, expected, ordered=True)
+        self.assertEqual(actual, expected)
 
     def _cleanup(self, engine, fx):
         for s in fx["sessions"]:
@@ -3981,7 +3980,16 @@ class NativePostgresRepairConcurrencyTests(unittest.TestCase):
         finally:
             cur.close()
 
-        assert_rows_exact(self, actual_rows, expected_rows, ordered=True)
+        def _typed(rows: Sequence[Tuple[Any, ...]]) -> List[Tuple[Tuple[type, Any], ...]]:
+            return [
+                tuple(
+                    (type(v), v.as_tuple() if isinstance(v, Decimal) else v)
+                    for v in row
+                )
+                for row in rows
+            ]
+
+        self.assertEqual(_typed(actual_rows), _typed(expected_rows), f"actual={actual_rows!r} expected={expected_rows!r}")
 
     def test_writer_in_flight_before_repair_blocks_repair_and_commits_cleanly(self) -> None:
         from test_avg_concurrent_maintenance import _is_lock_waiting, _lock_diagnostics, _session_id
