@@ -318,4 +318,3 @@ def result_storage(select_sql: str, classes: Sequence[str], columns_of: ColumnsO
         if how is None:
             problems.append(why)
     return storage, problems
-
