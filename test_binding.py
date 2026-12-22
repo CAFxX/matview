@@ -1780,6 +1780,10 @@ class WindowKeywordClauseTests(unittest.TestCase):
             ("CREATE VIEW v AS SELECT id FROM t WHERE window IS NULL", "window IS NULL"),
             ("CREATE VIEW v AS SELECT id FROM t WHERE t.window > 1", "t.window > 1"),
             ("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM t WHERE window > 1 GROUP BY g", "window > 1"),
+            # The keyword after a comparison operator, and OFFSET / FETCH as qualified columns.
+            ("CREATE VIEW v AS SELECT id FROM t WHERE g = window", "g = window"),
+            ("CREATE VIEW v AS SELECT id FROM t WHERE t.offset > 1", "t.offset > 1"),
+            ("CREATE VIEW v AS SELECT id FROM t WHERE t.fetch > 1", "t.fetch > 1"),
         ):
             with self.subTest(sql=sql):
                 vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.MYSQL)
@@ -1787,6 +1791,14 @@ class WindowKeywordClauseTests(unittest.TestCase):
 
         vs_proj = parse_view_definition("CREATE VIEW v AS SELECT id, window FROM t", known_tables={"t"}, dialect=Dialect.MYSQL)
         self.assertEqual([it.alias.lower() for it in vs_proj.select_items], ["id", "window"])
+        for sql, expected_aliases in (
+            ("CREATE VIEW v AS SELECT window FROM t", ["window"]),
+            ("CREATE VIEW v AS SELECT id, t.offset FROM t", ["id", "offset"]),
+        ):
+            with self.subTest(sql=sql):
+                vs = parse_view_definition(sql, known_tables={"t"}, dialect=Dialect.MYSQL)
+                self.assertEqual([it.alias.lower() for it in vs.select_items], expected_aliases)
+                self.assertIsNone(vs.where_clause)
 
         # A real trailing WINDOW clause after WHERE must still terminate the WHERE clause.
         vs_win = parse_view_definition(
@@ -1812,8 +1824,8 @@ class WindowKeywordClauseTests(unittest.TestCase):
                     cur = conn.cursor()
                     cur.execute(f"CREATE DATABASE h2202_{tag}")
                     cur.execute(f"USE h2202_{tag}")
-                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, window INT)")
-                    cur.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, NULL)")
+                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, window INT, `offset` INT, `fetch` INT)")
+                    cur.execute("INSERT INTO t VALUES (1, 1, 1, 1, 2), (2, 1, 2, 2, 1), (3, 2, NULL, NULL, 3)")
                     conn.commit()
 
                     mgr = MaterializedViewManager(conn)
@@ -1827,6 +1839,11 @@ class WindowKeywordClauseTests(unittest.TestCase):
                         ("v_proj", "SELECT id, window FROM t"),
                         ("v_and", "SELECT id FROM t WHERE g = 1 AND window > 1"),
                         ("v_qual", "SELECT id FROM t WHERE t.window > 1"),
+                        ("v_first", "SELECT window FROM t"),
+                        ("v_rhs", "SELECT id FROM t WHERE g = window"),
+                        ("v_offset", "SELECT id FROM t WHERE t.offset > 1"),
+                        ("v_fetch", "SELECT id FROM t WHERE t.fetch > 1"),
+                        ("v_offset_proj", "SELECT id, t.offset FROM t"),
                     ]
                     for name, sel in views:
                         mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
@@ -1840,25 +1857,26 @@ class WindowKeywordClauseTests(unittest.TestCase):
                         for name, _ in views:
                             cur.execute(f"SELECT * FROM {name}")
                             mv_rows = sorted(cur.fetchall(), key=_key)
-                            mv_cols = [d[0].lower() for d in cur.description]
+                            mv_cols = [(d[0].lower(), d[1]) for d in cur.description]
                             cur.execute(f"SELECT * FROM live_{name}")
                             live_rows = sorted(cur.fetchall(), key=_key)
-                            live_cols = [d[0].lower() for d in cur.description]
-                            self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
+                            live_cols = [(d[0].lower(), d[1]) for d in cur.description]
+                            self.assertEqual(mv_cols, live_cols, f"{step} {name} column names and types")
                             self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
 
                     _check("initial")
-                    cur.execute("INSERT INTO t VALUES (4, 2, 0), (5, 2, 3)")
+                    cur.execute("INSERT INTO t VALUES (4, 2, 0, 3, 0), (5, 2, 3, 0, 5)")
                     conn.commit()
                     _check("insert")
                     cur.execute("UPDATE t SET window = 5 WHERE id = 1")
                     cur.execute("UPDATE t SET window = 0 WHERE id = 2")
+                    cur.execute("UPDATE t SET t.offset = 0, t.fetch = 7 WHERE id = 3")
                     conn.commit()
                     _check("update")
                     cur.execute("DELETE FROM t WHERE id = 5")
                     conn.commit()
                     _check("delete")
-                    cur.execute("INSERT INTO t VALUES (9, 9, 99)")
+                    cur.execute("INSERT INTO t VALUES (9, 9, 99, 99, 99)")
                     conn.rollback()
                     _check("rollback")
                 finally:
