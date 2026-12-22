@@ -114,7 +114,10 @@ class ComparisonTests(unittest.TestCase):
     def run_all(self, selects: Sequence[str]) -> None:
         for select in selects:
             with self.subTest(select=select):
-                Case(self, select).run()
+                try:
+                    Case(self, select).run()
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"{select}: refused: {exc}")
 
     def test_every_operator_on_every_column_against_every_operand(self) -> None:
         self.run_all([
@@ -288,6 +291,27 @@ class ComparisonTests(unittest.TestCase):
             "SELECT id FROM t WHERE (5, 5) BETWEEN (gt, gi) AND (gt, gi)",
             "SELECT id, CASE (gt, gi) WHEN (5, 5) THEN 1 WHEN ('5', 5) THEN 2 ELSE 0 END AS c FROM t",
             "SELECT id, CASE (5, 5) WHEN (gt, gi) THEN 1 ELSE 0 END AS c FROM t",
+        ])
+
+    def test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through(self) -> None:
+        """The groups a change to ``u`` touches are found by joining the changed row (a derived table, which has no
+        TEXT affinity) with the other tables by the ON conditions of the view: ``u.w = 5`` must still be true for a TEXT
+        ``w`` holding '5' (reviewer, round 4: the group was not recomputed, live (5, 1), MV [])."""
+        self.run_all([
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND u.w = 5 GROUP BY t.gt",
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON u.w = 5 AND t.gi = u.k GROUP BY t.gt",
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t LEFT JOIN u ON t.gi = u.k AND u.w = 5 GROUP BY t.gt",
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND u.w = t.gx GROUP BY t.gt",
+            "SELECT t.gx AS k, COUNT(DISTINCT u.w) AS n FROM t JOIN u ON t.gt = u.k AND t.gi = '5' GROUP BY t.gx",
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND (t.gt, t.gn) = (u.w, u.n) GROUP BY t.gt",
+            "SELECT t.gt AS k, t.gx AS j, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND u.w = 5 GROUP BY t.gt, t.gx",
+            "SELECT lower(t.gt) AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND u.w = 5 GROUP BY lower(t.gt)",
+            "SELECT t.gx AS k, COUNT(DISTINCT u.w) AS n FROM t JOIN u ON t.gi = u.k AND t.gt = 5 GROUP BY t.gx",
+            "SELECT a.gt AS k, COUNT(*) AS n FROM t AS a JOIN t AS b ON a.gi = b.gi AND b.gt = 5 GROUP BY a.gt",
+            "SELECT a.gt AS k, COUNT(*) AS n FROM t AS a JOIN t AS b ON a.gi = b.gi AND b.gn = '5' GROUP BY a.gt",
+            # a condition whose comparison cannot be rewritten (an explicit COLLATE inside an expression): the groups are
+            # not scoped, all are recomputed, and the view is registered
+            "SELECT t.gt AS k, COUNT(DISTINCT u.k) AS n FROM t JOIN u ON t.gi = u.k AND lower(t.gt COLLATE NOCASE) = u.w GROUP BY t.gt",
         ])
 
     def test_a_row_value_compared_with_a_subquery_stays_equal_to_the_live_view(self) -> None:

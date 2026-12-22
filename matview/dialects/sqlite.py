@@ -137,31 +137,47 @@ class SQLiteDialectMixin(MixinHost):
             return f"CAST({stored} AS {klass})"
         return None
 
+    def _sqlite_join_columns(self, join: Any) -> Dict[str, Tuple[str, str]]:
+        """``{column: (affinity, collation)}`` of the table of ``join`` as its declaration says."""
+        schema = self._schemas_lower.get(join.table_name.lower())
+        if schema is None:
+            return {}
+        return {
+            name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), (col.effective_collation or "BINARY").upper())
+            for name, col in schema.columns.items()
+        }
+
     def _sqlite_exact_alias_comparisons(self, expr: str, target_alias: str, rec_prefix: str) -> str:
         """``expr`` of a join, in which the columns of the alias ``target_alias`` were replaced by the trigger row
         ``rec_prefix``, with its comparisons rewritten to compare as the original's do: the row has no affinity and
         the columns of the other tables have their own."""
-        affinities: Dict[str, Dict[str, Tuple[str, str]]] = {}
-        for join in self.view.joins:
-            schema = self._schemas_lower.get(join.table_name.lower())
-            if schema is not None:
-                affinities[join.alias.lower()] = {
-                    name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), (col.effective_collation or "BINARY").upper())
-                    for name, col in schema.columns.items()
-                }
-        target = affinities.get(target_alias.lower(), {})
-        prefix = rec_prefix.lower()
+        tables = {join.alias.lower(): self._sqlite_join_columns(join) for join in self.view.joins}
+        tables[rec_prefix.lower()] = tables.get(target_alias.lower(), {})
+        return self._sqlite_exact_qualified_comparisons(expr, tables, {rec_prefix.lower()})
+
+    def _sqlite_exact_probe_comparisons(self, expr: str, alias_by_idx: Dict[int, str], row_indexes: Set[int]) -> str:
+        """``expr`` (an ON condition of the join graph of a group probe, whose tables are named by ``alias_by_idx``)
+        with its comparisons rewritten to compare as the original's do, where the tables of ``row_indexes`` are the
+        trigger row as a derived table, which has no TEXT affinity (``u.w = 5`` is false for a TEXT ``w`` holding '5')."""
+        tables = {alias.lower(): self._sqlite_join_columns(self.view.joins[idx]) for idx, alias in alias_by_idx.items()}
+        return self._sqlite_exact_qualified_comparisons(expr, tables, {alias_by_idx[idx].lower() for idx in row_indexes})
+
+    def _sqlite_exact_qualified_comparisons(
+        self, expr: str, tables: Dict[str, Dict[str, Tuple[str, str]]], rows: Set[str]
+    ) -> str:
+        """``expr`` with its comparisons rewritten to compare as the original's do (``sqlite_trigger_affinity``).
+        ``tables`` has the columns of every table by the qualifier ``expr`` names it with; the columns of the
+        qualifiers in ``rows`` are those of a trigger row, which has no affinity."""
 
         def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             name = column.name.lower()
-            row = column.table.lower() == prefix
-            table = target if row else affinities.get(column.table.lower(), {})
-            found = table.get(name)
-            if found is None and self._is_implicit_sqlite_rowid(name) and (row or column.table.lower() in affinities):
+            qualifier = column.table.lower()
+            found = tables.get(qualifier, {}).get(name)
+            if found is None and self._is_implicit_sqlite_rowid(name) and qualifier in tables:
                 found = ("INTEGER", "BINARY")
             if found is None:
                 return None
-            return CarriedColumn(found[0], "NONE" if row else found[0], found[1])
+            return CarriedColumn(found[0], "NONE" if qualifier in rows else found[0], found[1])
 
         return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table")
 

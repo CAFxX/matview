@@ -5690,6 +5690,34 @@ MUTANTS = (
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_row_values_in_between_and_case_are_compared_element_by_element',
     ),
     Mutant(
+        name='sqlite-tier2-probe-on-conditions-are-not-rewritten-for-the-row-of-a-group-probe',
+        source_path='matview/maintenance/tier2.py',
+        original='                row_indexes=() if record_prefix in ("__mv_new_rows", "__mv_old_rows") else (target_idx,),\n',
+        replacement='',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-on-conditions-are-not-rewritten-for-the-rows-of-a-self-join-probe',
+        source_path='matview/maintenance/tier2.py',
+        original='                also_inline=inline,\n                row_indexes=tuple(subset),\n',
+        replacement='                also_inline=inline,\n',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-on-conditions-are-not-rewritten-for-the-row-of-an-update-probe',
+        source_path='matview/maintenance/tier2.py',
+        original='                schemas_by_idx,\n                row_indexes=(target_idx,),\n            )',
+        replacement='                schemas_by_idx,\n            )',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-with-an-unresolvable-on-condition-is-refused-not-unscoped',
+        source_path='matview/maintenance/tier2.py',
+        original='                        except UnsupportedMaterializedViewError:\n                            return None  # the groups are then not scoped: all are recomputed, as the live view is\n',
+        replacement='                        except ZeroDivisionError:\n                            return None\n',
+        target_test='test_sqlite_trigger_affinity.ComparisonTests.test_a_condition_of_the_join_the_group_probe_reads_the_trigger_row_through',
+    ),
+    Mutant(
         name='sqlite-trigger-collation-the-conversion-is-not-distributed-over-the-comparison',
         source_path='matview/sqlite_trigger_affinity.py',
         original='        if collated and isinstance((pair.left, pair.right)[pair.converted], sqlglot_exp.Case):  # else a literal: it has no collation\n',
@@ -5734,8 +5762,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-join-alias-carries-no-collation',
         source_path='matview/dialects/sqlite.py',
-        original='                    name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), (col.effective_collation or "BINARY").upper())\n                    for name, col in schema.columns.items()',
-        replacement='                    name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), "BINARY")\n                    for name, col in schema.columns.items()',
+        original='            name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), (col.effective_collation or "BINARY").upper())\n            for name, col in schema.columns.items()',
+        replacement='            name.lower(): (_sqlite_column_affinity(col.data_type, schema.strict), "BINARY")\n            for name, col in schema.columns.items()',
         target_test='test_sqlite_trigger_affinity.CollationTests.test_joins_and_aggregates_over_two_tables',
     ),
     Mutant(

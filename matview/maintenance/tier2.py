@@ -537,10 +537,14 @@ class Tier2Mixin(MixinHost):
         unqual_col_to_join: Dict[str, int],
         schemas_by_idx: List[Optional[TableSchema]],
         also_inline: Optional[Dict[int, str]] = None,
+        row_indexes: Sequence[int] = (),
     ) -> Optional[str]:
         """Build the join graph with ``self.view.joins[target_idx]`` replaced by
         ``inline_row_table`` and all ON clauses remapped to ``alias_by_idx``;
-        ``also_inline`` replaces further occurrences (of the same table) too."""
+        ``also_inline`` replaces further occurrences (of the same table) too.
+        ``row_indexes`` are the joins that are the trigger row as a derived table, which has not the affinity of the
+        table's columns: on SQLite the comparisons of the ON clauses are rewritten to compare as the original's do,
+        or the graph is not built (None) where they cannot be."""
         is_two_table_full = (
             len(self.view.joins) == 2
             and "FULL" in self.view.joins[1].join_type.upper()
@@ -568,6 +572,11 @@ class Tier2Mixin(MixinHost):
                     )
                     if remapped_on is None:
                         return None
+                    if row_indexes and self.dialect == Dialect.SQLITE:
+                        try:
+                            remapped_on = self._sqlite_exact_probe_comparisons(remapped_on, alias_by_idx, set(row_indexes))
+                        except UnsupportedMaterializedViewError:
+                            return None  # the groups are then not scoped: all are recomputed, as the live view is
                     on_sql = f" ON {remapped_on}"
                 jt_up = j.join_type.upper()
                 if is_two_table_full and idx == 1:
@@ -736,6 +745,7 @@ class Tier2Mixin(MixinHost):
                 join_quals,
                 unqual_col_to_join,
                 schemas_by_idx,
+                row_indexes=() if record_prefix in ("__mv_new_rows", "__mv_old_rows") else (target_idx,),
             )
             if from_join_sql is None:
                 return None
@@ -866,6 +876,7 @@ class Tier2Mixin(MixinHost):
                 unqual_col_to_join,
                 schemas_by_idx,
                 also_inline=inline,
+                row_indexes=tuple(subset),
             )
             if from_join_sql is None:
                 return None
@@ -1012,6 +1023,7 @@ class Tier2Mixin(MixinHost):
                 join_quals,
                 unqual_col_to_join,
                 schemas_by_idx,
+                row_indexes=(target_idx,),
             )
             if from_join_sql is None:
                 return None
