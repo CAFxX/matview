@@ -4960,6 +4960,42 @@ MUTANTS = (
         replacement='_signed(-1, "__mv_o", PG_OLD_TABLE)',
         target_test="test_binding.TransitionTableCollisionTests.test_pg_every_trigger_ddl_uses_the_chosen_transition_table_names",
     ),
+    Mutant(
+        name="clause-scanner-treats-where-window-as-clause",
+        source_path="matview/sql_frontend.py",
+        original=(
+            "                    and not (\n"
+            "                        tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)\n"
+            "                        and t_i > 0\n"
+            "                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER\n"
+            "                    )"
+        ),
+        replacement=(
+            "                    and not (\n"
+            "                        False\n"
+            "                        and tt in (SQLGlotTokenType.WINDOW, SQLGlotTokenType.OFFSET, SQLGlotTokenType.FETCH)\n"
+            "                        and t_i > 0\n"
+            "                        and fb_toks[t_i - 1].token_type in _OPERAND_EXPECTED_AFTER\n"
+            "                    )"
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_clause_scanner_distinguishes_window_column_from_clause",
+    ),
+    Mutant(
+        name="clause-scanner-ignores-real-window-clause",
+        source_path="matview/sql_frontend.py",
+        original=(
+            "                    tt\n"
+            "                    in (\n"
+            "                        SQLGlotTokenType.WINDOW,\n"
+            "                        SQLGlotTokenType.ORDER_BY,"
+        ),
+        replacement=(
+            "                    tt\n"
+            "                    in (\n"
+            "                        SQLGlotTokenType.ORDER_BY,"
+        ),
+        target_test="test_binding.WindowKeywordClauseTests.test_clause_scanner_distinguishes_window_column_from_clause",
+    ),
 )
 
 
