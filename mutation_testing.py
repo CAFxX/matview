@@ -5351,8 +5351,8 @@ MUTANTS = (
     Mutant(
         name="parse-sql-ast-no-select-fallback-on-parse-error",
         source_path="matview/sql_frontend.py",
-        original="    except sqlglot.errors.ParseError:\n        if not allow_command:\n            expr = _parse_as_select_expr(sql, sg_d)",
-        replacement="    except sqlglot.errors.ParseError:\n        if False and not allow_command:\n            expr = _parse_as_select_expr(sql, sg_d)",
+        original="    except sqlglot.errors.ParseError:\n        if not allow_command and _starts_with_statement_keyword(sql, sg_d):",
+        replacement="    except sqlglot.errors.ParseError:\n        if False and not allow_command:",
         target_test="test_binding.StatementKeywordColumnTests.test_parse_sql_ast_and_key_collation_handle_statement_keyword_columns",
     ),
     Mutant(
@@ -5361,6 +5361,27 @@ MUTANTS = (
         original="    try:\n        root = parse_sql_ast(sql, dialect=dialect)",
         replacement="    try:\n        root = sqlglot.parse_one(sql, read='mysql')",
         target_test="test_binding.StatementKeywordColumnTests.test_parse_sql_ast_and_key_collation_handle_statement_keyword_columns",
+    ),
+    Mutant(
+        name="parse-sql-ast-parse-error-fallback-for-any-text",
+        source_path="matview/sql_frontend.py",
+        original="        if not allow_command and _starts_with_statement_keyword(sql, sg_d):",
+        replacement="        if not allow_command:",
+        target_test="test_binding.StatementKeywordColumnTests.test_parse_error_fallback_is_limited_to_statement_keyword_fragments",
+    ),
+    Mutant(
+        name="parse-sql-ast-parse-error-fallback-accepts-alias",
+        source_path="matview/sql_frontend.py",
+        original="            if expr is not None and not isinstance(expr, (sqlglot_exp.Alias, sqlglot_exp.Aliases)):",
+        replacement="            if expr is not None:",
+        target_test="test_binding.StatementKeywordColumnTests.test_parse_error_fallback_is_limited_to_statement_keyword_fragments",
+    ),
+    Mutant(
+        name="key-collation-sqlite-uses-raw-parse-one",
+        source_path="matview/key_collation.py",
+        original="        root = parse_sql_ast(sql, dialect=Dialect.SQLITE)",
+        replacement="        root = sqlglot.parse_one(sql, read='sqlite')",
+        target_test="test_binding.StatementKeywordColumnTests.test_sqlite_nocase_statement_keyword_group_key_matches_live_view",
     ),
 )
 
