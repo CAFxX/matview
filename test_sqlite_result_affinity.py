@@ -737,7 +737,7 @@ class ResultColumnTests(unittest.TestCase):
             "SELECT gn AS a FROM t EXCEPT SELECT gt FROM t",
             "SELECT gi AS a FROM t UNION ALL SELECT gt FROM t ORDER BY 1 LIMIT 5",
             "SELECT t.id, d.c FROM t, (SELECT gt AS c FROM t UNION ALL SELECT 0) AS d",
-            "SELECT gi AS a FROM t UNION ALL SELECT 0",  # an integer literal is what an INTEGER column holds
+            "SELECT gi AS a FROM t UNION ALL SELECT 0",
         ):
             with self.subTest(select=select):
                 self.check_unless_refused_before_3_44(select)
@@ -754,7 +754,6 @@ class ResultColumnTests(unittest.TestCase):
         }
         agreeing = (
             "SELECT gi AS a, gt AS b FROM t UNION ALL SELECT k, w FROM u",
-            "SELECT gi AS a FROM t UNION ALL SELECT 0",
             "SELECT gi AS a FROM t UNION ALL SELECT NULL",
             "SELECT gb AS a FROM t UNION ALL SELECT gb FROM t",
             "SELECT gt AS a FROM t",
@@ -769,6 +768,70 @@ class ResultColumnTests(unittest.TestCase):
                 if notes:
                     self.assertIn("plan-admissible", notes[0].message)
                     self.assertIn("CAST the arms", notes[0].message)
+
+    # One compound column for each kind of arm that compares by no affinity next to one that does (or by another).
+    PLAN_DEPENDENT_SHAPES = (
+        "SELECT gi AS a FROM t UNION ALL SELECT 5 FROM u",  # an INTEGER literal next to an INTEGER column
+        "SELECT gi AS a FROM t UNION ALL SELECT 0",
+        "SELECT 5 AS a FROM u UNION ALL SELECT gi FROM t",
+        "SELECT gr AS a FROM t UNION ALL SELECT 5.5 FROM u",  # a REAL literal
+        "SELECT gn AS a FROM t UNION ALL SELECT 5 FROM u",
+        "SELECT gt AS a FROM t UNION ALL SELECT '5' FROM u",  # a string literal next to a TEXT column
+        "SELECT gt AS a FROM t UNION ALL SELECT w || '' FROM u",  # an expression
+        "SELECT gi AS a FROM t UNION ALL SELECT -5 FROM u",
+        "SELECT a FROM (SELECT gi AS a FROM t UNION ALL SELECT 5) AS d",  # through a derived table
+    )
+    # arms that compare alike: the same affinity, none at all, a NULL, a CAST to the affinity of the column
+    AGREEING_SHAPES = (
+        "SELECT gi AS a FROM t UNION ALL SELECT NULL FROM u",
+        "SELECT NULL AS a UNION ALL SELECT gr FROM t",
+        "SELECT gi AS a FROM t UNION ALL SELECT CAST(5 AS INTEGER) FROM u",
+        "SELECT gt AS a FROM t UNION ALL SELECT CAST(k AS TEXT) FROM u",
+        "SELECT gi AS a FROM t UNION ALL SELECT k FROM u",
+        "SELECT gb AS a FROM t UNION ALL SELECT 5 FROM u",  # a BLOB column has no affinity, as the literal
+        "SELECT gi + 0 AS a FROM t UNION ALL SELECT k + 1 FROM u",
+        "SELECT gt AS a FROM t",
+    )
+
+    def notes(self, select: str) -> List[List[str]]:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(SCHEMA_LOOSE, f"CREATE VIEW mv AS {select}", dialect=Dialect.SQLITE)
+        return [list(d.columns) for d in plan.strategy_diagnostics if d.code == SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT]
+
+    def engine_depends_on_the_plan(self, select: str) -> bool:
+        """Whether the engine answers a filter on column ``a`` of ``select`` differently pushed into the arms and not
+        (read through ``LIMIT -1``, which is a barrier), for some constant, over rows of every storage class."""
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA_LOOSE)
+        for key in range(9):
+            row = {c: values[key % len(values)] for c, values in LOOSE_VALUES.items()}
+            conn.execute(f"INSERT INTO t ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values()))
+        conn.executemany("INSERT INTO u (k, w) VALUES (?, ?)", [(5, "5"), (6, "05"), (None, "a")])
+        conn.execute(f"CREATE VIEW lv AS {select}")
+        for constant in CONSTANTS + ("0", "6", "-5", "5.5", "total"):
+            literal = "x'35'" if isinstance(constant, bytes) else repr(constant)
+            pushed = sorted(map(repr, conn.execute(f"SELECT a FROM lv WHERE a = {literal}")))
+            barrier = sorted(map(repr, conn.execute(f"SELECT a FROM (SELECT a FROM lv LIMIT -1) WHERE a = {literal}")))
+            if pushed != barrier:
+                return True
+        return False
+
+    def test_a_literal_or_an_expression_arm_next_to_a_column_is_announced(self) -> None:
+        if BEFORE_3_44:
+            self.skipTest("SQLite before 3.44 refuses a mixed compound")
+        for select in self.PLAN_DEPENDENT_SHAPES:
+            with self.subTest(select=select):
+                self.assertEqual(self.notes(select), [["a"]])
+                self.assertTrue(self.engine_depends_on_the_plan(select), "the note is not about something the engine does")
+
+    def test_arms_that_compare_alike_are_not_announced_and_the_engine_agrees(self) -> None:
+        if BEFORE_3_44:
+            self.skipTest("SQLite before 3.44 refuses a mixed compound")
+        for select in self.AGREEING_SHAPES:
+            with self.subTest(select=select):
+                self.assertEqual(self.notes(select), [])
+                self.assertFalse(self.engine_depends_on_the_plan(select), "a plan-dependent column that is not announced")
 
     def test_the_reader_that_repeats_rows_strips_the_affinity_of_an_expression_too(self) -> None:
         """A UNION ALL over tables whose primary key can be NULL is stored once per distinct row with a count and read

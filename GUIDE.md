@@ -1653,12 +1653,16 @@ Requirements and behaviour:
   is SQLite's own table, checked against the engine for every pair of operators
   (`test_sqlite_expression_fidelity`). A join condition the group probe cannot
   rewrite leaves the probe unscoped, so every group is recomputed.
-  A compound `SELECT` whose arms are columns of different affinities has no
-  affinity in SQLite 3.44 and later, and a filter on it is answered by the plan (a
-  filter pushed into the arms compares by each arm's affinity); the materialized
-  view stores the column without one, which is one of those answers, and says so at
-  registration (`SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT`; `CAST` the arms to one
-  type to make every plan agree). Arms that cannot be stored under any affinity (an
+  A compound `SELECT` whose arms compare by different affinities (columns of
+  different affinities, or a column next to a literal or an expression, which has
+  none: `SELECT i FROM t UNION ALL SELECT 5 FROM u`) has no affinity, or the first
+  arm's, in SQLite 3.44 and later, and a filter on it is answered by the plan (a
+  filter pushed into the arms compares by each arm's affinity: `c = '5'` finds
+  nothing in the literal arm, and everything through a `LIMIT -1` barrier); the
+  materialized view stores the column under the column's affinity, which is the
+  second of those answers, and says so at registration
+  (`SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT`; `CAST` the arms to one type to make
+  every plan agree). Arms that cannot be stored under any affinity (an
   `INTEGER` column next to a `REAL` one: no table column keeps every value) are
   refused with a remedy (`CAST` or `+` the arms), and so is any mixed compound
   before SQLite 3.44, which gives the column the affinity of the first arm. SQLite

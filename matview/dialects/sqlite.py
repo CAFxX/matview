@@ -85,7 +85,7 @@ class SQLiteDialectMixin(MixinHost):
         return {name.lower(): _sqlite_column_affinity(col.data_type, schema.strict) for name, col in schema.columns.items()}
 
     def _sqlite_disagreeing_columns(self) -> List[str]:
-        """The output columns of the view that are a compound of columns of different affinities (stored without one)."""
+        """The output columns of the view that are a compound whose arms compare by different affinities."""
         bound = self.view.sqlite_result_columns
         if not bound:
             return []

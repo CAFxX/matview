@@ -5393,11 +5393,12 @@ class PlannerMixin(MixinHost):
         )
 
     def _sqlite_compound_affinity_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
-        """The note for a compound ``SELECT`` column whose arms are columns of different affinities. SQLite gives it
-        no affinity (3.44 and later) and answers a filter on it by the plan: pushed into the arms it compares by the
-        affinity of each arm's column, not pushed it compares by none. The view's own result is one of the two, and the
-        materialized view stores the column without an affinity, which is the second: any result the live view's
-        plan admits is what the materialized view returns (the plan-admissible guarantee)."""
+        """The note for a compound ``SELECT`` column whose arms compare by different affinities (columns of different
+        affinities, or a column next to a literal or an expression). SQLite answers a filter on it by the plan: pushed into
+        the arms it compares by the affinity of each arm (a literal or an expression has none), not pushed it compares by
+        the one of the column (none, or the first arm's). The view's own result is one of the two, and the materialized
+        view stores the column under the affinity of the column, which is the second: any result the live view's plan
+        admits is what the materialized view returns (the plan-admissible guarantee)."""
         if self.dialect != Dialect.SQLITE:
             return ()
         columns = self._sqlite_disagreeing_columns()
@@ -5414,10 +5415,11 @@ class PlannerMixin(MixinHost):
                 expressions=(),
                 message=(
                     f"{NOTE_LEAD} CAST the arms of the compound SELECT to one type in column(s) {names}. Why: its arms "
-                    f"are columns of different affinities, so SQLite gives the column none and answers a filter on it "
-                    f"by the plan (a filter pushed into the arms compares by each arm's affinity, one that is not "
-                    f"compares by none); the materialized view stores the column without an affinity, which is the "
-                    f"result of the second plan: plan-admissible, not always the one the live view's plan returns. "
+                    f"compare by different affinities (columns of different affinities, or a column next to a literal "
+                    f"or an expression, which has none), so SQLite answers a filter on the column by the plan (a "
+                    f"filter pushed into the arms compares by each arm's affinity, one that is not by the column's); "
+                    f"the materialized view stores the column under the column's affinity, which is the result of the "
+                    f"second plan: plan-admissible, not always the one the live view's plan returns. "
                     f"To change it: CAST the arms to one type (the column then has that affinity and every plan "
                     f"agrees)."
                 ),

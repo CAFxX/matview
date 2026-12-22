@@ -395,19 +395,31 @@ def _describe(leaves: Sequence[Leaf]) -> str:
     return ", ".join(sorted({f"{leaf.kind} {leaf.affinity}".strip() for leaf in leaves}))
 
 
+def _arm_affinity(leaf: Leaf) -> Optional[str]:
+    """The affinity a filter pushed into the arm holding ``leaf`` compares by, ``NONE`` for what has none (a literal, an
+    expression, a column of no type), ``?`` for a source this module cannot trace, None for a leaf that takes no part (a
+    NULL, and a column that ``USING`` merges: that is not an arm of a compound)."""
+    if leaf.kind == "NULL" or leaf.merged:
+        return None
+    if leaf.kind == "OTHER":
+        return "?"
+    if leaf.kind in ("BASE", "CAST") and leaf.affinity not in ("", "BLOB", "NONE"):
+        return leaf.affinity
+    return "NONE"
+
+
 def disagreeing_columns(select_sql: str, classes: Sequence[str], columns_of: ColumnsOf) -> List[int]:
-    """The columns (indexes) of ``select_sql`` whose arms are columns or casts of more than one affinity under an
-    affinity class (``classes``) without one: the engine gives such a compound column no affinity, so what a filter
-    on it selects depends on whether the engine pushes the filter into the arms."""
-    traced = output_leaves(select_sql, columns_of) if any(c in ("NONE", "BLOB") for c in classes) else []
+    """The columns (indexes) of ``select_sql`` whose arms compare by more than one affinity: columns or casts of different
+    affinities, or a column next to a literal or an expression (which has none). SQLite answers a filter on such a column by
+    the plan: pushed into the arms it compares by each arm's affinity, not pushed it compares by the one of the compound
+    column (none, or the first arm's: ``i`` next to ``5`` is INTEGER)."""
+    traced = output_leaves(select_sql, columns_of) if classes else []
     if not traced:
         return []
     return [
         j
-        for j, klass in enumerate(classes)
-        if klass in ("NONE", "BLOB")
-        and j < len(traced)
-        and len({leaf.affinity for leaf in traced[j] if leaf.kind in ("BASE", "CAST") and leaf.affinity}) > 1
+        for j in range(min(len(classes), len(traced)))
+        if len({a for a in map(_arm_affinity, traced[j]) if a is not None}) > 1
     ]
 
 
