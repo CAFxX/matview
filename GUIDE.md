@@ -1628,8 +1628,12 @@ Requirements and behaviour:
   an equality read costs 19 steps through the reader, 17 on the bare column).
   The maintenance compares as the original does: a trigger's `NEW.g` has no
   affinity, so `NEW.g = 5` is rewritten to convert `5` as the `TEXT` column would
-  (comparisons whose conversions already are the original's, such as a join on two
-  `INTEGER` columns, are left alone, so their indexes stay usable), and a stored
+  (a comparison, an `IN` list or a `BETWEEN` whose conversions already are the
+  original's, such as a join on two `INTEGER` columns or `u.k IN (NEW.lo, NEW.hi)`,
+  is left alone, so the index on the column stays usable; one that needs a
+  conversion the engine would not make, such as `INTEGER` against `TEXT`, reads the
+  column behind a unary plus, which no index serves, and keeps the collation the
+  original compared by), and a stored
   aggregate keeps none under `HAVING COUNT(*) > '1'`. A comparison whose
   operand's affinity only the engine knows is refused with a remedy when the
   maintenance cannot read the carried operand as the original does (a row value

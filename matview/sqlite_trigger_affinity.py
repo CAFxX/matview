@@ -183,9 +183,20 @@ class _Rewriter:
     def _is_string_or_null(node: sqlglot_exp.Expr) -> bool:
         return isinstance(node, sqlglot_exp.Null) or (isinstance(node, sqlglot_exp.Literal) and node.is_string)
 
+    @staticmethod
+    def _plain_integer(text: str) -> bool:
+        """Whether ``text`` is an integer as SQLite writes it, small enough for any engine to store exactly."""
+        return text.lstrip("-").isascii() and text.lstrip("-").isdigit() and str(int(text)) == text and abs(int(text)) < 2**53
+
     def _numeric(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
-        if self._is_number_or_null(self._peel(node)):
+        peeled = self._peel(node)
+        if self._is_number_or_null(peeled):
             return node.copy()  # a number or NULL is what NUMERIC affinity would make of it
+        if isinstance(peeled, sqlglot_exp.Literal) and peeled.is_string:
+            if self._plain_integer(peeled.name):
+                return sqlglot_exp.Literal.number(peeled.name)  # '5' is the number 5 under NUMERIC affinity
+            if peeled.name.isascii() and peeled.name.isalpha():
+                return node.copy()  # a word is not a number: NUMERIC affinity leaves it as text
         x = self._sql(self._bare(node))
         return sqlglot.parse_one(
             f"CASE WHEN typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN CAST({x} AS NUMERIC) ELSE {x} END",
@@ -193,8 +204,13 @@ class _Rewriter:
         )
 
     def _text(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
-        if self._is_string_or_null(self._peel(node)):
+        peeled = self._peel(node)
+        if self._is_string_or_null(peeled):
             return node.copy()  # a string or NULL is what TEXT affinity would make of it
+        negative = isinstance(peeled, sqlglot_exp.Neg) and peeled.this.name != "0"
+        digits = peeled.this if negative else peeled
+        if isinstance(digits, sqlglot_exp.Literal) and not digits.is_string and self._plain_integer(digits.name):
+            return sqlglot_exp.Literal.string(("-" if negative else "") + digits.name)  # the text of the integer 5 is '5'
         x = self._sql(self._bare(node))
         return sqlglot.parse_one(
             f"CASE WHEN typeof({x}) IN ('integer', 'real') THEN CAST({x} AS TEXT) ELSE {x} END", read="sqlite"
@@ -257,15 +273,23 @@ class _Rewriter:
             return "TEXT"
         return "NUMERIC" if own in _NUMERIC else own
 
-    def _converts_alike(self, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr, pairs: Tuple[Tuple[str, str], Tuple[str, str]]) -> bool:
+    def _converts_alike(
+        self,
+        left: sqlglot_exp.Expr,
+        right: sqlglot_exp.Expr,
+        pairs: Tuple[Tuple[str, str], Tuple[str, str]],
+        holds: Optional[Tuple[str, str]] = None,
+    ) -> bool:
         """Whether the engine, reading the operands as they are (``pairs``: the ``(original, actual)`` affinities of
         each), converts each as it would in the original: a conversion to what an operand holds already changes nothing
-        (a value of a numeric column is not numeric text, a value of a TEXT column is not a number)."""
+        (a value of a numeric column is not numeric text, a value of a TEXT column is not a number). ``holds`` is the
+        affinity of the column each operand's value was stored under where that is not the affinity it is compared
+        with (the values of an IN list have none)."""
         if not {pairs[0][1], pairs[1][1]} <= _KNOWN:
             return False  # an actual affinity that is not known (a stored column's: the declared type of its table)
         wanted = self._applied(pairs[0][0], pairs[1][0])
         actual = self._applied(pairs[0][1], pairs[1][1])
-        for node, (own, _) in ((left, pairs[0]), (right, pairs[1])):
+        for node, own in zip((left, right), holds or (pairs[0][0], pairs[1][0])):
             held = self._held(node, own)
             effect = [None if kind == held or kind == "NONE" or held == "ANY" else kind for kind in (wanted, actual)]
             if effect[0] != effect[1]:
@@ -353,9 +377,7 @@ class _Rewriter:
             return
         left_pair = self._affinities(left)
         # the values of a list have no affinity, whatever they are, and a list is not compared by their collation
-        if left_pair[0] == left_pair[1] or all(
-            self._converts_alike(left, value, (left_pair, ("NONE", "NONE"))) for value in values
-        ):
+        if left_pair[0] == left_pair[1] or all(self._value_converts_alike(left, left_pair, value) for value in values):
             return  # the engine's own conversions are the original's (and its index on the operand stays usable)
         left_aff = left_pair[0]
         converted: List[sqlglot_exp.Expr] = []
@@ -379,6 +401,15 @@ class _Rewriter:
             node.set("this", new_left)
             node.set("expressions", converted)
             self.changed = True
+
+    def _value_converts_alike(self, left: sqlglot_exp.Expr, left_pair: Tuple[str, str], value: sqlglot_exp.Expr) -> bool:
+        """Whether the engine compares the operand ``left`` with a value of an IN list as the original does: the value
+        has no affinity in either, and holds what the affinity of its column made of it."""
+        try:
+            held = self._affinities(value)[0]
+        except AffinityUnresolved:
+            held = "NONE"
+        return self._converts_alike(left, value, (left_pair, ("NONE", "NONE")), (left_pair[0], held))
 
     def _between(self, node: sqlglot_exp.Between) -> None:
         operand, low, high = node.this, node.args["low"], node.args["high"]

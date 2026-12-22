@@ -28,10 +28,10 @@ CREATE TABLE u (id INTEGER PRIMARY KEY, k, w TEXT, n NUMERIC);
 # Per column: what a row can hold (the stored values are what the column's affinity made of them): numbers, numeric
 # text, text, NULL, a BLOB. Which of these a column converts on its own is the point.
 VALUES: Dict[str, Tuple[Any, ...]] = {
-    "gi": (5, "5", "05", 5.5, "a", None, 0),
-    "gt": ("5", 5, "05", 5.0, "a", None, b"5"),
+    "gi": (5, "5", "05", 5.5, "a", None, 0, 16, -5, "-5", 9007199254740993),
+    "gt": ("5", 5, "05", 5.0, "a", None, b"5", "16", "-5", "9007199254740993", "inf"),
     "gr": (5.0, 5, "5", "5.5", "a", None, -0.0),
-    "gn": ("5", 5, "05", 5.5, "a", None, "1e1"),
+    "gn": ("5", 5, "05", 5.5, "a", None, "1e1", "16", -5),
     "gb": (b"5", "5", 5, 5.5, "a", None, "05"),
     "gx": ("5", 5, "05", 5.5, "a", None, b"5"),
 }
@@ -154,6 +154,11 @@ class ComparisonTests(unittest.TestCase):
                 f"SELECT id FROM t WHERE unlikely({column}) = '5'",
                 f"SELECT id FROM t WHERE 5 = likelihood({column}, 0.5)",
                 f"SELECT id FROM t WHERE coalesce({column}, 0) >= '5'",
+                # literals the rewrite folds (an integer to its text, a text of an integer to the number) and those it must not
+                f"SELECT id FROM t WHERE {column} = 0x10",
+                f"SELECT id FROM t WHERE {column} = -5 OR {column} = '-5' OR {column} = '-0' OR {column} = -0",
+                f"SELECT id FROM t WHERE {column} = '9007199254740993' OR {column} = 9007199254740993",
+                f"SELECT id FROM t WHERE {column} = 'inf' OR {column} = 'nan' OR {column} = 'e' OR {column} = '5e0'",
             ]
         self.run_all(selects)
 
@@ -354,6 +359,59 @@ class CollationTests(unittest.TestCase):
         ])
 
 
+class WriteCostTests(unittest.TestCase):
+    """The rewrite must not turn an index lookup of the maintenance into a scan: the VM steps of one write may not grow
+    with the number of rows (a unary plus on an indexed column disables its index)."""
+
+    JOIN_SCHEMA = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, i INTEGER, k INTEGER, lo INTEGER, hi INTEGER);"
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w TEXT);"
+        "CREATE INDEX u_k ON u (k); CREATE INDEX t_k ON t (k);"
+    )
+
+    @staticmethod
+    def steps(conn: sqlite3.Connection, statement: str) -> int:
+        count = [0]
+
+        def tick() -> int:
+            count[0] += 1
+            return 0
+
+        conn.set_progress_handler(tick, 1)
+        conn.execute(statement)
+        conn.set_progress_handler(None, 0)
+        return count[0]
+
+    def measure(self, select: str, rows: int) -> Tuple[int, int]:
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(self.JOIN_SCHEMA)
+        conn.execute("BEGIN")
+        conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", [(n, str(n % 7), n % 50, n, n, n + 3) for n in range(1, rows + 1)])
+        conn.executemany("INSERT INTO u VALUES (?, ?, ?)", [(n, n, str(n)) for n in range(1, rows + 1)])
+        conn.execute("COMMIT")
+        conn.execute("ANALYZE")
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+        into_t = self.steps(conn, f"INSERT INTO t VALUES ({rows + 1}, '5', 5, 3, 3, 6)")
+        into_u = self.steps(conn, f"INSERT INTO u VALUES ({rows + 1}, 3, '5')")
+        conn.close()
+        return into_t, into_u
+
+    def test_the_steps_of_a_write_do_not_grow_with_the_rows(self) -> None:
+        for select in (
+            "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.k IN (t.lo, t.hi) GROUP BY t.g",
+            "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.k BETWEEN t.lo AND t.hi GROUP BY t.g",
+            "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.k IN (t.lo, 5) WHERE t.i BETWEEN 1 AND 49 GROUP BY t.g",
+        ):
+            with self.subTest(select=select):
+                small, large = self.measure(select, 400), self.measure(select, 3200)
+                # an indexed lookup of u costs the same at any size, a scan 8 times as much; t has no index on lo, hi:
+                # the write into u scans t as on master, so only the write into t is bounded
+                self.assertLess(large[0], small[0] * 1.5, f"insert into t: {small[0]} steps at 400 rows, {large[0]} at 3200")
+
+
 class PointedTests(unittest.TestCase):
     """Each case is one state in which a missing conversion shows: the live view is the oracle."""
 
@@ -455,15 +513,19 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(exact_comparisons("a = 5 AND lower(b) = 'x'", self.columns), "a = 5 AND lower(b) = 'x'")
 
     def test_the_row_of_a_text_column_is_compared_as_text(self) -> None:
-        out = exact_comparisons("NEW.gt = 5", self.columns)
-        self.assertIn("CAST(5 AS TEXT)", out)
-        self.assertNotEqual(out, "NEW.gt = 5")
+        self.assertEqual(exact_comparisons("NEW.gt = 5", self.columns), "NEW.gt = '5'")  # the text of the integer
+        self.assertEqual(exact_comparisons("NEW.gt = -7", self.columns), "NEW.gt = '-7'")
+        # what is not a plain integer is converted by the engine at run time: 5.0 is the text '5.0', 1e3 is '1000.0'
+        for literal in ("5.0", "1e3", "9007199254740993", "-0"):
+            self.assertIn("CAST", exact_comparisons(f"NEW.gt = {literal}", self.columns))
 
     def test_a_literal_that_the_conversion_would_not_change_is_not_wrapped(self) -> None:
         self.assertEqual(exact_comparisons("NEW.gi = 5", self.columns), "NEW.gi = 5")  # a number under NUMERIC
         self.assertEqual(exact_comparisons("NEW.gt = 'a'", self.columns), "NEW.gt = 'a'")  # text under TEXT
-        self.assertIn("CAST", exact_comparisons("NEW.gi = '5'", self.columns))
-        self.assertIn("CAST", exact_comparisons("NEW.gt = 5", self.columns))
+        self.assertEqual(exact_comparisons("NEW.gi = '5'", self.columns), "NEW.gi = 5")  # the number of the text
+        self.assertEqual(exact_comparisons("NEW.gi = 'abc'", self.columns), "NEW.gi = 'abc'")  # a word stays text
+        for literal in ("'05'", "'1e3'", "' 5'", "'5.0'", "'0x10'", "'-0'", "'9007199254740993'", "'Ab1'"):
+            self.assertIn("CAST", exact_comparisons(f"NEW.gi = {literal}", self.columns))
 
     def test_a_comparison_the_engine_converts_as_the_original_is_not_rewritten(self) -> None:
         """Unary plus on a column disables its index: only a comparison that would convert differently is rewritten."""
@@ -519,6 +581,8 @@ class RewriteTests(unittest.TestCase):
         # the values of a list have no affinity and the operand keeps its own: the engine does what the original does,
         # with the index on the operand
         self.assertEqual(exact_comparisons("u.k IN (NEW.lo, NEW.hi)", carried), "u.k IN (NEW.lo, NEW.hi)")
+        # the row is the operand and the values are columns of an INTEGER affinity: they hold numbers, nothing to convert
+        self.assertEqual(exact_comparisons("NEW.k IN (t.lo, t.hi)", carried), "NEW.k IN (t.lo, t.hi)")
         self.assertEqual(exact_comparisons("u.k BETWEEN NEW.lo AND NEW.hi", carried), "u.k BETWEEN NEW.lo AND NEW.hi")
         self.assertEqual(exact_comparisons("NEW.i BETWEEN 1 AND 5", carried), "NEW.i BETWEEN 1 AND 5")
         self.assertIn("BETWEEN", exact_comparisons("NEW.i BETWEEN 1 AND 5 AND NEW.i = '5'", carried))  # not split
