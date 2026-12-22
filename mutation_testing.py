@@ -4890,6 +4890,27 @@ MUTANTS = (
             "test_default_refuses_with_computed_remedies_on_every_engine"
         ),
     ),
+    Mutant(
+        name="pg-transition-table-collision-avoidance-disabled",
+        source_path="matview/dialects/pg_statement.py",
+        original="        if PG_NEW_TABLE not in taken and PG_OLD_TABLE not in taken:\n            return PG_NEW_TABLE, PG_OLD_TABLE",
+        replacement="        if True or (PG_NEW_TABLE not in taken and PG_OLD_TABLE not in taken):\n            return PG_NEW_TABLE, PG_OLD_TABLE",
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_transition_table_names_avoid_user_relation_collisions",
+    ),
+    Mutant(
+        name="pg-transition-table-collision-ignores-chained-suffix",
+        source_path="matview/dialects/pg_statement.py",
+        original="            if cand_new not in taken and cand_old not in taken:\n                return cand_new, cand_old",
+        replacement="            if True or (cand_new not in taken and cand_old not in taken):\n                return cand_new, cand_old",
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_transition_table_names_avoid_user_relation_collisions",
+    ),
+    Mutant(
+        name="pg-transition-table-collision-ignores-query-ast-tables",
+        source_path="matview/dialects/pg_statement.py",
+        original="                for tbl in parsed.find_all(sqlglot_exp.Table):\n                    if tbl.name:\n                        taken.add(tbl.name.lower())",
+        replacement="                for tbl in parsed.find_all(sqlglot_exp.Table):\n                    if False and tbl.name:\n                        taken.add(tbl.name.lower())",
+        target_test="test_binding.TransitionTableCollisionTests.test_pg_transition_table_names_avoid_user_relation_collisions",
+    ),
 )
 
 

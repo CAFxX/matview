@@ -1459,6 +1459,203 @@ class GenerateOnDefaultConnectionTests(unittest.TestCase):
                     h.release(conn)
 
 
+class TransitionTableCollisionTests(unittest.TestCase):
+    """H22-03: PostgreSQL statement-level trigger transition tables must not
+    shadow user relations named ``__mv_new_rows`` or ``__mv_old_rows``, and
+    joins with ``__mv_*`` / ``__matview_*`` user tables must stay exact against
+    the live view across all engines."""
+
+    def test_pg_transition_table_names_avoid_user_relation_collisions(self) -> None:
+        # Normal view keeps the canonical transition table names unchanged.
+        normal = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT);",
+            "CREATE VIEW v_norm AS SELECT id, k FROM t;",
+            dialect=Dialect.POSTGRES,
+        )
+        normal_sql = "\n".join(normal.trigger_ddls)
+        self.assertIn("NEW TABLE AS __mv_new_rows", normal_sql)
+        self.assertIn("OLD TABLE AS __mv_old_rows", normal_sql)
+        self.assertNotIn("__mv_new_rows_1", normal_sql)
+
+        # View reading __mv_new_rows (or __mv_old_rows) advances to _1.
+        for colliding in ("__mv_new_rows", "__mv_old_rows"):
+            with self.subTest(colliding=colliding):
+                plan = generate_materialized_view(
+                    f"CREATE TABLE t (id INT PRIMARY KEY, k INT); "
+                    f"CREATE TABLE {colliding} (id INT PRIMARY KEY, k INT, w INT);",
+                    f"CREATE VIEW v_col AS SELECT t.id, n.w FROM t JOIN {colliding} n ON n.k = t.k;",
+                    dialect=Dialect.POSTGRES,
+                )
+                sql = "\n".join(plan.trigger_ddls)
+                self.assertIn("NEW TABLE AS __mv_new_rows_1", sql)
+                self.assertIn("OLD TABLE AS __mv_old_rows_1", sql)
+                self.assertNotIn("NEW TABLE AS __mv_new_rows\n", sql)
+                self.assertNotIn("OLD TABLE AS __mv_old_rows ", sql)
+
+        # Chained collision (__mv_new_rows + __mv_new_rows_1) advances to _2.
+        chained = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT); "
+            "CREATE TABLE __mv_new_rows (id INT PRIMARY KEY, k INT, w INT); "
+            "CREATE TABLE __mv_new_rows_1 (id INT PRIMARY KEY, k INT);",
+            "CREATE VIEW v_chain AS SELECT t.id, a.w FROM t "
+            "JOIN __mv_new_rows a ON a.k = t.k JOIN __mv_new_rows_1 b ON b.k = t.k;",
+            dialect=Dialect.POSTGRES,
+        )
+        chained_sql = "\n".join(chained.trigger_ddls)
+        self.assertIn("NEW TABLE AS __mv_new_rows_2", chained_sql)
+        self.assertIn("OLD TABLE AS __mv_old_rows_2", chained_sql)
+
+        # Non-inlined CTE named __mv_new_rows also avoids colliding with the transition table.
+        cte_plan = generate_materialized_view(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT, w INT);",
+            "CREATE VIEW v_cte AS WITH __mv_new_rows AS (SELECT k, COUNT(*) AS c FROM t GROUP BY k) "
+            "SELECT k, c FROM __mv_new_rows;",
+            dialect=Dialect.POSTGRES,
+        )
+        cte_sql = "\n".join(cte_plan.trigger_ddls)
+        self.assertIn("NEW TABLE AS __mv_new_rows_1", cte_sql)
+        self.assertIn("OLD TABLE AS __mv_old_rows_1", cte_sql)
+
+    def test_sqlite_join_with_mv_prefix_tables_matches_live_view(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        for tbl in ("__mv_new_rows", "__mv_old_rows", "__mv_x", "__matview_y"):
+            with self.subTest(table=tbl):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER) STRICT")
+                    conn.execute(f"CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER) STRICT")
+                    conn.execute("INSERT INTO t VALUES (1, 1)")
+                    conn.execute(f"INSERT INTO {tbl} VALUES (1, 1, 100)")
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv_j AS SELECT t.id, n.w FROM t JOIN {tbl} n ON n.k = t.k")
+                    conn.execute(f"CREATE VIEW live_j AS SELECT t.id, n.w FROM t JOIN {tbl} n ON n.k = t.k")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_j ORDER BY id, w").fetchall(),
+                        conn.execute("SELECT * FROM live_j ORDER BY id, w").fetchall(),
+                    )
+                    conn.execute(f"INSERT INTO {tbl} VALUES (2, 1, 5)")
+                    conn.execute("INSERT INTO t VALUES (2, 1)")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_j ORDER BY id, w").fetchall(),
+                        conn.execute("SELECT * FROM live_j ORDER BY id, w").fetchall(),
+                    )
+                    conn.execute(f"UPDATE {tbl} SET w = 150 WHERE id = 1")
+                    conn.execute(f"DELETE FROM {tbl} WHERE id = 2")
+                    conn.execute("DELETE FROM t WHERE id = 2")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_j ORDER BY id, w").fetchall(),
+                        conn.execute("SELECT * FROM live_j ORDER BY id, w").fetchall(),
+                    )
+                    conn.execute(f"INSERT INTO {tbl} VALUES (9, 1, 999)")
+                    conn.rollback()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_j ORDER BY id, w").fetchall(),
+                        conn.execute("SELECT * FROM live_j ORDER BY id, w").fetchall(),
+                    )
+                finally:
+                    conn.close()
+
+    @unittest.skipUnless(
+        os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"),
+        "POSTGRES_DSN or MYSQL_DSN not set",
+    )
+    def test_native_join_with_mv_prefix_tables_matches_live_view(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        for h in _native("postgres", "mysql", "mariadb"):
+            for tbl in ("__mv_new_rows", "__mv_old_rows", "__mv_x", "__matview_y"):
+                with self.subTest(engine=h.label, table=tbl):
+                    tag = uuid.uuid4().hex[:8]
+                    conn = h.connect()
+                    try:
+                        if isinstance(h, PostgresHarness):
+                            conn.autocommit = True
+                            cur = conn.cursor()
+                            cur.execute(f"CREATE SCHEMA h2203_{tag}")
+                            cur.execute(f"SET search_path TO h2203_{tag}")
+                            conn.autocommit = False
+                        else:
+                            cur = conn.cursor()
+                            cur.execute(f"CREATE DATABASE h2203_{tag}")
+                            cur.execute(f"USE h2203_{tag}")
+                        cur.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT)")
+                        cur.execute(f"CREATE TABLE {tbl} (id INT PRIMARY KEY, k INT, w INT)")
+                        cur.execute("INSERT INTO t VALUES (1, 1)")
+                        cur.execute(f"INSERT INTO {tbl} VALUES (1, 1, 100)")
+                        conn.commit()
+
+                        mgr = MaterializedViewManager(conn)
+                        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"] if h.engine in ("mysql", "mariadb") else None
+                        select_sql = f"SELECT t.id, n.w FROM t JOIN {tbl} n ON n.k = t.k"
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            mgr.register_view(f"CREATE VIEW mv_j AS {select_sql}", accept_limitations=accept)
+                        cur = conn.cursor()
+                        cur.execute(f"CREATE VIEW live_j AS {select_sql}")
+                        conn.commit()
+
+                        def _check(step: str) -> None:
+                            c = conn.cursor()
+                            c.execute("SELECT id, w FROM mv_j ORDER BY id, w")
+                            mv_rows = c.fetchall()
+                            mv_cols = [d[0].lower() for d in c.description]
+                            c.execute("SELECT id, w FROM live_j ORDER BY id, w")
+                            live_rows = c.fetchall()
+                            live_cols = [d[0].lower() for d in c.description]
+                            self.assertEqual(mv_cols, live_cols, step)
+                            self.assertEqual(mv_rows, live_rows, step)
+
+                        _check("initial")
+                        cur.execute(f"INSERT INTO {tbl} VALUES (2, 1, 5)")
+                        conn.commit()
+                        _check("insert_prefixed")
+
+                        cur.execute("INSERT INTO t VALUES (2, 1)")
+                        conn.commit()
+                        _check("insert_t")
+
+                        cur.execute(f"UPDATE {tbl} SET w = 150 WHERE id = 1")
+                        conn.commit()
+                        _check("update_prefixed")
+
+                        cur.execute(f"DELETE FROM {tbl} WHERE id = 2")
+                        cur.execute("DELETE FROM t WHERE id = 2")
+                        conn.commit()
+                        _check("delete_both")
+
+                        cur.execute(f"INSERT INTO {tbl} VALUES (9, 1, 999)")
+                        conn.rollback()
+                        _check("rollback")
+
+                        if isinstance(h, PostgresHarness):
+                            cur.execute(f"TRUNCATE {tbl}")
+                            conn.commit()
+                            _check("truncate")
+                            drift = mgr.check_schema_drift()
+                            self.assertEqual(drift["mv_j"], "ok", drift)
+                    finally:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        try:
+                            if isinstance(h, PostgresHarness):
+                                conn.autocommit = True
+                                conn.cursor().execute(f"DROP SCHEMA IF EXISTS h2203_{tag} CASCADE")
+                            else:
+                                conn.cursor().execute(f"DROP DATABASE IF EXISTS h2203_{tag}")
+                                conn.commit()
+                        finally:
+                            conn.close()
+
+
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:
         names = binding._common
