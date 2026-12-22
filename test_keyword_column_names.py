@@ -24,11 +24,13 @@ Two oracles, neither derived from the generated SQL:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 import unittest
 import warnings
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
@@ -257,6 +259,66 @@ class MysqlTimestampColumnDefinitions(unittest.TestCase):
                 self.assertEqual(ddl, "CREATE TABLE t (\n    " + ",\n    ".join(want) + "\n) ENGINE=InnoDB;")
 
 
+# Where a name is emitted: a statement per position, `{w}` the word. The statements only need to parse (error
+# 1064 is a syntax error), so the objects they name need not exist.
+MYSQL_NAME_POSITIONS: Dict[str, str] = {
+    "column definition": "CREATE TABLE pt_probe (id INT, {w} INT)",
+    "select list, where, group by": "SELECT {w}, s.{w} FROM (SELECT 1 AS {w}) AS s WHERE {w} = 1 GROUP BY {w}, s.{w}",
+    "table name": "CREATE TABLE {w} (id INT)",
+    "view name": "CREATE VIEW {w} AS SELECT 1 AS a",
+    "derived table alias": "SELECT {w}.id FROM (SELECT 1 AS id) AS {w}",
+    "table alias": "SELECT 1 FROM pt_probe AS {w}",
+    "qualified column": "SELECT {w}.{w} FROM (SELECT 1 AS {w}) AS {w}",
+    "update": "UPDATE pt_probe SET {w} = {w} + 1 WHERE {w} IS NOT NULL",
+    "insert": "INSERT INTO pt_probe ({w}, id) VALUES (1, 2)",
+    "index": "CREATE INDEX {w} ON pt_probe ({w})",
+    "expression arguments": "SELECT MAX({w}), COUNT({w}), {w} + 1 FROM (SELECT 1 AS {w}) AS s",
+    "output alias": "SELECT COUNT(*) AS {w} FROM (SELECT 1) AS s",
+}
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "bare_unsafe_words.json"
+_FAMILY_DIALECT = {"mysql": Dialect.MYSQL, "mariadb": Dialect.MYSQL, "postgres": Dialect.POSTGRES, "sqlite": Dialect.SQLITE}
+
+
+def measured_bare_unsafe_words() -> Dict[str, Dict[str, Any]]:
+    """``product:release`` (major.minor; PostgreSQL: major) -> the exact server version measured and the words that server rejected as a bare
+    name in some position (`MYSQL_NAME_POSITIONS`, `PG_NAME_POSITIONS`, `SQLITE_NAME_POSITIONS`)."""
+    return json.loads(FIXTURE.read_text())["engines"]
+
+
+def _measured_for(product: str, version: str) -> Optional[List[str]]:
+    release = version.split(".")[0] if product == "postgres" else ".".join(version.split(".")[:2])
+    entry = measured_bare_unsafe_words().get(f"{product}:{release}")
+    return entry["words"] if entry else None
+
+
+class MeasuredBareUnsafeWords(unittest.TestCase):
+    """What real servers rejected, recorded in ``fixtures/bare_unsafe_words.json`` by the native tests'
+    own probes: every such word is quoted by matview, in whatever spelling it is given. Independent of
+    `reserved_words.py`: the facts come from the servers, the list is only checked against them."""
+
+    def test_every_word_a_server_rejected_is_quoted_in_every_spelling(self) -> None:
+        for key, entry in measured_bare_unsafe_words().items():
+            dialect = _FAMILY_DIALECT[key.split(":")[0]]
+            for word in entry["words"]:
+                for spelling in {word, word.upper(), word.capitalize()}:
+                    with self.subTest(server=key, word=spelling):
+                        self.assertNotEqual(quote_sql_identifier(spelling, dialect), spelling)
+
+    def test_the_fixture_records_each_engine_that_was_measured(self) -> None:
+        self.assertEqual(
+            sorted(measured_bare_unsafe_words()),
+            sorted(
+                ["mariadb:10.11", "mariadb:11.4", "mariadb:11.8", "mariadb:12.3", "mariadb:13.1", "mysql:8.4", "mysql:9.7",
+                 "mysql:26.10", "postgres:15", "postgres:18", "postgres:19", "sqlite:3.46"]
+            ),
+        )
+        for key, entry in measured_bare_unsafe_words().items():
+            self.assertEqual(entry["words"], sorted(set(entry["words"])), key)
+            self.assertGreater(len(entry["words"]), 50, key)
+
+
 def _native_names(dsn: str) -> List[str]:
     """The generated list plus every word the MySQL/MariaDB server itself lists."""
     import pymysql
@@ -323,22 +385,132 @@ class MysqlServerMixin:
         cur.execute("DROP TABLE IF EXISTS kw_t")
 
 
+def sqlite_library_keywords() -> List[str]:
+    """Every keyword SQLite itself knows (``sqlite3_keyword_name``), when the linked library can be asked;
+    empty otherwise (the sqlglot words are still measured)."""
+    import ctypes
+    import ctypes.util
+
+    for name in (ctypes.util.find_library("sqlite3"), "libsqlite3.so.0", None):
+        try:
+            lib = ctypes.CDLL(name)
+            count = lib.sqlite3_keyword_count()
+        except (OSError, AttributeError):
+            continue
+        out: List[str] = []
+        text, length = ctypes.c_char_p(), ctypes.c_int()
+        lib.sqlite3_keyword_name.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int)]
+        for index in range(count):
+            lib.sqlite3_keyword_name(index, ctypes.byref(text), ctypes.byref(length))
+            out.append((text.value or b"")[: length.value].decode().lower())
+        return out
+    return []
+
+
+SQLITE_NAME_POSITIONS: Dict[str, Tuple[str, ...]] = {
+    "column": (
+        "CREATE TABLE pt ({w} INT)",
+        "INSERT INTO pt ({w}) VALUES (1)",
+        "SELECT {w}, pt.{w} FROM pt WHERE {w} = 1 GROUP BY {w}",
+        "UPDATE pt SET {w} = {w} + 1",
+        "CREATE INDEX pt_i ON pt ({w})",
+    ),
+    "table alias": ("CREATE TABLE pt (a INT)", "SELECT {w}.a FROM pt AS {w} WHERE {w}.a = 1"),
+    "table name": ("CREATE TABLE {w} (a INT)", "INSERT INTO {w} VALUES (1)", "SELECT a FROM {w}"),
+    "index name": ("CREATE TABLE pt (a INT)", "CREATE INDEX {w} ON pt (a)"),
+    "view name": ("CREATE TABLE pt (a INT)", "CREATE VIEW {w} AS SELECT a FROM pt"),
+}
+
+
 class NativeSqlite(unittest.TestCase):
     def test_every_word_sqlite_rejects_as_a_bare_name_is_quoted(self) -> None:
-        conn = sqlite3.connect(":memory:")
-        unquoted = []
-        for word in sorted({*KEYWORDS, *KNOWN_BAD}):
-            try:
-                conn.execute(f"CREATE TABLE pt ({word} INT)")
-                conn.execute(f"INSERT INTO pt ({word}) VALUES (1)")
-                conn.execute(f"SELECT {word}, pt.{word} FROM pt WHERE {word} = 1 GROUP BY {word}")
-                conn.execute(f"UPDATE pt SET {word} = {word} + 1")
-            except sqlite3.Error:
-                if quote_sql_identifier(word, Dialect.SQLITE) == word:
-                    unquoted.append(word)
-            finally:
-                conn.execute("DROP TABLE IF EXISTS pt")
-        self.assertEqual(unquoted, [], "SQLite rejects these as bare column names but matview emits them bare")
+        """Measured on the SQLite under test, in every position a name is emitted in, for every word sqlglot
+        knows and every word the library itself lists; every word the fixture recorded for this version still
+        is rejected."""
+        rejected: Dict[str, str] = {}
+        for word in sorted({*KEYWORDS, *KNOWN_BAD, *sqlite_library_keywords()}):
+            for position, statements in SQLITE_NAME_POSITIONS.items():
+                conn = sqlite3.connect(":memory:")
+                try:
+                    for stmt in statements:
+                        conn.execute(stmt.format(w=word))
+                except sqlite3.Error as exc:
+                    if "syntax error" in str(exc):
+                        rejected[word] = position
+                finally:
+                    conn.close()
+                if word in rejected:
+                    break
+        self.assertGreater(len(rejected), 40)
+        self.assertEqual(
+            {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.SQLITE) == w}, {},
+            "SQLite rejects these as bare names but matview emits them bare",
+        )
+        recorded = _measured_for("sqlite", sqlite3.sqlite_version)
+        if recorded is not None:
+            self.assertEqual(sorted(set(recorded) - set(rejected)), [], f"{sqlite3.sqlite_version}: recorded words accepted")
+
+
+
+PG_NAME_POSITIONS: Dict[str, Tuple[str, ...]] = {
+    "column": (
+        "CREATE TEMP TABLE pt_probe (id int, {w} int)",
+        "SELECT {w}, s.{w} FROM (SELECT 1 AS {w}) AS s WHERE {w} = 1 GROUP BY {w}, s.{w}",
+        "UPDATE pt_probe SET {w} = {w} + 1 WHERE {w} IS NOT NULL",
+        "INSERT INTO pt_probe ({w}, id) VALUES (1, 2)",
+        "CREATE INDEX {w}_i ON pt_probe ({w})",
+        "SELECT MAX({w}), COUNT({w}), {w} + 1 FROM (SELECT 1 AS {w}) AS s",
+        "SELECT COUNT(*) AS {w} FROM (SELECT 1) AS s",
+    ),
+    "table alias": ("SELECT {w}.id FROM (SELECT 1 AS id) AS {w}", "SELECT 1 FROM pt_probe AS {w}"),
+    "table name": ("CREATE TEMP TABLE {w} (id int)",),
+    "view name": ("CREATE TEMP VIEW {w} AS SELECT 1 AS a",),
+    "index name": ("CREATE INDEX {w} ON pt_probe (id)",),
+}
+
+
+@unittest.skipUnless(os.environ.get("POSTGRES_DSN"), "POSTGRES_DSN not set (native PostgreSQL only)")
+class NativePostgres(unittest.TestCase):
+    def test_every_word_the_server_rejects_as_a_bare_name_is_quoted(self) -> None:
+        """Measured on the server under test, for every word it lists (``pg_get_keywords()``)
+        and the known-bad ones: SQLSTATE 42601 is a syntax error (other errors are about objects that need not exist)."""
+        import psycopg2
+
+        conn = psycopg2.connect(os.environ["POSTGRES_DSN"])
+        conn.autocommit = True
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT word FROM pg_get_keywords()")
+            listed = {str(r[0]).lower() for r in cur.fetchall()}
+            self.assertGreater(len(listed), 300, "the server lists its keywords")
+            rejected: Dict[str, str] = {}
+            for word in sorted({*listed, *KNOWN_BAD} - {"id"}):
+                if not _WORD.fullmatch(word) or word != word.lower():
+                    continue
+                for position, statements in PG_NAME_POSITIONS.items():
+                    cur.execute("DISCARD TEMP")
+                    cur.execute("CREATE TEMP TABLE pt_probe (id int, v int)")
+                    for stmt in statements:
+                        try:
+                            cur.execute(stmt.format(w=word))
+                        except psycopg2.Error as exc:
+                            if exc.pgcode == "42601":
+                                rejected[word] = position
+                                break
+                    if word in rejected:
+                        break
+            cur.execute("SHOW server_version")
+            version = str(cur.fetchone()[0])
+        finally:
+            conn.close()
+        self.assertGreater(len(rejected), 50, "the probe found the server's reserved words")
+        self.assertEqual(
+            {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.POSTGRES) == w}, {},
+            "the server rejects these as bare names but matview emits them bare",
+        )
+        recorded = _measured_for("postgres", version.split()[0])
+        if recorded is not None:
+            self.assertEqual(sorted(set(recorded) - set(rejected)), [], f"{version}: recorded words the server accepts")
 
 
 @unittest.skipUnless(mysql_dsn(), "MYSQL_DSN not set (native MySQL/MariaDB only)")
@@ -346,26 +518,35 @@ class NativeMysql(MysqlServerMixin, unittest.TestCase):
     """MySQL/MariaDB: the materialized view equals the live view for every keyword-named column."""
 
     def test_every_word_the_server_rejects_as_a_bare_name_is_quoted(self) -> None:
-        """Measured on the server under test: PREPARE parses without executing, error 1064 is a syntax error."""
+        """Measured on the server under test, in every position a name is emitted in: PREPARE parses without
+        executing, error 1064 is a syntax error (other errors are about objects that need not exist). Every
+        word it rejects is quoted by matview, and every word the fixture recorded for this version still is
+        rejected (so that the fixture holds facts)."""
         conn = self._connect()
         cur = conn.cursor()
-        unquoted = []
+        rejected: Dict[str, str] = {}
         try:
+            cur.execute("SELECT VERSION()")
+            version = str(cur.fetchone()[0])
             for word in self.names:
-                for stmt in (
-                    f"CREATE TABLE pt_probe (id INT, {word} INT)",
-                    f"SELECT {word}, s.{word} FROM (SELECT 1 AS {word}) AS s WHERE {word} = 1 GROUP BY {word}, s.{word}",
-                ):
+                for position, stmt in MYSQL_NAME_POSITIONS.items():
                     try:
-                        cur.execute("PREPARE p FROM %s", (stmt,))
+                        cur.execute("PREPARE p FROM %s", (stmt.format(w=word),))
                         cur.execute("DEALLOCATE PREPARE p")
                     except self._pymysql.err.Error as exc:
-                        if exc.args[0] == 1064 and quote_sql_identifier(word, Dialect.MYSQL) == word:
-                            unquoted.append(word)
-                        break
+                        if exc.args[0] == 1064:
+                            rejected[word] = position
+                            break
         finally:
             conn.close()
-        self.assertEqual(unquoted, [], "the server rejects these as bare column names but matview emits them bare")
+        self.assertGreater(len(rejected), 200, "the probe found the server's reserved words")
+        self.assertEqual(
+            {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.MYSQL) == w}, {},
+            "the server rejects these as bare names but matview emits them bare",
+        )
+        recorded = _measured_for("mariadb" if "mariadb" in version.lower() else "mysql", version.split("-")[0])
+        if recorded is not None:
+            self.assertEqual(sorted(set(recorded) - set(rejected)), [], f"{version}: recorded words the server accepts")
 
     def _check_timestamp_columns(self, chunk: Sequence[str], tag: str) -> None:
         """NULL stays NULL in a nullable TIMESTAMP(3)/DATETIME(3) column named by every word of `chunk`."""

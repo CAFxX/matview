@@ -804,6 +804,7 @@ jobs:
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \
             --task "pytest -v -rxXs test_generated_code_environment.py" \
+            --task "python3 test_keyword_column_names.py NativePostgres" \
             --task "python3 test_query_ast_materialization.py" \
             --task "python3 test_native_function_classification.py" \
             --task "python3 test_pg_select_list_srf.py" \
@@ -1015,7 +1016,7 @@ jobs:
             --task "python3 test_engine_dependencies.py" \
             --task "python3 test_group_key_collation.py" \
             --task "python3 test_keyword_column_names.py NativeMysql" \
-            --task "python3 test_keyword_group_keys.py NativeMysqlGroupKeys" \
+            --task "python3 test_keyword_group_keys.py NativeMysqlGroupKeys NativeMysqlQualifiedGroupKeys" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \
@@ -1230,7 +1231,7 @@ jobs:
             --task "python3 test_engine_dependencies.py" \
             --task "python3 test_group_key_collation.py" \
             --task "python3 test_keyword_column_names.py NativeMysql" \
-            --task "python3 test_keyword_group_keys.py NativeMysqlGroupKeys" \
+            --task "python3 test_keyword_group_keys.py NativeMysqlGroupKeys NativeMysqlQualifiedGroupKeys" \
             --task "pytest -v -rxXs test_bound_sql.py" \
             --task "pytest -v -rxXs test_native_dml_interactions.py" \
             --task "pytest -v -rxXs test_m4_census.py" \

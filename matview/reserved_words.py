@@ -12,7 +12,7 @@ candidate words are the union of the sqlglot keywords of the three dialects, eac
 ``test_keyword_column_names.py`` re-measures them on whatever server it runs on and fails when a word is missing
 here, so a server that adds a keyword is caught by CI, not by a user.
 
-MySQL/MariaDB: 10.11.19, 11.4.13, 11.8.9, 12.3.3, 8.4.13, 9.7.4 (MariaDB also lists its own keywords in information_schema.KEYWORDS). PostgreSQL: 15.20, 18.7, 19.0. SQLite: 3.46.1.
+MySQL/MariaDB: 10.11.19, 11.4.13, 11.8.9, 12.3.3, 13.1.2, 8.4.13, 9.7.4, 26.10.0 (MariaDB also lists its own keywords in information_schema.KEYWORDS). PostgreSQL: 15.20, 18.7, 19.0. SQLite: 3.46.1.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ _MYSQL = frozenset({
     "convert", "create", "cross", "cube", "cume_dist", "current_date", "current_path", "current_role",
     "current_time", "current_timestamp", "current_user", "cursor", "database", "databases", "day_hour",
     "day_microsecond", "day_minute", "day_second", "dec", "decimal", "declare", "default", "delayed",
-    "delete", "delete_domain_id", "dense_rank", "desc", "describe", "deterministic", "distinct",
+    "delete", "delete_domain_id", "dense_rank", "deny", "desc", "describe", "deterministic", "distinct",
     "distinctrow", "div", "do_domain_ids", "double", "drop", "dual", "each", "else", "elseif", "empty",
     "enclosed", "escaped", "except", "exists", "exit", "explain", "external", "false", "fetch", "first_value",
     "float", "float4", "float8", "for", "force", "foreign", "from", "fulltext", "function", "generated",
@@ -47,7 +47,7 @@ _MYSQL = frozenset({
     "option", "optionally", "or", "order", "out", "outer", "outfile", "over", "page_checksum",
     "parse_vcol_expr", "partition", "percent_rank", "portion", "precision", "primary", "procedure", "purge",
     "qualify", "range", "rank", "read", "read_write", "reads", "real", "recursive", "ref_system_id",
-    "references", "regexp", "release", "rename", "repeat", "replace", "require", "resignal", "restrict",
+    "ref", "references", "regexp", "release", "rename", "repeat", "replace", "require", "resignal", "restrict",
     "return", "returning", "revoke", "right", "rlike", "row", "row_number", "rows", "schema", "schemas",
     "second_microsecond", "select", "sensitive", "separator", "set", "show", "signal", "smallint", "spatial",
     "specific", "sql", "sql_after_gtids", "sql_before_gtids", "sql_big_result", "sql_buffer_result",
@@ -78,7 +78,7 @@ _SQLITE = frozenset({
     "add", "all", "alter", "and", "as", "autoincrement", "between", "case", "cast", "check", "collate",
     "commit", "constraint", "create", "default", "deferrable", "delete", "distinct", "drop", "else", "escape",
     "except", "exists", "foreign", "from", "group", "having", "in", "index", "insert", "intersect", "into",
-    "is", "isnull", "join", "limit", "not", "nothing", "notnull", "null", "on", "or", "order", "primary",
+    "is", "isnull", "join", "limit", "not", "nothing", "notnull", "null", "on", "or", "order", "primary", "raise",
     "references", "returning", "select", "set", "table", "then", "to", "transaction", "union", "unique",
     "update", "using", "values", "when", "where",
 })
