@@ -4750,8 +4750,8 @@ MUTANTS = (
     Mutant(
         name="pg-binder-canonicalize-skips-overlong-idents",
         source_path="matview/binding/_postgres.py",
-        original="            if not candidates:\n                if in_tx:",
-        replacement="            if True:\n                if in_tx:",
+        original="    if not candidates:\n        return sql",
+        replacement="    if True:\n        return sql",
         target_test="test_generated_code_environment.TestPgOverlongIdentifierTruncation.test_offline_pg_canonicalize_honors_server_max_length_and_truncation",
     ),
     Mutant(
