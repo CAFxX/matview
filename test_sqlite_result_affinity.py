@@ -691,6 +691,25 @@ class ResultColumnTests(unittest.TestCase):
                 self.assertIn("unary plus", message)
                 self.assertEqual(self.leftovers(select, schema), [], "a refused registration must leave nothing behind")
 
+    def test_a_negative_zero_literal_is_not_a_value_a_real_column_keeps(self) -> None:
+        """A REAL column stores -0.0 as the integer 0 and reads +0.0 back (measured on 3.46 and 3.54): an arm that is
+        the literal ``-0.0`` (written in any way) cannot be an arm of a stored REAL column, where an arm 0.0 or any other
+        real can. The refusal has the remedy of the other arms a column would change."""
+        for zero in ("-0.0", "-0e0", "-0.", "-.0", "-0.0e5", "- 0.0"):
+            select = f"SELECT id, gr AS c FROM t UNION ALL SELECT id, {zero} FROM t"
+            with self.subTest(select=select):
+                message = self.refusal(select)
+                self.assertIn("values that its table column would change", message)
+                self.assertIn("unary plus", message)
+        for select in (
+            "SELECT id, +gr AS c FROM t UNION ALL SELECT id, -0.0 FROM t",  # the remedy
+            "SELECT id, gr AS c FROM t UNION ALL SELECT id, 0.0 FROM t",
+            "SELECT id, gr AS c FROM t UNION ALL SELECT id, -2.5 FROM t",
+            "SELECT id, gi AS c FROM t UNION ALL SELECT id, -0 FROM t",  # the integer 0 has no sign
+        ):
+            with self.subTest(select=select):
+                self.check(select)
+
     def test_the_remedy_of_a_refused_compound_registers_and_is_equal_to_the_live_view(self) -> None:
         for select in (
             "SELECT +gi AS a FROM t UNION ALL SELECT +gr FROM t",

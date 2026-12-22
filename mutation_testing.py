@@ -5319,6 +5319,20 @@ MUTANTS = (
         target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
     ),
     Mutant(
+        name='sqlite-result-a-negative-real-zero-literal-is-a-real-leaf',
+        source_path='matview/sqlite_affinity.py',
+        original=' and not number.is_string and not _is_real_zero(number):',
+        replacement=' and not number.is_string:',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_negative_zero_literal_is_not_a_value_a_real_column_keeps',
+    ),
+    Mutant(
+        name='sqlite-result-the-integer-zero-is-a-real-zero',
+        source_path='matview/sqlite_affinity.py',
+        original='    return not number.name.isdigit() and float(number.name) == 0.0',
+        replacement='    return float(number.name) == 0.0',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_negative_zero_literal_is_not_a_value_a_real_column_keeps',
+    ),
+    Mutant(
         name='sqlite-result-columns-keep-the-store-declaration',
         source_path='matview/dialects/sqlite.py',
         original='elif how == Stored.DECLARED and current != affinity:',

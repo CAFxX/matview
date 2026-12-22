@@ -56,6 +56,11 @@ def sqlite_result_affinity(declared: str) -> str:
     return _sqlite_type_affinity(declared) if declared.strip() else "NONE"
 
 
+def _is_real_zero(number: sqlglot_exp.Literal) -> bool:
+    """Whether the numeric literal ``number`` is a real that is zero (``0.0``, ``.0``, ``0e5``; not the integer 0)."""
+    return not number.name.isdigit() and float(number.name) == 0.0
+
+
 @dataclass(frozen=True)
 class Leaf:
     """Where the values of a view column come from, in one arm of a compound select: ``BASE`` a column of a base table
@@ -261,8 +266,9 @@ class _Tracer:
         if isinstance(node, sqlglot_exp.Neg):
             # a negative literal is a literal; the negation of anything else is an expression
             number = node.this
-            if isinstance(number, sqlglot_exp.Literal) and not number.is_string:
+            if isinstance(number, sqlglot_exp.Literal) and not number.is_string and not _is_real_zero(number):
                 return [Leaf("INT" if number.name.isdigit() else "REAL")]
+            # (negative zero is not a literal a REAL column keeps: it stores -0.0 as the integer 0, which reads +0.0)
             return [Leaf("EXPR")]
         if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
             target = node.args.get("to")
