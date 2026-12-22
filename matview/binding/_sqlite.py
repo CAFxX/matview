@@ -509,8 +509,9 @@ def _declared_types(conn: Any, view: str) -> List[Tuple[str, str]]:
     affinity of its target) and is the last arm's for a compound select (whose column has the first arm's, which a
     comparison uses). An empty table created from the view (``CREATE TABLE ... AS SELECT``) declares each column
     with the affinity SQLite derives for it (``TEXT``, ``INT``, ``REAL``, ``NUM``; nothing for BLOB and none), the
-    same one a comparison uses, in every version. That is what is used when it names one; otherwise the type of
-    ``table_xinfo`` stands where it is ``BLOB`` (3.44 on tells a BLOB column from an expression, which CTAS cannot)."""
+    same one a comparison uses, in every version. The type ``table_xinfo`` reports stands where its affinity is that one
+    (so the engine's own spelling, ``VARCHAR(20)``, is kept), the derived one where it is not, and the reported one where
+    it is ``BLOB`` and none was derived (3.44 on tells a BLOB column from an expression, which CTAS cannot)."""
     columns = [(str(r[1]), str(r[2] or "")) for r in _rows(conn, f"PRAGMA temp.table_xinfo({_quote(view)})")]
     copy = view + "_columns"
     conn.execute(f"CREATE TEMP TABLE {_quote(copy)} AS SELECT * FROM temp.{_quote(view)} LIMIT 0")
@@ -521,7 +522,7 @@ def _declared_types(conn: Any, view: str) -> List[Tuple[str, str]]:
     if len(by_position) != len(columns):
         return columns
     return [
-        (name, derived or (reported if _sqlite_type_affinity(reported) == "BLOB" else ""))
+        (name, reported if reported and _sqlite_type_affinity(reported) == _sqlite_type_affinity(derived) else (derived or (reported if _sqlite_type_affinity(reported) == "BLOB" else "")))
         for (name, reported), derived in zip(columns, by_position)
     ]
 
