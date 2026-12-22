@@ -6521,63 +6521,19 @@ class DialectBaseMixin(MixinHost):
             return "BIGINT UNSIGNED"
         return arg_type
 
-    def _reads_recursive_cte(self, arg_expr: Optional[str]) -> bool:
-        """Whether a bare column argument is read from a recursive CTE.
-
-        MySQL 8.4/9.7 keep the column type for MIN/MAX over a recursive CTE's
-        column (TINYINT stays TINYINT), while a non-recursive CTE or derived
-        table sends BIGINT, even under the RECURSIVE keyword (measured
-        natively). The source is the column's qualifier, or the single FROM
-        source of the outer query when unqualified; a CTE is recursive when its
-        body references its own name.
-        """
-        if not arg_expr:
-            return False
-        try:
-            col_node = parse_sql_ast(arg_expr, dialect=self.dialect)
-        except sqlglot.errors.SqlglotError:
-            return False
-        if not isinstance(col_node, sqlglot_exp.Column) or not col_node.name or col_node.db:
-            return False
-        qual = col_node.table.lower() if col_node.table else ""
-        try:
-            q = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-        except sqlglot.errors.SqlglotError:
-            return False
-        with_ = q.args.get("with") or q.args.get("with_")
-        if not isinstance(with_, sqlglot_exp.With) or not with_.args.get("recursive"):
-            return False
-        recursive = {
-            cte.alias_or_name.lower()
-            for cte in with_.expressions
-            if any(t.name.lower() == cte.alias_or_name.lower() for t in cte.this.find_all(sqlglot_exp.Table))
-        }
-        if not recursive:
-            return False
-        sources = {}
-        from_ = q.args.get("from") or q.args.get("from_")
-        tables = [from_.this] if from_ is not None else []
-        tables += [j.this for j in q.args.get("joins") or []]
-        for t in tables:
-            if isinstance(t, sqlglot_exp.Table):
-                sources[(t.alias_or_name or t.name).lower()] = t.name.lower()
-        if qual:
-            src = sources.get(qual)
-        elif len(sources) == 1:
-            src = next(iter(sources.values()))
-        else:
-            return False
-        return src in recursive
-
     def _reads_setop_cte_or_derived(self, arg_expr: Optional[str]) -> bool:
         """Whether a bare column argument is read from a set-operation CTE or
         derived table (`UNION [ALL]` / `INTERSECT` / `EXCEPT`).
 
-        Like recursive CTEs, MySQL 8.4/9.7 materialize set-operation CTEs and
-        derived tables into a temporary table holding the widened common column
-        type, so `MIN`/`MAX` over an integer column keeps that type (e.g. `INT`
-        stays `INT`, `SMALLINT + INT` stays `INT`) rather than widening to
-        `BIGINT` as single-SELECT non-recursive CTEs/derived tables do.
+        MySQL 8.4/9.7 materialize set-operation CTEs and derived tables into a
+        temporary table holding the widened common column type, so `MIN`/`MAX`
+        over an integer column keeps that type (e.g. `INT` stays `INT`,
+        `SMALLINT + INT` stays `INT`) rather than widening to `BIGINT` as
+        single-SELECT non-recursive CTEs/derived tables do. A recursive CTE is
+        one of them: its body is necessarily `anchor UNION [ALL] recursive`
+        (MySQL refuses one without the set operation), and `WITH RECURSIVE` over
+        a body that does not refer to itself is an ordinary CTE (measured
+        natively: BIGINT).
         """
         if not arg_expr:
             return False
@@ -7234,10 +7190,7 @@ class DialectBaseMixin(MixinHost):
         """
         if (self.raw_view.has_cte or self.raw_view.has_subquery_in_from) and not (
             self.dialect == Dialect.MYSQL
-            and (
-                self._reads_recursive_cte(arg_expr)
-                or self._reads_setop_cte_or_derived(arg_expr)
-            )
+            and self._reads_setop_cte_or_derived(arg_expr)
         ):
             arg_type = self._mysql_derived_minmax_type(arg_type)
         if self.dialect != Dialect.POSTGRES:
