@@ -495,7 +495,9 @@ run it with writes to the source tables stopped. Remaining known exclusions:
   rename/bound change on PostgreSQL, or `DROP`/`TRUNCATE`/`EXCHANGE` of a
   partition and data-preserving rebuilds such as
   `ADD`/`REORGANIZE`/`REBUILD`/`OPTIMIZE PARTITION`, `OPTIMIZE TABLE`,
-  `ALTER ... ENGINE=InnoDB`, or `REMOVE PARTITIONING` on MySQL/MariaDB; on
+  `ALTER ... ENGINE=InnoDB`, or `REMOVE PARTITIONING` on MySQL/MariaDB (note:
+  `REMOVE PARTITIONING` on a keyless MariaDB source changes the view signature
+  and reports `drifted`, requiring `drop_view()` then `register_view()`); on
   MySQL/MariaDB, `TRUNCATE`/`EXCHANGE PARTITION` identity tracking requires
   global `PROCESS` privilege to read `information_schema.INNODB_TABLES`—if
   `PROCESS` is granted after registration, run an authorized `repair_view()`

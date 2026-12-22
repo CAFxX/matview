@@ -4630,7 +4630,12 @@ class MaterializedViewManager:
                             out[name] = "partitions_changed"
                             break
                         rec_innodb = rec_info.get("innodb")
-                        if rec_innodb is not None and live_info["innodb"] != rec_innodb:
+                        live_innodb = live_info["innodb"]
+                        if (
+                            rec_innodb is not None
+                            and live_innodb is not None
+                            and live_innodb != rec_innodb
+                        ):
                             out[name] = "partitions_changed"
                             break
             return out

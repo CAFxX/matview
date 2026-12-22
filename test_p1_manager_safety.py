@@ -2784,7 +2784,11 @@ class TestDriftSwapsAndPartitions(unittest.TestCase):
         view_sql = "CREATE VIEW mv_tp AS SELECT g, SUM(v) AS s FROM tp GROUP BY g;"
         with self.assertRaises(EngineLimitationError) as ctx_def:
             generate_materialized_view(ddl, view_sql, dialect=Dialect.MYSQL)
-        self.assertIn("MYSQL_PARTITIONED_SOURCE_NO_TRIGGER", str(ctx_def.exception))
+        msg = str(ctx_def.exception)
+        self.assertIn("MYSQL_PARTITIONED_SOURCE_NO_TRIGGER", msg)
+        self.assertIn("is partitioned", msg)
+        self.assertIn("bypass AFTER INSERT/UPDATE/DELETE triggers", msg)
+        self.assertIn("manager.repair_view()", msg)
 
         # Accepted under ignore_limitations=True (same WARNING class as MYSQL_NO_TRUNCATE_TRIGGER)
         # and when explicitly named in accept_limitations (with EngineLimitationWarning).
