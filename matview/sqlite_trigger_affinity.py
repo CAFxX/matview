@@ -34,6 +34,7 @@ from .engines import Dialect
 from .sql_frontend import _matview_generate, _sqlglot_dialect, _sqlite_type_affinity, parse_sql_ast
 
 _NUMERIC = frozenset({"INTEGER", "REAL", "NUMERIC"})
+_KNOWN = _NUMERIC | {"NONE", "BLOB", "TEXT"}
 _COMPARISONS = (
     sqlglot_exp.EQ, sqlglot_exp.NEQ, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.LT, sqlglot_exp.LTE,
     sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ,
@@ -162,9 +163,62 @@ class _Rewriter:
                 return self._text(left), self._bare(right)
         return None
 
+    def _replace(self, operand: sqlglot_exp.Expr, carried: sqlglot_exp.Expr) -> None:
+        """Replace ``operand`` (a carried column, possibly in parentheses) by what ``_as_original`` makes of it."""
+        replacement = self._as_original(carried)
+        if replacement is not carried:
+            operand.replace(replacement)
+            self.changed = True
+
+    def _as_original(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        """``node``, a carried column, read so that the engine compares it with an operand of an affinity it does not know
+        as the original does: as it is when it has its original affinity, without one when the original has none."""
+        original, actual = self._affinities(node)
+        if original == actual:
+            return node
+        if original == "NONE":
+            return self._bare(node)
+        raise AffinityUnresolved(node.sql(dialect="sqlite"))
+
+    @staticmethod
+    def _applied(left: str, right: str) -> str:
+        """The affinity SQLite applies to both operands of a comparison of operands with these affinities
+        (``sqlite3CompareAffinity``): NUMERIC when both have one and one is numeric, or when only one has an affinity
+        and it is numeric; TEXT when the only one is TEXT; else NONE (no conversion)."""
+        if left != "NONE" and right != "NONE":
+            return "NUMERIC" if left in _NUMERIC or right in _NUMERIC else "NONE"
+        column = right if left == "NONE" else left
+        if column in _NUMERIC:
+            return "NUMERIC"
+        return "TEXT" if column == "TEXT" else "NONE"
+
+    def _converts_alike(self, left: Tuple[str, str], right: Tuple[str, str]) -> bool:
+        """Whether the engine, reading the operands as they are (``(original, actual)`` affinities), converts each as it
+        would the original's: a conversion to the affinity an operand has already changes nothing (a value of a
+        numeric column is not numeric text, a value of a TEXT column is not a number)."""
+        if not {left[1], right[1]} <= _KNOWN:
+            return False  # an actual affinity that is not known (a stored column's: the declared type of its table)
+        wanted = self._applied(left[0], right[0])
+        actual = self._applied(left[1], right[1])
+        for own, _ in (left, right):
+            held = "NUMERIC" if own in _NUMERIC else own
+            effect = [None if kind == held or kind == "NONE" else kind for kind in (wanted, actual)]
+            if effect[0] != effect[1]:
+                return False
+        return True
+
     # -- the nodes ---------------------------------------------------------------------------------
 
     def rewrite(self, node: sqlglot_exp.Expr) -> None:
+        select = node.find_ancestor(sqlglot_exp.Select)
+        if select is not None and select.parent is not None:
+            # inside a subquery the columns of its own tables have affinities that this does not resolve: the engine
+            # is left to compare the carried column with them, with the affinity the original has (a carried column
+            # of another affinity than its original is read without one, which is the original's only where it has none)
+            for column in list(node.find_all(sqlglot_exp.Column)):
+                if self.carried(column) is not None and not isinstance(column.parent, (sqlglot_exp.Paren, sqlglot_exp.Pos)):
+                    self._replace(column, column)
+            return
         if isinstance(node, sqlglot_exp.In):
             self._in(node)
         elif isinstance(node, sqlglot_exp.Between):
@@ -186,7 +240,17 @@ class _Rewriter:
                 raise AffinityUnresolved(operand.sql(dialect="sqlite"))  # a row value compares by element
         if not self._involves_row(left, right):
             return
-        if all(original == actual for original, actual in (self._affinities(left), self._affinities(right))):
+        try:
+            pairs = (self._affinities(left), self._affinities(right))
+        except AffinityUnresolved:
+            # an operand of an affinity only the engine knows (a subquery, a column of another table): the engine
+            # is left to convert, and the carried operand must be read as the original is
+            for side in ("this", "expression"):
+                operand = node.args[side]
+                if self._is_carried(operand):
+                    self._replace(operand, operand)
+            return
+        if self._converts_alike(*pairs):
             return  # the engine's own conversions are the original's
         pair = self._converted(left, right, self.affinity(left), self.affinity(right))
         if pair is None and self._affinity_free(left, right):
@@ -206,8 +270,9 @@ class _Rewriter:
         if node.args.get("query") is not None or not values:
             # the engine compares by the affinity of the operand and the subquery's column: only an operand that has
             # its original affinity already is compared as the original is
-            original, actual = self._affinities(node.this)
-            if self._involves_row(node.this) and original != actual:
+            if self._is_carried(node.this):
+                self._replace(node.this, node.this)
+            elif self._involves_row(node.this):
                 raise AffinityUnresolved(node.sql(dialect="sqlite"))
             return
         left = node.this

@@ -162,11 +162,13 @@ class SQLiteDialectMixin(MixinHost):
         outputs = self._sqlite_result_columns_by_name()
         hidden_keys = {self._group_col_alias(g).lower(): g for g in self._effective_group_by_exprs}
 
-        def key_affinity(group_expr: str) -> str:
+        def key_affinities(group_expr: str) -> Tuple[str, str]:
             c_def = self._lookup_col_def(group_expr)
-            return _sqlite_type_affinity(c_def.data_type) if c_def is not None else original_affinity(group_expr)
+            return (_sqlite_type_affinity(c_def.data_type) if c_def is not None else original_affinity(group_expr)), "STORED"
 
         def carried(column: sqlglot_exp.Column) -> Optional[Tuple[str, str]]:
+            if column.table:  # the store's columns are named bare in the filter: this is a column of a subquery's table
+                return None
             name = column.name.lower()
             output = outputs.get(name)
             if output is not None:
@@ -174,8 +176,9 @@ class SQLiteDialectMixin(MixinHost):
                 if how in (Stored.DECLARED, Stored.RAW):
                     return klass, klass
                 return (klass, "NONE") if how == Stored.CAST else ("NONE", "STORED")
-            # a group key that is not an output (an aggregate's own column: its original has no affinity)
-            return (key_affinity(hidden_keys[name]) if name in hidden_keys else "NONE"), "STORED"
+            # a group key the view does not output, or any column offline; else an aggregate's own column, whose
+            # original has no affinity
+            return key_affinities(hidden_keys[name]) if name in hidden_keys else ("NONE", "STORED")
 
         return self._exact_comparisons_or_refusal(filter_sql, carried, "a stored column")
 

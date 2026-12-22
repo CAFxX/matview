@@ -90,6 +90,7 @@ REGRESSION_TESTS = \
 	test_mysql_refusal_rules.py \
 	test_sqlite_table_shapes.py \
 	test_sqlite_result_affinity.py \
+	test_sqlite_trigger_affinity.py \
 	test_sqlite_name_resolution.py \
 	test_sqlite_implicit_rowid.py \
 	test_sqlite_schema_lifecycle.py \
