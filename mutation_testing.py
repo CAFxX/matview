@@ -50,6 +50,7 @@ COPIED_FILES: Tuple[str, ...] = (
     "test_native_statistical_aggregates.py",
     "test_comparison_class.py",
     "test_avg_concurrent_maintenance.py",
+    "test_keyword_column_names.py",
     "test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
     "mixed_case_sweep.py",
@@ -1436,6 +1437,13 @@ MUTANTS = (
             "test_keyword_column_names.KeywordNamedColumnDDL."
             "test_words_a_server_cannot_read_bare_are_quoted_in_the_generated_ddl"
         ),
+    ),
+    Mutant(
+        name="bare-word-keyword-value-becomes-a-column",
+        source_path="matview/sql_frontend.py",
+        original="isinstance(projections[0], (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func))",
+        replacement="False",
+        target_test="test_keyword_group_keys.BareWordTests.test_keyword_values_and_niladic_functions_are_not_columns",
     ),
     Mutant(
         name="pg-row-pseudotype-output-not-refused",
@@ -3500,8 +3508,8 @@ MUTANTS = (
     Mutant(
         name="parse-sql-ast-bare-word-read-as-command",
         source_path="matview/sql_frontend.py",
-        original="            if sql.strip().isidentifier():\n",
-        replacement="            if False:\n",
+        original="    if not allow_command and sql.strip().isidentifier():\n        return _parse_bare_word(sql.strip(), sg_d)\n",
+        replacement="",
         target_test="test_sqlite_name_resolution.KeywordColumnTests.test_unquoted_fetch_is_a_column_name",
     ),
     Mutant(

@@ -497,6 +497,25 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
+def _parse_bare_word(word: str, sg_dialect: str) -> sqlglot_exp.Expr:
+    """A fragment that is one bare word, read in expression position and never as a statement.
+
+    As a statement a keyword-like word is not what it means in an expression: ``start`` is ``START TRANSACTION``,
+    ``cache`` is ``CACHE TABLE``, ``execute`` and ``fetch`` are commands. The keyword values and niladic functions
+    the dialect defines (``NULL``, ``TRUE``, ``CURRENT_DATE``) parse as themselves; every other word is a column
+    reference, including the words the dialect's parser refuses in expression position (``charset``, ``force``).
+    """
+    try:
+        statements = sqlglot.parse(f"SELECT {word}", read=sg_dialect)
+    except sqlglot.errors.SqlglotError:
+        return sqlglot_exp.column(word)
+    if len(statements) == 1 and isinstance(statements[0], sqlglot_exp.Select):
+        projections = statements[0].expressions
+        if len(projections) == 1 and isinstance(projections[0], (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func)):
+            return projections[0]
+    return sqlglot_exp.column(word)
+
+
 def parse_sql_ast(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -504,6 +523,9 @@ def parse_sql_ast(
     allow_command: bool = False,
 ) -> sqlglot_exp.Expr:
     """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST.
+
+    A fragment that is one bare word is read in expression position (`_parse_bare_word`): ``start`` and
+    ``cache`` name columns, they do not begin a statement.
 
     Expression fragments that begin with a statement keyword (for example
     ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
@@ -516,13 +538,11 @@ def parse_sql_ast(
     ``sqlglot.exp.Command`` fallback with ``UnsupportedMaterializedViewError``.
     """
     sg_d = _sqlglot_dialect(dialect)
+    if not allow_command and sql.strip().isidentifier():
+        return _parse_bare_word(sql.strip(), sg_d)
     ast = sqlglot.parse_one(sql, read=sg_d)
     if not allow_command:
         if isinstance(ast, sqlglot_exp.Command):
-            # A fragment that is one bare word is a column reference, even when
-            # the word also starts a statement (SQLite's unreserved ``fetch``).
-            if sql.strip().isidentifier():
-                return sqlglot_exp.column(sql.strip())
             try:
                 wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
             except sqlglot.errors.SqlglotError:
