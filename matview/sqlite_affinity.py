@@ -75,6 +75,9 @@ class Leaf:
     #: SQLite 3.44 the column of a compound has the affinity of its first arm, and the types the engine reports do not
     #: tell a BLOB column from an expression.
     first: bool = False
+    #: One of the sources of a column that ``USING`` or ``NATURAL`` merges behind a RIGHT or FULL JOIN (a COALESCE of
+    #: them): no affinity converts its value, so the pairs of ``_STABLE_BASE`` (found for the arms of a compound) do not apply.
+    merged: bool = False
 
 
 _OTHER = Leaf("OTHER")
@@ -95,6 +98,16 @@ _STABLE_BASE: Dict[str, FrozenSet[str]] = {
     "NUMERIC": frozenset({"INTEGER", "NUMERIC"}),
     "REAL": frozenset({"REAL", "INTEGER", "NUMERIC"}),
     "TEXT": frozenset({"TEXT"}),
+}
+
+
+#: The affinities of a source column whose values a stored column of the key's affinity keeps unchanged, for the column
+#: of a ``USING`` that merges the sources (no pair of ``_STABLE_BASE``: that was found for the arms of a compound, whose
+#: REAL column converts an INTEGER arm). The values of an INTEGER and of a NUMERIC column are alike: numbers that no
+#: numeric affinity converts again, and text that is not a well formed number.
+_MERGED_STABLE: Dict[str, FrozenSet[str]] = {
+    "INTEGER": frozenset({"INTEGER", "NUMERIC"}),
+    "NUMERIC": frozenset({"INTEGER", "NUMERIC"}),
 }
 
 
@@ -308,7 +321,7 @@ class _Tracer:
         # source counts then. Measured against the live view with INTEGER and TEXT columns joined by USING in the four
         # join kinds on 3.46.1 and 3.54.1 (a first-source-only reading diverged for FULL JOIN on 3.54.1).
         if len(candidates) > 1 and any(join.args.get("side") in ("RIGHT", "FULL") for join in arm.args.get("joins") or []):
-            return [leaf for leaves in candidates for leaf in leaves]
+            return [dataclasses.replace(leaf, merged=True) for leaves in candidates for leaf in leaves]
         return list(candidates[0]) if candidates else [_OTHER]
 
 
@@ -346,6 +359,16 @@ def _stored_as(column: int, klass: str, leaves: Sequence[Leaf], reports_blob: bo
             f"expression, and the source of the first arm of the column is not known"
         )
     kinds = {leaf.kind for leaf in leaves}
+    if any(
+        leaf.merged and leaf.kind in ("BASE", "CAST") and leaf.affinity not in _MERGED_STABLE.get(klass, {klass})
+        for leaf in leaves
+    ):
+        # the engine types the merged column as the first source's (SQLite 3.54; as none on 3.46) and converts no value
+        # to it: a table column of that affinity would hold the other source's INTEGER 5 as the REAL 5.0, the view returns 5
+        return None, (
+            f"column {column + 1} merges columns of different affinities (USING or NATURAL behind a RIGHT or FULL JOIN: "
+            f"{_describe(leaves)}) and no affinity converts what it returns"
+        )
     if klass in ("REAL", "NUMERIC") and kinds <= {"CAST", "NULL"} and (reports_blob or len(leaves) == 1):
         return Stored.CAST, ""
     if klass in ("INTEGER", "TEXT") and len(leaves) == 1 and not (leaves[0].kind == "BASE" and leaves[0].affinity != klass):

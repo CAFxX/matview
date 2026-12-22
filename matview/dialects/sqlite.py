@@ -111,7 +111,8 @@ class SQLiteDialectMixin(MixinHost):
                 f"other rows than the same filter on the view. Remedy: read a column of a base table, or "
                 f"CAST(<expression> AS REAL|NUMERIC) as the only thing the column is, or give the arms of a compound "
                 f"select columns of the same affinity (CAST them), or drop the affinity with a unary plus, for "
-                f"example +<expression>."
+                f"example +<expression>, or for a USING or NATURAL column behind a RIGHT or FULL JOIN write the "
+                f"COALESCE of the joined columns (an expression has no affinity) and the join with ON."
             )
         # The i-th select item is the i-th column of the view, whatever the engine calls an unaliased expression; a
         # definition with a ``*`` is keyed by the engine's names, which the expanded columns take.

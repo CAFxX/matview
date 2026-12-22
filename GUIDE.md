@@ -1666,6 +1666,12 @@ Requirements and behaviour:
   without a type: registration then reads the affinity from a table created from
   the view, and tells such a column from an expression by its source (a source it
   cannot trace is refused).
+  The column of a `USING` or `NATURAL` join behind a `RIGHT` or `FULL` JOIN is the
+  `COALESCE` of the joined columns, which no affinity converts: SQLite 3.54 types it
+  as the first table's column, 3.46 as none. Over columns of different affinities
+  (`REAL` and `INTEGER`) no table column keeps every value (a `REAL` one holds the
+  other table's 5 as 5.0), so it is refused where the engine types it, with the
+  remedy of writing `COALESCE(a.p, b.p)` and an `ON` join.
 - **STRICT backing tables (opt-in).** `--sqlite-strict-backing` declares a table
   STRICT only when every column's value type is fixed by the plan: no-affinity
   `BLOB` columns become `ANY` (same semantics), maintained counters and `COUNT`

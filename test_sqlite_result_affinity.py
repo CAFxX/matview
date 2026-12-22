@@ -17,6 +17,7 @@ affinity) on each column. Every value is compared exactly; a float by its bits.
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import struct
 import unittest
@@ -914,6 +915,44 @@ class ResultColumnTests(unittest.TestCase):
                 finally:
                     fixture.close()
 
+    def test_a_merged_using_column_of_mixed_affinities_is_exact_or_refused(self) -> None:
+        """The column of a RIGHT or FULL JOIN ``USING`` is the COALESCE of the sources: each source's value as it holds
+        it, converted by no affinity. The engine types it as the first source's column on 3.54 and as none on 3.46: where
+        it reports REAL, a stored column of that affinity would hold the INTEGER 5 of the other table as 5.0 (live: 5).
+        Whatever the engine reports, a registered view equals the live view or is refused with a remedy."""
+        kinds = ("REAL", "INTEGER", "NUMERIC", "TEXT")
+        schema = "".join(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY, p {kind});" for name, kind in zip("abcd", kinds))
+        values = (5, 5.0, 5.5, "5", "5.0", "x", None)
+        refused, registered = [], []
+        for first, second in itertools.permutations("abcd", 2):
+            for join in ("FULL", "RIGHT"):
+                select = f"SELECT p FROM {first} {join} JOIN {second} USING (p)"
+                with self.subTest(select=select):
+                    try:
+                        fixture = Fixture(select, schema=schema, rows=[], refusal_ok=True)
+                    except UnsupportedMaterializedViewError as exc:
+                        self.assertIn("COALESCE", str(exc))
+                        refused.append(select)
+                        remedy = f"SELECT COALESCE({first}.p, {second}.p) AS p FROM {first} {join} JOIN {second} ON {first}.p = {second}.p"
+                        fixture = Fixture(remedy, schema=schema, rows=[])  # the remedy of the refusal registers, and is exact
+                        try:
+                            for n, value in enumerate(values, 1):
+                                fixture.conn.execute(f"INSERT INTO {second} (id, p) VALUES (?, ?)", (n, value))
+                                self.assertEqual(fixture.differences(), [], f"{remedy}: after inserting {value!r}")
+                        finally:
+                            fixture.close()
+                        continue
+                    registered.append(select)
+                    try:
+                        for n, value in enumerate(values, 1):
+                            fixture.conn.execute(f"INSERT INTO {second} (id, p) VALUES (?, ?)", (n, value))
+                            self.assertEqual(fixture.differences(), [], f"{select}: after inserting {value!r}")
+                            fixture.conn.execute(f"INSERT INTO {first} (id, p) VALUES (?, ?)", (n, value))
+                            self.assertEqual(fixture.differences(), [], f"{select}: after inserting {value!r} in both")
+                    finally:
+                        fixture.close()
+        self.assertEqual(len(refused) + len(registered), 24)
+
     def test_a_recursive_cte_has_the_leaves_of_its_arms_with_its_own_reference_as_the_ones_found_so_far(self) -> None:
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, parent INTEGER, g TEXT, i INTEGER);"
         rows = [(1, {"parent": None, "g": "5", "i": 5}), (2, {"parent": 1, "g": "a", "i": 7}), (3, {"parent": 2, "g": "05", "i": 5})]
@@ -1174,6 +1213,25 @@ class ResultStorageTests(unittest.TestCase):
             problems = self.storage(select, klass, True)
             self.assertIsInstance(problems, list, select)
             self.assertIn("would change", problems[0])
+
+    def test_a_merged_using_column_of_other_affinities_is_not_stored_under_the_affinity_of_the_first(self) -> None:
+        """Engine independent (SQLite 3.54 types the merged column of a FULL JOIN as the first table's column, 3.46 as none):
+        no affinity converts what the COALESCE returns, and a REAL column would hold the INTEGER 5 of the other table as 5.0."""
+        columns = {name: {"p": kind} for name, kind in {"a": "REAL", "b": "INTEGER", "c": "NUMERIC", "d": "REAL", "e": "TEXT"}.items()}
+
+        def storage(select: str, klass: str) -> Any:
+            stored, problems = result_storage(select, [klass], lambda table: columns.get(table.lower()), True)
+            return problems if problems else stored[0]
+
+        for join in ("FULL JOIN", "RIGHT JOIN"):
+            for first, second, klass in (("a", "b", "REAL"), ("a", "c", "REAL"), ("b", "a", "INTEGER"), ("c", "a", "NUMERIC"), ("e", "b", "TEXT"), ("b", "e", "INTEGER")):
+                problems = storage(f"SELECT p FROM {first} {join} {second} USING (p)", klass)
+                self.assertIsInstance(problems, list, (first, second, join))
+                self.assertIn("merges columns of different affinities", problems[0])
+            for first, second, klass in (("a", "d", "REAL"), ("b", "c", "INTEGER"), ("c", "b", "NUMERIC"), ("e", "e", "TEXT")):
+                self.assertEqual(storage(f"SELECT p FROM {first} {join} {second} USING (p)", klass), Stored.DECLARED, (first, second, join))
+        # the compound of the same two columns keeps the pairs found for it (a REAL column keeps an INTEGER arm)
+        self.assertEqual(storage("SELECT p FROM a UNION ALL SELECT p FROM b", "REAL"), Stored.DECLARED)
 
     def test_a_using_column_behind_an_outer_join_has_the_leaves_of_both_tables(self) -> None:
         columns = {"t": {"k": "INTEGER"}, "u": {"k": "TEXT"}}
