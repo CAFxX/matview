@@ -70,10 +70,6 @@ generation or `--apply` run prints it on stderr as a Python
 `UNRECOGNIZED_AGGREGATE_GROUP_RECOMPUTE`, `DISTINCT_AGGREGATE_GROUP_RECOMPUTE`,
 `QUOTIENT_AGGREGATE_GROUP_RECOMPUTE` (MySQL/MariaDB: `SUM`, `AVG`, `MIN`, `MAX` or
 `COUNT(DISTINCT)` of an argument with a division, recomputed per group by the engine itself),
-`QUOTIENT_AGGREGATE_FULL_REFRESH` (the same aggregates in a view of several tables, which
-no per-group query reproduces) and `UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH` (MySQL/MariaDB:
-a per-group recompute whose `GROUP BY` columns have no index, such as `SUM(v / 3)` or `AVG(v / 3)`;
-create the index named in the message to get the group-scoped recompute),
 `UNRECOGNIZED_AGGREGATE_FULL_REFRESH`, `ORDER_SENSITIVE_AGGREGATE_FULL_REFRESH`,
 `OPAQUE_AGGREGATE_FULL_REFRESH` and `GROUPING_SETS_FULL_REFRESH` (the other
 fallback codes are `FULL_REFRESH_FALLBACK`, `HAVING_SUBQUERY_AGGREGATE_FALLBACK`,
@@ -565,7 +561,7 @@ them, one code at a time, and `--ignore-limitations` never does:
 | `FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED` | Such an aggregate is maintained by a full refresh of the original query: equal to a read of the live view at refresh time, until a plan change without a write. See [Floating-point aggregates](#floating-point-aggregates). |
 | `AGGREGATE_ORDER_NOT_REPRODUCIBLE` | The element order of a string/array/JSON aggregate without a total `ORDER BY` follows the group recompute, not necessarily the live view's plan. |
 | `ORDER_SENSITIVE_AGGREGATE_NO_RACE_FREE_RECOMPUTE` | An order-sensitive recompute that cannot be made race-free is installed anyway. |
-| `MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX` | A per-group recompute on MySQL/MariaDB without an index on the `GROUP BY` columns (concurrent writers can deadlock) instead of the announced full refresh (`UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH`); it never keeps the recompute of a quotient aggregate, whose live plan rounds each quotient. A floating-point view without the index is still refused without it. |
+| `MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX` | A per-group recompute on MySQL/MariaDB without an index on the `GROUP BY` columns (concurrent writers can deadlock). |
 | `SQLITE_DATA_DEPENDENT_CLOCK` | A SQLite date/time function whose time value or modifier comes from stored data that is not provably free of `'now'`, `'subsec'`, `'subsecond'`, `'localtime'` and `'utc'` (a STRICT `INTEGER`/`REAL` column, a number or a constant is). The view is exact until a row stores one of those words, which the live view reads as the clock or the process time zone. A refusal says how to keep a keyword out: `date(CASE WHEN typeof(c) IN ('integer', 'real') THEN c ELSE c || ' ' END)` yields NULL for a keyword (not one followed by a NUL byte, where SQLite stops reading: still a limitation) and what `date(c)` gives otherwise (appending to a number would round a REAL to 15 digits). |
 
 Other refusal codes include `MYSQL_NO_TRUNCATE_TRIGGER` (MySQL/MariaDB

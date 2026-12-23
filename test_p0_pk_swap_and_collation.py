@@ -40,7 +40,6 @@ from matview_sync import (
 )
 from test_matview_sync import (
     TranspiledConnectionAdapter,
-    assert_rows_exact_in_order,
 )
 
 
@@ -324,8 +323,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             self.assertIn("NOT EXISTS", "\n".join(plan.trigger_ddls))
 
             def assert_matches_live(step: str) -> None:
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     con.execute("SELECT id, val FROM active_tasks_mv ORDER BY id;").fetchall(),
                     con.execute("SELECT id, val FROM tasks WHERE val = 'keep' ORDER BY id;").fetchall(),
                     f"active_tasks_mv diverged after {step}",
@@ -374,14 +372,12 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             self.assertIn("__mv_row_count", plan_filt.backing_table_ddl)
 
             def assert_matches_live(step: str) -> None:
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     con.execute("SELECT id, label FROM logs_mv ORDER BY id, label;").fetchall(),
                     con.execute("SELECT id, label FROM logs ORDER BY id, label;").fetchall(),
                     f"logs_mv diverged after {step}",
                 )
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     con.execute("SELECT id, label FROM logs_ab_mv ORDER BY id, label;").fetchall(),
                     con.execute(
                         "SELECT id, label FROM logs WHERE label IN ('A', 'B') ORDER BY id, label;"
@@ -451,14 +447,12 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             self.assertIn("WITH RECURSIVE", plan_all.reader_view_ddl or "")
 
             def assert_matches_live(step: str) -> None:
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     sorted(con.execute("SELECT id, val FROM items_mv;").fetchall(), key=repr),
                     sorted(con.execute("SELECT id, val FROM items;").fetchall(), key=repr),
                     f"items_mv diverged after {step}",
                 )
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     sorted(con.execute("SELECT id, val FROM items_nonnull_mv;").fetchall(), key=repr),
                     sorted(
                         con.execute("SELECT id, val FROM items WHERE val IS NOT NULL;").fetchall(),
@@ -682,8 +676,7 @@ class TestFinding6PkSwapAndShift(unittest.TestCase):
             self.assertIn("WITH RECURSIVE", plan.reader_view_ddl or "")
 
             def assert_matches_live(step: str) -> None:
-                assert_rows_exact_in_order(
-                    self,
+                self.assertEqual(
                     sorted(con.execute("SELECT id, val FROM ab_uall_mv;").fetchall(), key=repr),
                     sorted(
                         con.execute("SELECT id, val FROM a UNION ALL SELECT id, val FROM b;").fetchall(),

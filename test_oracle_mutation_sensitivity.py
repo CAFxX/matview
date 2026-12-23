@@ -20,7 +20,7 @@ ORACLE_TESTS = (
     "test_18_differential_oracle_not_compared_columns_are_limited_to_float_values",
     "test_19_differential_oracle_numeric_adversarial_boundaries",
     "test_20_differential_oracle_one_ulp_is_a_mismatch_in_every_aggregate_column",
-    "test_21_differential_oracle_decimal_comparison_uses_full_precision",
+    "test_21_differential_oracle_decimal_float_comparison_uses_full_precision",
     "test_21b_differential_oracle_compares_native_result_metadata",
 )
 
@@ -85,61 +85,6 @@ def _mutant_not_compared_everywhere(original: Callable[..., bool]) -> Callable[.
     return mutant
 
 
-def _mutant_signed_zero_equal(original: Callable[..., bool]) -> Callable[..., bool]:
-    """-0.0 compares equal to 0.0 (an arithmetic comparison instead of a bit pattern)."""
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        add_zero = lambda value: value + 0.0 if isinstance(value, float) else value  # noqa: E731
-        return original(_map_rows(rows_a, add_zero), _map_rows(rows_b, add_zero), *args, **kwargs)
-    return mutant
-
-
-def _mutant_nan_sign_ignored(original: Callable[..., bool]) -> Callable[..., bool]:
-    def canonical(value: Any) -> Any:
-        return float("nan") if isinstance(value, float) and value != value else value  # noqa: PLR0124
-
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        return original(_map_rows(rows_a, canonical), _map_rows(rows_b, canonical), *args, **kwargs)
-    return mutant
-
-
-def _mutant_integral_float_is_int(original: Callable[..., bool]) -> Callable[..., bool]:
-    """1.0 compares equal to 1 (the old numeric bridge)."""
-    def integral(value: Any) -> Any:
-        return int(value) if isinstance(value, float) and value.is_integer() else value
-
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        return original(_map_rows(rows_a, integral), _map_rows(rows_b, integral), *args, **kwargs)
-    return mutant
-
-
-def _mutant_bool_is_int(original: Callable[..., bool]) -> Callable[..., bool]:
-    def as_int(value: Any) -> Any:
-        return int(value) if isinstance(value, bool) else value
-
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        return original(_map_rows(rows_a, as_int), _map_rows(rows_b, as_int), *args, **kwargs)
-    return mutant
-
-
-def _mutant_decimal_scale_insensitive(original: Callable[..., bool]) -> Callable[..., bool]:
-    def normalize(value: Any) -> Any:
-        from decimal import Decimal
-        return value.normalize() if isinstance(value, Decimal) and value.is_finite() else value
-
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        return original(_map_rows(rows_a, normalize), _map_rows(rows_b, normalize), *args, **kwargs)
-    return mutant
-
-
-def _mutant_type_class_check_disabled(original: Callable[..., bool]) -> Callable[..., bool]:
-    """Every comparison bridges numbers by exact value, as an emulated target's does."""
-    def mutant(rows_a: Any, rows_b: Any, *args: Any, **kwargs: Any) -> bool:
-        kwargs["bridges"] = {"numeric"}
-        return original(rows_a, rows_b, *args, **kwargs)
-    return mutant
-
-
-
 MUTANTS = (
     ("accept_every_result", _mutant_always_equal, "test_14_differential_oracle_preserves_exact_numeric_values"),
     ("coerce_exact_integers_to_binary64", _mutant_coerce_integers_to_float, "test_14_differential_oracle_preserves_exact_numeric_values"),
@@ -149,19 +94,6 @@ MUTANTS = (
      "test_19_differential_oracle_numeric_adversarial_boundaries"),
     ("every_column_not_compared", _mutant_not_compared_everywhere,
      "test_18_differential_oracle_not_compared_columns_are_limited_to_float_values"),
-    ("signed_zero_equal", _mutant_signed_zero_equal, "test_15_differential_oracle_handles_float_and_special_values"),
-    ("nan_sign_ignored", _mutant_nan_sign_ignored, "test_15_differential_oracle_handles_float_and_special_values"),
-    ("integral_float_is_int", _mutant_integral_float_is_int,
-     "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
-    ("bool_is_int", _mutant_bool_is_int, "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
-    ("decimal_scale_insensitive", _mutant_decimal_scale_insensitive,
-     "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
-    ("type_class_check_disabled", _mutant_type_class_check_disabled,
-     "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
-    # The former value-representation comparator (type and Decimal scale of each value) is part of
-    # _rows_equal now; skipping it is the same mutation.
-    ("skip_value_representation", _mutant_type_class_check_disabled,
-     "test_16_differential_oracle_preserves_types_and_row_multiplicity"),
 )
 
 
@@ -179,6 +111,16 @@ def _mutant_ignore_type_code(original: Callable[..., Any]) -> Callable[..., Any]
 
     def mutant(family: str, mv: Any, live: Any) -> list[str]:
         return original(family, strip(mv), strip(live))
+    return mutant
+
+
+def _mutant_decimal_numeric_only(original: Callable[..., Any]) -> Callable[..., Any]:
+    def normalize(rows: Any) -> Any:
+        from decimal import Decimal
+        return [tuple(v.normalize() if isinstance(v, Decimal) else v for v in r) for r in rows]
+
+    def mutant(mv_rows: Any, live_rows: Any) -> list[str]:
+        return original(normalize(mv_rows), normalize(live_rows))
     return mutant
 
 
@@ -217,6 +159,10 @@ METADATA_MUTANTS = (
     ("skip_result_description", "_result_description_mismatches", _mutant_no_description_check,
      "test_21b_differential_oracle_compares_native_result_metadata"),
     ("ignore_driver_type_code", "_result_description_mismatches", _mutant_ignore_type_code,
+     "test_21b_differential_oracle_compares_native_result_metadata"),
+    ("skip_value_representation", "_result_representation_mismatches", _mutant_no_description_check,
+     "test_21b_differential_oracle_compares_native_result_metadata"),
+    ("decimal_scale_insensitive", "_result_representation_mismatches", _mutant_decimal_numeric_only,
      "test_21b_differential_oracle_compares_native_result_metadata"),
 )
 

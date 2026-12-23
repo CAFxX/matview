@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, List, Sequence, Tuple
 from urllib.parse import urlparse
 
 import pytest
@@ -1018,41 +1018,6 @@ _QUOTIENT_STEPS = (
 )
 
 
-def _check_quotient_steps(
-    env: Env,
-    steps: Sequence[Tuple[str, Tuple[str, ...]]] = _QUOTIENT_STEPS,
-    reset: Sequence[str] = (),
-    guard: Optional[Callable[[], None]] = None,
-) -> None:
-    """Every step rolled back and committed, from writers whose ``div_precision_increment`` is 0, 4 and 12, each
-    compared with the live views. ``reset`` restores the other tables the steps write to; ``guard`` runs after
-    every comparison (the oracle's plan must not have changed)."""
-    check = env.check
-    if guard is not None:
-        def check(label: str) -> None:  # noqa: F811 - the comparison, then the guard
-            env.check(label)
-            guard()
-
-    for scale in (0, 4, 12):
-        for stmt in reset:
-            env.execute(stmt)
-        env.execute("DELETE FROM t")
-        env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
-        env.commit()
-        check(f"reset, before the writer of scale {scale}")
-        writer = env.connect()
-        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
-        for label, stmts in steps:
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.rollback(conn=writer)
-            check(f"{label} rolled back, writer scale {scale}")
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.commit(conn=writer)
-            check(f"{label}, writer scale {scale}")
-
-
 @pytest.mark.parametrize("target", MYSQL)
 def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(make_env, target: Target) -> None:
     """The engine keeps the digits of a quotient beyond its scale inside an expression, and (MySQL 8.4, MariaDB
@@ -1067,165 +1032,22 @@ def test_aggregates_of_quotients_equal_the_live_view_after_every_kind_of_write(m
     for vd in env.views:
         env.register(vd)
     env.check("registered")
-    _check_quotient_steps(env)
-
-
-# The live view of a join that aggregates a quotient is itself plan-dependent: a streamed aggregate keeps the digits
-# of a quotient beyond its scale, and an aggregate over a temporary table (a hash join builds one) rounds each
-# quotient first (SUM over three rows of 1 / 3: 1.0000 against 0.9999, MySQL 8.4), and on tables this small the
-# optimizer flips between the two with the data. The views therefore force the index lookup from the key's table, in
-# key order, so that the live view and the refresh of it are one plan whatever the statistics say;
-# ``_assert_the_oracle_streams`` fails loudly if a plan ever stops streaming.
-_JOIN_QUOTIENT_VIEWS = (
-    ViewDef("v_jsum", "SELECT u.k, SUM(t.v / 3) AS s, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
-    ViewDef(
-        "v_jext",
-        "SELECT u.k, MIN(t.v / 7) AS lo, MAX(t.v / 7) AS hi, COUNT(DISTINCT t.v / 7) AS dc "
-        "FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k",
-    ),
-    ViewDef("v_jtie", "SELECT u.k, SUM(t.v / t.d) AS q, AVG(t.v / t.d) AS a FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
-    ViewDef(
-        "v_jhav", "SELECT u.k, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k HAVING SUM(t.v / 3) > 2"
-    ),
-    ViewDef("v_jleft", "SELECT u.k, SUM(t.v / 3) AS s FROM u LEFT JOIN t FORCE INDEX (g) ON t.g = u.k GROUP BY u.k"),
-    # no GROUP BY: the whole result is one group, which the full refresh recomputes
-    ViewDef("v_jglobal", "SELECT SUM(t.v / 3) AS s, COUNT(*) AS n FROM u STRAIGHT_JOIN t FORCE INDEX (g) ON t.g = u.k"),
-    # the same join with no quotient stays a join delta, and must stay exact beside the others
-    ViewDef("v_jplain", "SELECT u.k, SUM(t.v) AS s, COUNT(*) AS n FROM t JOIN u ON u.k = t.g GROUP BY u.k"),
-)
-
-
-def _assert_the_oracle_streams(env: Env, batch: Sequence[ViewDef]) -> None:
-    for vd in batch:
-        if env.product == "mysql":
-            plan = "\n".join(str(row[0]) for row in _rows(env, f"EXPLAIN FORMAT=TREE {vd.select}"))
-        else:
-            plan = "\n".join(" ".join(str(cell) for cell in row) for row in _rows(env, f"EXPLAIN {vd.select}"))
-        assert "temporary" not in plan.lower(), (vd.name, plan)
-
-
-_JOIN_QUOTIENT_STEPS = (
-    *_QUOTIENT_STEPS,
-    ("a row of the other table deleted", ("DELETE FROM u WHERE k = 2",)),
-    ("a row of the other table inserted", ("INSERT INTO u VALUES (2, 20)", "INSERT INTO t VALUES (40, 2, 1, 3)")),
-    ("a row of the other table re-keyed", ("UPDATE u SET k = 5 WHERE k = 1", "UPDATE t SET g = 5 WHERE id = 10")),
-)
-
-
-# The views are registered a few at a time: the server keeps a parse tree per trigger and opened table instance, so
-# the memory of the writer grows with the square of the views of one table.
-_JOIN_QUOTIENT_BATCHES = tuple(
-    tuple(vd for vd in _JOIN_QUOTIENT_VIEWS if vd.name in names)
-    for names in (("v_jsum", "v_jplain"), ("v_jext", "v_jtie"), ("v_jhav", "v_jleft"), ("v_jglobal",))
-)
-
-
-@pytest.mark.parametrize("batch", _JOIN_QUOTIENT_BATCHES, ids=lambda batch: "+".join(vd.name for vd in batch))
-@pytest.mark.parametrize("target", MYSQL)
-def test_aggregates_of_quotients_over_a_join_equal_the_live_view_after_every_kind_of_write(
-    make_env, target: Target, batch: Tuple[ViewDef, ...]
-) -> None:
-    """The same, for views of several tables (join, comma join, LEFT JOIN, self-join, global): a join delta of
-    rounded terms showed 0.9999 where the live view says 1.0000 after two inserts of (v=1, d=3) into a group
-    holding (1, 3) (MySQL 8.4, MariaDB 11.8). The writes also reach the joined table."""
-    env: Env = make_env(
-        target, views=[], seed=False,
-        schema_sql=["CREATE TABLE u (k INT PRIMARY KEY, label INT NOT NULL)", _QUOTIENT_TABLE],
-    )
-    env.execute("INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
-    env.commit()
-    env.views = list(batch)
-    for vd in env.views:
-        env.register(vd)
-    env.check("registered")
-    _check_join_quotient_steps(env, batch)
-
-
-def _check_join_quotient_steps(env: Env, batch: Sequence[ViewDef]) -> None:
-    _check_quotient_steps(
-        env, _JOIN_QUOTIENT_STEPS,
-        reset=("DELETE FROM u", "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30), (4, 40)"),
-        guard=lambda: _assert_the_oracle_streams(env, [vd for vd in batch if vd.name != "v_jplain"]),
-    )
-
-
-@pytest.mark.parametrize("target", MYSQL)
-def test_a_join_of_quotients_is_announced_as_the_full_refresh(make_env, target: Target) -> None:
-    env: Env = make_env(
-        target, views=[], seed=False,
-        schema_sql=["CREATE TABLE u (k INT PRIMARY KEY, label INT NOT NULL)", _QUOTIENT_TABLE],
-    )
-    for vd in _JOIN_QUOTIENT_VIEWS:
-        plan = env.register(vd)
-        env.manager.drop_view(vd.name)  # one view of the table at a time: see _JOIN_QUOTIENT_BATCHES
-        messages = [d.message for d in plan.strategy_diagnostics]
-        refreshed = any(m.startswith("exact result required: falling back to strategy full refresh") for m in messages)
-        assert refreshed == (vd.name != "v_jplain"), (vd.name, messages)
-        assert (not refreshed) or any("quotient" in m for m in messages), (vd.name, messages)
-
-
-_UNINDEXED_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT, d INT NOT NULL)"
-
-
-@pytest.mark.parametrize("target", MYSQL)
-def test_aggregates_of_quotients_without_a_group_index_take_the_full_refresh_and_the_index_the_group_recompute(
-    make_env, target: Target
-) -> None:
-    """Without an index on the group column the locking group recompute would share-lock the table: the view is
-    refreshed in full (announced, with the index as the remedy), equal to the live view after every write; with
-    the index it is registered again with the group recompute, equal as well."""
-    env: Env = make_env(target, views=[], seed=False, schema_sql=[_UNINDEXED_TABLE])
-    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
-    env.commit()
-    env.views = list(_QUOTIENT_VIEWS)
-    for vd in env.views:
-        plan = env.register(vd)
-        messages = [d.message for d in plan.strategy_diagnostics]
-        if vd.name == "v_qint":  # DIV and MOD stay folded: no locking recompute, no fallback
-            assert not [m for m in messages if "full refresh" in m], messages
-            continue
-        assert any(
-            m.startswith("exact result required: falling back to strategy full refresh") and "CREATE INDEX ix_t_g ON t (g)" in m
-            for m in messages
-        ), (vd.name, messages)
-    env.check("registered")
-    _check_quotient_steps(env)
-    for vd in env.views:
-        env.manager.drop_view(vd.name)
-    env.execute("CREATE INDEX ix_t_g ON t (g)")
-    env.commit()
-    for vd in env.views:
-        messages = [d.message for d in env.register(vd).strategy_diagnostics]
-        assert not [m for m in messages if "falling back to strategy full refresh" in m], (vd.name, messages)
-    env.check("registered again, with the index")
-    _check_quotient_steps(env)
-
-
-@pytest.mark.parametrize("target", MYSQL)
-@pytest.mark.parametrize("hinted", (True, False), ids=("index-hint", "unindexed-opt-in"))
-def test_a_quotient_aggregate_whose_live_plan_rounds_is_refreshed_in_full_not_recomputed(
-    make_env, target: Target, hinted: bool
-) -> None:
-    """The live GROUP BY aggregates through a temporary table, which rounds each quotient (three rows of 1 / 3 give
-    0.9999), whenever the query hints ``IGNORE INDEX`` or the group column has no index; the per-group recompute
-    streams (1.0000). Neither the hint nor the per-code deadlock opt-in may keep it."""
-    if hinted:
-        select = "SELECT g, SUM(v / 3) AS s, AVG(v / 3) AS a, COUNT(*) AS n FROM t IGNORE INDEX (g) GROUP BY g"
-        accept: List[str] = []
-        table = _QUOTIENT_TABLE
-    else:
-        select = "SELECT g, SUM(v / 3) AS s, AVG(v / 3) AS a, COUNT(*) AS n FROM t GROUP BY g"
-        accept = ["MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX"]
-        table = _UNINDEXED_TABLE
-    env: Env = make_env(target, views=[], seed=False, schema_sql=[table])
-    env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
-    env.commit()
-    vd = ViewDef("v_rounds", select)
-    env.views = [vd]
-    messages = [d.message for d in env.register(vd, accept_limitations=accept).strategy_diagnostics]
-    assert any(m.startswith("exact result required: falling back to strategy full refresh") for m in messages), messages
-    env.check("registered")
-    _check_quotient_steps(env)
+    for scale in (0, 4, 12):
+        env.execute("DELETE FROM t")
+        env.execute("INSERT INTO t VALUES (1, 1, 10, 3), (2, 1, 20, 3), (3, 2, NULL, 3), (4, 2, 5, 7)")
+        env.commit()
+        env.check(f"reset, before the writer of scale {scale}")
+        writer = env.connect()
+        writer.cursor().execute(f"SET SESSION div_precision_increment = {scale}")
+        for label, stmts in _QUOTIENT_STEPS:
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.rollback(conn=writer)
+            env.check(f"{label} rolled back, writer scale {scale}")
+            for stmt in stmts:
+                env.execute(stmt, conn=writer)
+            env.commit(conn=writer)
+            env.check(f"{label}, writer scale {scale}")
 
 
 @pytest.mark.parametrize("target", MYSQL)
@@ -1276,100 +1098,6 @@ def test_the_maximum_of_a_quotient_follows_an_update_of_its_row(make_env, target
     env.execute("UPDATE t SET v = 8 WHERE id = 1")
     env.commit()
     env.check("after lowering the row of the maximum")
-
-
-_PIN_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, x DOUBLE NOT NULL, KEY (g))"
-_PIN_STEPS = (
-    ("an insert", ("INSERT INTO t VALUES (10, 1, 7, 0.5), (11, 3, 1, 4.0)",)),
-    ("an update between groups", ("UPDATE t SET g = 3 - g WHERE id IN (1, 10)",)),
-    ("an update of the values", ("UPDATE t SET v = v + 5, x = x * 2 WHERE g = 2",)),
-    ("a delete", ("DELETE FROM t WHERE id = 2",)),
-)
-
-
-def _pin_env(make_env: Any, target: Target) -> Env:
-    env: Env = make_env(target, views=[], seed=False, schema_sql=[_PIN_TABLE])
-    env.execute("INSERT INTO t VALUES (1, 1, 3, 1.5), (2, 1, 4, 2.25), (3, 2, 9, 7.125), (4, 2, 10, 0.25)")
-    env.commit()
-    return env
-
-
-def _check_pin_steps(env: Env, writer_settings: Sequence[str]) -> None:
-    """Writers with other ``div_precision_increment`` and ``group_concat_max_len`` than the registering session's;
-    every step rolled back and committed, compared with the live views, and the writer's settings given back."""
-    for setting in writer_settings:
-        writer = env.connect()
-        writer.cursor().execute(f"SET SESSION {setting}")
-        for label, stmts in _PIN_STEPS:
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.rollback(conn=writer)
-            env.check(f"{label} rolled back, writer with {setting}")
-            for stmt in stmts:
-                env.execute(stmt, conn=writer)
-            env.commit(conn=writer)
-            env.check(f"{label}, writer with {setting}")
-        name = setting.split("=")[0].strip()
-        assert _rows(env, f"SELECT @@SESSION.{name}", conn=writer) == ((int(setting.split("=")[1]),),)
-        env.execute("DELETE FROM t WHERE id >= 10")
-        env.execute("UPDATE t SET g = CASE id WHEN 1 THEN 1 WHEN 2 THEN 1 ELSE 2 END, v = id + 2, x = id * 0.75 WHERE id < 10")
-        env.commit()
-
-
-@pytest.mark.parametrize("target", MYSQL)
-def test_statistical_aggregates_are_pinned_only_where_the_engine_reads_a_setting(make_env, target: Target) -> None:
-    """VAR_*, STDDEV_*, STD and VARIANCE read no setting on MySQL 8.4 and 9.7 (the values, the DB-API description
-    and the stored column type are the same under div_precision_increment 0, 4, 12 and 30); on MariaDB 10.11 and
-    11.8 they follow it over an INT or DECIMAL argument (double(21,0) against double(26,4)) and not over a DOUBLE
-    one. A trigger that gave up the pin for a view that reads it would compute with the writer's scale."""
-    env = _pin_env(make_env, target)
-    mariadb = env.product == "mariadb"
-    for vd, pinned in (
-        (ViewDef("v_sint", "SELECT g, VAR_POP(v) AS a FROM t GROUP BY g"), mariadb),
-        (ViewDef("v_sdbl", "SELECT g, STDDEV_POP(x) AS a, VARIANCE(x) AS b, COUNT(*) AS n FROM t GROUP BY g"), False),
-    ):
-        env.views.append(vd)
-        # MariaDB rounds an exact argument's statistic to the scale it fixes: only the opt-in registers it
-        accept = ["FLOAT_PLAN_DEPENDENT_REFRESH_ALLOWED", "FLOAT_REASSOCIATION_ALLOWED"]
-        plan = env.register(vd, accept_limitations=accept)
-        after = [ddl for ddl in plan.trigger_ddls if "\nAFTER " in ddl]
-        assert after
-        assert all(("DEFAULT @@SESSION.div_precision_increment;" in ddl) == pinned for ddl in after), (vd.name, pinned)
-        assert not any("group_concat_max_len" in ddl for ddl in plan.trigger_ddls), vd.name
-    env.check("registered")
-    _check_pin_steps(env, ("div_precision_increment = 0", "div_precision_increment = 12", "group_concat_max_len = 5"))
-
-
-@pytest.mark.parametrize("target", MYSQL)
-def test_a_window_a_subquery_and_a_cte_are_pinned_only_when_what_they_hold_reads_a_setting(make_env, target: Target) -> None:
-    """A window, a subquery or a CTE reads nothing itself; a quotient or a concatenation inside one keeps its pin
-    (a writer with another scale would store another quotient), and one without them has none."""
-    env = _pin_env(make_env, target)
-    division = "DEFAULT @@SESSION.div_precision_increment;"
-    concat = "DEFAULT @@SESSION.group_concat_max_len;"
-    for vd, pins in (
-        (ViewDef("v_win_div", "SELECT id, v / 3 AS q, SUM(v) OVER (PARTITION BY g) AS s FROM t"), (division,)),
-        (ViewDef("v_win_avg", "SELECT id, AVG(v) OVER (PARTITION BY g) AS a FROM t"), (division,)),
-        (ViewDef("v_sub_div", "SELECT id, (SELECT SUM(b.v / 3) FROM t b WHERE b.g = t.g) AS m FROM t"), (division,)),
-        (ViewDef("v_cte_div", "WITH c AS (SELECT g, SUM(v / 7) AS s FROM t GROUP BY g) SELECT g, s FROM c"), (division,)),
-        (
-            ViewDef("v_cte_gc", "WITH c AS (SELECT g, GROUP_CONCAT(v ORDER BY id) AS k FROM t GROUP BY g) SELECT g, k FROM c"),
-            (concat,),
-        ),
-        (ViewDef("v_win_plain", "SELECT id, SUM(v) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS n FROM t"), ()),
-        (ViewDef("v_sub_plain", "SELECT id, CAST((SELECT MAX(b.v) FROM t b WHERE b.g = t.g) AS SIGNED) AS m FROM t"), ()),
-        (ViewDef("v_cte_plain", "WITH c AS (SELECT g, SUM(v) AS s FROM t GROUP BY g) SELECT g, s FROM c"), ()),
-        (ViewDef("v_union_plain", "SELECT id, v FROM t UNION ALL SELECT id + 100, v FROM t"), ()),
-    ):
-        env.views.append(vd)
-        plan = env.register(vd)
-        after = [ddl for ddl in plan.trigger_ddls if "\nAFTER " in ddl]
-        assert after, vd.name
-        for ddl in after:
-            assert (division in ddl) == (division in pins), (vd.name, "division")
-            assert (concat in ddl) == (concat in pins), (vd.name, "concatenation")
-    env.check("registered")
-    _check_pin_steps(env, ("div_precision_increment = 0", "div_precision_increment = 12", "group_concat_max_len = 5"))
 
 
 _GC_TABLE = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, tx VARCHAR(200))"

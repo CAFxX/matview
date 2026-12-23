@@ -956,11 +956,9 @@ class DialectEmitMixin(MixinHost):
                 and k_low in ("rowid", "_rowid_", "oid")
                 and k_low not in schema_cols_by_lower
             ):
-                # An implicit rowid key (no declared column) is matched by an
-                # `OF` list only under the name the UPDATE writes (`rowid`,
-                # `_rowid_` or `oid`), so the list is omitted (every UPDATE
-                # fires) and the row is guarded via `OLD.<alias> = NEW.<alias>`
-                # in the WHEN clause.
+                # SQLite forbids `AFTER UPDATE OF rowid` (or `_rowid_`/`oid`)
+                # when it is an implicit pseudo-column; omit the OF list and
+                # guard via `OLD.<alias> = NEW.<alias>` in the WHEN clause.
                 if k_low not in rowid_aliases:
                     rowid_aliases.append(k_low)
             else:

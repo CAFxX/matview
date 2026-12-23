@@ -35,7 +35,7 @@ from sqlglot.dialects.sqlite import SQLite as _SQLiteDialect
 from sqlglot.optimizer.scope import Scope, build_scope
 
 from .engines import Dialect, EngineVersion, _sqlglot_dialect
-from .scope_resolver import ScopeResolver, norm_type, numeric_type_family
+from .scope_resolver import ScopeResolver, norm_type
 
 
 class Kind(enum.Enum):
@@ -164,8 +164,7 @@ _MYSQL_CONNECTION_STATE = frozenset({
 # Depend on a session setting: time_zone (UNIX_TIMESTAMP() with no argument is the clock), block_encryption_mode,
 # lc_time_names (day and month names: DAYNAME, MONTHNAME, DATE_FORMAT, which sqlglot models as TIME_TO_STR) and
 # default_week_format (WEEK and EXTRACT(WEEK ...) without a mode). The generated triggers freeze the creator's
-# sql_mode, character set and collation, the scale of `/` and AVG and the length of GROUP_CONCAT (the session pins), but
-# not these.
+# sql_mode, character set and collation, and the scale of AVG, but not these (nor the scale of `/`: TODO.md SEM-F7).
 _MYSQL_SESSION_SETTING = frozenset({
     "FROM_UNIXTIME", "UNIX_TIMESTAMP", "UNIXTOTIME", "AES_ENCRYPT", "AES_DECRYPT", "KDF",
     "DAYNAME", "TIMETOSTR", "TIME_TO_STR", "WEEK", "EXTRACT",
@@ -740,9 +739,7 @@ def copies_timestamps_only(sql: str, schemas: Mapping[str, Any]) -> bool:
 
 # The nodes of a query that read neither ``div_precision_increment`` nor ``group_concat_max_len``: they copy, compare,
 # order, add, subtract or multiply values, or count, sum, take the least or the greatest of them, or are one of the
-# string and numeric functions that do not compute a quotient or a concatenation of rows, or only shape the query
-# (a window and its frame, a subquery, a set operation, a CTE, a limit): ``walk()`` still visits what such a node
-# holds, so a division or a concatenation inside it is found where it is.
+# string and numeric functions that do not compute a quotient or a concatenation of rows.
 _SETTING_BLIND_NODES = frozenset(
     {
         sqlglot_exp.Select, sqlglot_exp.From, sqlglot_exp.Table, sqlglot_exp.TableAlias, sqlglot_exp.Identifier,
@@ -756,9 +753,6 @@ _SETTING_BLIND_NODES = frozenset(
         sqlglot_exp.Like, sqlglot_exp.Upper, sqlglot_exp.Lower, sqlglot_exp.Length, sqlglot_exp.Substring,
         sqlglot_exp.Concat, sqlglot_exp.Trim, sqlglot_exp.Abs, sqlglot_exp.Round, sqlglot_exp.Floor,
         sqlglot_exp.Ceil, sqlglot_exp.Cast, sqlglot_exp.DataType, sqlglot_exp.DataTypeParam,
-        sqlglot_exp.Window, sqlglot_exp.WindowSpec, sqlglot_exp.Subquery, sqlglot_exp.Union,
-        sqlglot_exp.Except, sqlglot_exp.Intersect, sqlglot_exp.With, sqlglot_exp.CTE, sqlglot_exp.Limit,
-        sqlglot_exp.Offset,
     }
 )
 _PINNABLE_SETTINGS = ("div_precision_increment", "group_concat_max_len")
@@ -768,13 +762,6 @@ _SETTING_READING_NODES = {
     sqlglot_exp.Avg: "div_precision_increment",
     sqlglot_exp.GroupConcat: "group_concat_max_len",
 }
-# VAR_*, STDDEV_*, STD and VARIANCE, as sqlglot names them. MySQL (8.4, 9.7) computes them in DOUBLE whatever the
-# argument: they read no setting. MariaDB (10.11, 11.8) computes them over an INT or DECIMAL argument as a DECIMAL
-# whose scale follows ``div_precision_increment`` (the value and the type of the result), and over a DOUBLE one in
-# DOUBLE, which reads none. ``group_concat_max_len`` never matters to them.
-_STATISTICAL_AGGREGATES = (
-    sqlglot_exp.Variance, sqlglot_exp.VariancePop, sqlglot_exp.Stddev, sqlglot_exp.StddevPop, sqlglot_exp.StddevSamp,
-)
 # The aggregates that concatenate rows into one value (a result longer than ``group_concat_max_len`` is an error
 # in a strict INSERT or UPDATE): sqlglot knows GROUP_CONCAT; the JSON ones are calls, told by their name.
 _CONCATENATING_CALLS = ("JSON_ARRAYAGG", "JSON_OBJECTAGG")
@@ -795,41 +782,17 @@ def view_concatenates_rows(sql: str) -> bool:
     return any(_is_concatenation(node) for node in root.walk())
 
 
-def _statistical_aggregate_reads_a_setting(
-    node: sqlglot_exp.Expr, resolver: ScopeResolver, *, mariadb: bool
-) -> bool:
-    """Whether a VAR_*/STDDEV_* call reads ``div_precision_increment``: on MariaDB unless its argument is a column
-    that resolves to a declared DOUBLE or FLOAT (any other argument, an expression included, is not provable)."""
-    if not mariadb:
-        return False
-    argument = node.this
-    if not isinstance(argument, sqlglot_exp.Column):
-        return True
-    found = resolver.resolve(argument)
-    return not (
-        found.ok
-        and found.column is not None
-        and numeric_type_family(norm_type(found.column.data_type), _sqlglot_dialect(Dialect.MYSQL)) == "float"
-    )
-
-
-def session_settings_a_view_may_read(sql: str, schemas: Mapping[str, Any], *, mariadb: bool) -> FrozenSet[str]:
-    """Which of ``div_precision_increment`` (a quotient, ``AVG``, on MariaDB ``VAR_*`` and ``STDDEV_*`` of an exact
-    argument) and ``group_concat_max_len`` (``GROUP_CONCAT``) the result of ``sql`` (MySQL dialect) may follow on
-    this engine. It is an allow-list: only the nodes of ``_SETTING_BLIND_NODES`` read neither, and only
-    ``_SETTING_READING_NODES`` and the statistical aggregates read just one; what it does not know (a call) may read
-    both, and so may a VIRTUAL generated column (evaluated where it is read). A view that reads neither needs no pin
-    in its triggers."""
+def session_settings_a_view_may_read(sql: str, schemas: Mapping[str, Any]) -> FrozenSet[str]:
+    """Which of ``div_precision_increment`` (a quotient, ``AVG``) and ``group_concat_max_len`` (``GROUP_CONCAT``)
+    the result of ``sql`` (MySQL dialect) may follow. It is an allow-list: only the nodes of ``_SETTING_BLIND_NODES``
+    read neither and only ``_SETTING_READING_NODES`` read just one; what it does not know (a call, a subquery, a
+    window) may read both, and so may a VIRTUAL generated column (evaluated where it is read). A view that reads
+    neither needs no pin in its triggers."""
     root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.MYSQL))
     reads: Set[str] = set()
     unknown = _may_read_virtual_generated_column(root, schemas)
-    resolver = ScopeResolver(root, {name.lower(): table for name, table in schemas.items()})
     for node in root.walk():
         if type(node) in _SETTING_BLIND_NODES:
-            continue
-        if isinstance(node, _STATISTICAL_AGGREGATES):
-            if _statistical_aggregate_reads_a_setting(node, resolver, mariadb=mariadb):
-                reads.add("div_precision_increment")
             continue
         named = _SETTING_READING_NODES.get(type(node))
         if _is_concatenation(node):

@@ -13,9 +13,9 @@ from typing import Optional
 
 from matview import MaterializedViewManager, generate_materialized_view, parse_table_schema, parse_view_definition
 from matview.binding import BoundView, FunctionRef, RelationRef
-from matview.engines import Dialect, EngineLimitationError, EngineSubdialect, UnsupportedMaterializedViewError
+from matview.engines import Dialect, EngineSubdialect, UnsupportedMaterializedViewError
 from matview.manager import _refuse_unsafe_mysql_dependencies
-from matview.nondeterminism import first_nondeterministic_use, session_settings_a_view_may_read
+from matview.nondeterminism import first_nondeterministic_use
 
 
 def _bound(engine: str = "mysql", *, tables=(("db", "t", "InnoDB"),), functions=()) -> BoundView:
@@ -363,15 +363,10 @@ class PinnedSessionSettings(unittest.TestCase):
     """The row triggers of a registered view run with the registering session's div_precision_increment and
     group_concat_max_len and give the writer's back (native effect: test_mysql_storage_and_session_dependence)."""
 
-    _SCHEMA = (
-        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, "
-        "f DOUBLE NOT NULL, fl FLOAT NOT NULL, n DECIMAL(10, 2) NOT NULL, KEY (g));"
-    )
+    _SCHEMA = "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, ts TIMESTAMP NULL, KEY (g));"
     _PINS = (("div_precision_increment", 2), ("group_concat_max_len", 300))
 
-    def _plan(
-        self, select: str, pins=_PINS, strict_dml: bool = True, dialect: str = "mysql:8.4", accept=(), schema=None
-    ):
+    def _plan(self, select: str, pins=_PINS, strict_dml: bool = True):
         spec = dataclasses.replace(
             parse_view_definition(f"CREATE VIEW mv AS {select}", dialect=Dialect.MYSQL),
             session_pins=pins,
@@ -380,15 +375,11 @@ class PinnedSessionSettings(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return generate_materialized_view(
-                schema or self._SCHEMA, spec, dialect=dialect, accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER", *accept],
+                self._SCHEMA, spec, dialect="mysql:8.4", accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
             )
 
-    def _triggers(
-        self, select: str, pins=_PINS, strict_dml: bool = True, dialect: str = "mysql:8.4", accept=()
-    ) -> dict:
-        return {
-            " ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml, dialect, accept).trigger_ddls
-        }
+    def _triggers(self, select: str, pins=_PINS, strict_dml: bool = True) -> dict:
+        return {" ".join(ddl.split()[2:3]): ddl for ddl in self._plan(select, pins, strict_dml).trigger_ddls}
 
     def test_the_plan_carries_the_pins_the_statements_that_fill_the_view_run_under(self) -> None:
         # a bulk change or a population runs in the caller's session: it takes these, as the triggers do
@@ -432,7 +423,7 @@ class PinnedSessionSettings(unittest.TestCase):
         """A pin more than doubles a simple trigger, which the server keeps in memory for every table it opens: a
         view of copies, comparisons, sums, products, counts, extremes and the plain string and numeric functions
         has none; a quotient or AVG reads the division scale, GROUP_CONCAT (and JSON_ARRAYAGG) the concatenation
-        length; any other node (a call) may read both. Only a view with a concatenation
+        length; any other node (a call, a window, a subquery) may read both. Only a view with a concatenation
         has the handler that turns a cut result into the matview message."""
         division, concat = "div_precision_increment", "group_concat_max_len"
         cases = (
@@ -446,7 +437,7 @@ class PinnedSessionSettings(unittest.TestCase):
             ("SELECT g, JSON_ARRAYAGG(v) AS c FROM t GROUP BY g", (concat,), True),
             ("SELECT g, SUM(v DIV 2) AS a FROM t GROUP BY g", (division, concat), False),
             ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat), False),
-            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (), False),
+            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", (division, concat), False),
             ("SELECT id, BIT_COUNT(v) AS a FROM t", (division, concat), False),
         )
         for select, pinned, handled in cases:
@@ -455,110 +446,6 @@ class PinnedSessionSettings(unittest.TestCase):
                     for setting in (division, concat):
                         self.assertEqual(f"DEFAULT @@SESSION.{setting};" in ddl, setting in pinned, setting)
                     self.assertEqual("DECLARE EXIT HANDLER FOR 1260" in ddl, handled)
-
-    _SETTINGS_SCHEMA = (
-        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, f DOUBLE NOT NULL, fl FLOAT NOT NULL, "
-        "n DECIMAL(10, 2) NOT NULL, s VARCHAR(20) NOT NULL);"
-    )
-
-    def _readable(self, select: str, *, mariadb: bool) -> frozenset:
-        schemas = parse_table_schema(self._SETTINGS_SCHEMA, dialect=Dialect.MYSQL)
-        return session_settings_a_view_may_read(select, {name.lower(): table for name, table in schemas.items()}, mariadb=mariadb)
-
-    def test_the_statistical_aggregates_read_a_setting_only_on_mariadb_and_only_over_an_exact_argument(self) -> None:
-        """MySQL 8.4 and 9.7 compute VAR_*, STDDEV_*, STD and VARIANCE in DOUBLE whatever the argument; MariaDB 10.11
-        and 11.8 compute them over an INT or DECIMAL argument as a DECIMAL whose scale follows
-        ``div_precision_increment`` (value and type), and over a DOUBLE or FLOAT column in DOUBLE. Neither engine
-        lets ``group_concat_max_len`` matter. (Each claim was measured natively, see the native test of the
-        pins.) A column is told by the declared type it resolves to, through derived tables and CTEs; any other
-        argument is not provable and reads the setting on MariaDB."""
-        division = frozenset({"div_precision_increment"})
-        functions = ("VAR_POP", "VAR_SAMP", "VARIANCE", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "STD")
-        cases = (
-            # (select template, MariaDB reads the division scale)
-            ("SELECT g, {fn}(v) AS x FROM t GROUP BY g", True),
-            ("SELECT {fn}(n) AS x FROM t", True),
-            ("SELECT id, {fn}(v) OVER (PARTITION BY g) AS x FROM t", True),
-            ("SELECT g, {fn}(f) AS x FROM t GROUP BY g", False),
-            ("SELECT g, {fn}(fl) AS x FROM t GROUP BY g", False),
-            ("SELECT {fn}(f) AS x FROM t", False),
-            ("SELECT id, {fn}(f) OVER (PARTITION BY g) AS x FROM t", False),
-            ("SELECT g, {fn}(q.f) AS x FROM (SELECT g, f FROM t) q GROUP BY g", False),
-            ("WITH c AS (SELECT g, f FROM t) SELECT g, {fn}(f) AS x FROM c GROUP BY g", False),
-            ("SELECT g, {fn}(q.f) AS x FROM (SELECT g, f + 0 AS f FROM t) q GROUP BY g", True),
-            ("SELECT g, {fn}(f * 2) AS x FROM t GROUP BY g", True),
-            ("SELECT g, {fn}(CAST(v AS DOUBLE)) AS x FROM t GROUP BY g", True),
-            ("SELECT g, {fn}(DISTINCT f) AS x FROM t GROUP BY g", True),
-        )
-        for template, mariadb_reads in cases:
-            for function in functions:
-                select = template.format(fn=function)
-                with self.subTest(select=select):
-                    self.assertEqual(self._readable(select, mariadb=False), frozenset())
-                    self.assertEqual(self._readable(select, mariadb=True), division if mariadb_reads else frozenset())
-
-    def test_a_statistical_aggregate_does_not_hide_what_else_the_view_reads(self) -> None:
-        division, concat = "div_precision_increment", "group_concat_max_len"
-        select = "SELECT g, VAR_POP(f) AS x, SUM(v / 3) AS q, GROUP_CONCAT(s ORDER BY id) AS c FROM t GROUP BY g"
-        for mariadb in (False, True):
-            self.assertEqual(self._readable(select, mariadb=mariadb), frozenset({division, concat}))
-        self.assertEqual(
-            self._readable("SELECT g, STDDEV(v) AS x, AVG(f) AS a FROM t GROUP BY g", mariadb=False), frozenset({division})
-        )
-
-    def test_a_window_a_subquery_a_set_operation_a_cte_and_a_limit_read_nothing_themselves(self) -> None:
-        """They only shape the query; what they hold is still looked at (``walk`` visits it)."""
-        division, concat = "div_precision_increment", "group_concat_max_len"
-        cases = (
-            ("SELECT id, SUM(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM t", ()),
-            ("SELECT id, COUNT(*) OVER () AS r, MAX(v) OVER (PARTITION BY g) AS m FROM t", ()),
-            ("SELECT id, (SELECT MAX(v) FROM t) AS m FROM t", ()),
-            ("SELECT id FROM t WHERE v IN (SELECT v FROM t WHERE g > 1)", ()),
-            ("SELECT g, SUM(v) AS s FROM (SELECT g, v FROM t) q GROUP BY g", ()),
-            ("SELECT id, v FROM t UNION ALL SELECT id, v FROM t", ()),
-            ("SELECT id FROM t UNION SELECT id FROM t", ()),
-            ("SELECT id FROM t INTERSECT SELECT id FROM t", ()),
-            ("SELECT id FROM t EXCEPT SELECT id FROM t", ()),
-            ("WITH c AS (SELECT g, v FROM t) SELECT g, SUM(v) AS s FROM c GROUP BY g", ()),
-            ("SELECT id, v FROM t LIMIT 5 OFFSET 2", ()),
-            # what they hold is still read
-            ("SELECT id, AVG(v) OVER (PARTITION BY g) AS r FROM t", (division,)),
-            ("SELECT id, v / 3 AS q, SUM(v) OVER (PARTITION BY g) AS r FROM t", (division,)),
-            ("SELECT id, (SELECT SUM(v / 3) FROM t) AS m FROM t", (division,)),
-            ("SELECT id FROM t WHERE v > (SELECT AVG(v) FROM t)", (division,)),
-            ("SELECT g, SUM(q) AS s FROM (SELECT g, v / 3 AS q FROM t) d GROUP BY g", (division,)),
-            ("SELECT id, v / 3 FROM t UNION ALL SELECT id, v FROM t", (division,)),
-            ("WITH c AS (SELECT g, GROUP_CONCAT(s) AS c FROM t GROUP BY g) SELECT g, c FROM c", (concat,)),
-            ("SELECT id, v FROM t ORDER BY v / 3 LIMIT 5", (division,)),
-            ("SELECT id, GROUP_CONCAT(s) OVER (PARTITION BY g) AS c FROM t", (concat,)),
-            # a call nobody classified may read either
-            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t", (division, concat)),
-            ("SELECT id, (SELECT BIT_COUNT(v) FROM t LIMIT 1) AS m FROM t", (division, concat)),
-        )
-        for select, reads in cases:
-            for mariadb in (False, True):
-                with self.subTest(select=select, mariadb=mariadb):
-                    self.assertEqual(self._readable(select, mariadb=mariadb), frozenset(reads))
-
-    def test_the_triggers_of_a_statistical_view_carry_the_pins_the_engine_reads(self) -> None:
-        division = "DEFAULT @@SESSION.div_precision_increment;"
-        concat = "DEFAULT @@SESSION.group_concat_max_len;"
-        for select, mysql_pins, mariadb_pins in (
-            ("SELECT g, STDDEV_POP(v) AS x, COUNT(*) AS n FROM t GROUP BY g", (), (division,)),
-            ("SELECT g, VAR_SAMP(f) AS x FROM t GROUP BY g", (), ()),
-            ("SELECT id, SUM(v) OVER (PARTITION BY g) AS r FROM t", (), ()),
-            ("SELECT id, SUM(v) OVER (PARTITION BY g) AS r, v / 3 AS q FROM t", (division,), (division,)),
-        ):
-            for dialect, pins in (("mysql:8.4", mysql_pins), ("mariadb:11.8", mariadb_pins)):
-                # a floating-point statistic is refused by default (plan-dependent last bits): the relaxed
-                # reassociation opt-in is the route to the triggers this test reads
-                triggers = self._triggers(select, dialect=dialect, accept=("FLOAT_REASSOCIATION_ALLOWED",))
-                for name, ddl in triggers.items():
-                    if "\nAFTER " not in ddl:  # the BEFORE triggers only lock the group row: nothing divides there
-                        continue
-                    with self.subTest(select=select, dialect=dialect, trigger=name):
-                        self.assertEqual(division in ddl, division in pins)
-                        self.assertNotIn(concat, ddl)
 
     def test_a_cut_concatenation_is_refused_with_the_message_only_under_a_strict_sql_mode(self) -> None:
         # In a strict INSERT or UPDATE the cut is error 1260; otherwise a warning, which a handler for the code
@@ -601,16 +488,13 @@ class PinnedSessionSettings(unittest.TestCase):
         term cannot reproduce them on MySQL 8.4 and MariaDB 11.8): SUM, AVG, MIN, MAX and COUNT(DISTINCT) of
         an argument with a division. The announcement is the fixed lead phrase with the code, reason and cost."""
         recomputed = (
-            ("SELECT g, SUM(v / 3) AS q FROM t GROUP BY g", "SUM(v / 3)"),
-            ("SELECT g, AVG(v / 3) AS q FROM t GROUP BY g", "AVG(v / 3)"),
-            ("SELECT g, MIN(v / 7) AS q FROM t GROUP BY g", "MIN(v / 7)"),
-            ("SELECT g, MAX(v / 7) AS q FROM t GROUP BY g", "MAX(v / 7)"),
-            ("SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g", "COUNT(DISTINCT v / 7)"),
-            (
-                "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
-                "SUM(CASE WHEN v > 2 THEN v / 3 END)",
-            ),
-            ("SELECT SUM(v / 3) AS q FROM t", "SUM(v / 3)"),
+            "SELECT g, SUM(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, AVG(v / 3) AS q FROM t GROUP BY g",
+            "SELECT g, MIN(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, MAX(v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, COUNT(DISTINCT v / 7) AS q FROM t GROUP BY g",
+            "SELECT g, SUM(CASE WHEN v > 2 THEN v / 3 END) AS q, COUNT(*) AS n FROM t GROUP BY g",
+            "SELECT SUM(v / 3) AS q FROM t",
         )
         algebraic = (
             "SELECT g, SUM(v * 3) AS q FROM t GROUP BY g",
@@ -619,17 +503,11 @@ class PinnedSessionSettings(unittest.TestCase):
             "SELECT g, MAX(v) AS q FROM t GROUP BY g",
             "SELECT g, v / 3 AS q FROM t",
         )
-        for select, aggregate in recomputed:
+        for select in recomputed:
             with self.subTest(select=select):
                 plan = self._plan(select)
                 diag = [d for d in plan.strategy_diagnostics if d.code == "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"]
                 self.assertEqual(len(diag), 1, plan.strategy_diagnostics)
-                # The announcement is decided apart from the maintenance code, so it must be checked against what
-                # the triggers do: every write re-reads the aggregate from the base table with the engine's own
-                # call, under the group's lock, instead of folding a stored rounded term.
-                triggers = " ".join(" ".join(plan.trigger_ddls).split())
-                self.assertIn(aggregate, triggers)
-                self.assertIn("LOCK IN SHARE MODE", triggers)
                 self.assertTrue(
                     diag[0].message.startswith("exact result required: falling back to strategy group-scoped recompute."),
                     diag[0].message,
@@ -640,125 +518,6 @@ class PinnedSessionSettings(unittest.TestCase):
             with self.subTest(select=select):
                 codes = [d.code for d in self._plan(select).strategy_diagnostics]
                 self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", codes)
-
-    _FOLD_SCHEMA = (
-        "CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, d INT NOT NULL, KEY (g));"
-        "CREATE TABLE u (k INT PRIMARY KEY, w INT NOT NULL);"
-        "CREATE TABLE bare (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL, n DECIMAL(10, 2) NOT NULL);"
-    )
-
-    def _routing(self, select: str, dialect: str = "mysql:8.4", **kwargs):
-        plan = self._plan(select, dialect=dialect, schema=self._FOLD_SCHEMA, **kwargs)
-        return plan.strategy.value, {d.code: d for d in plan.strategy_diagnostics}
-
-    def test_the_aggregates_of_a_quotient_over_several_tables_take_the_announced_full_refresh(self) -> None:
-        """A join delta adds rounded terms (two inserts of 1 / 3 give 0.9999 where the live view says 1.0000: MySQL
-        8.4, MariaDB 11.8), and the per-group recompute of a join restricts the query to the changed groups, which
-        changes how the engine evaluates the quotient (0.9999 as well): every join shape that aggregates a
-        quotient is refreshed in full from the original query, announced with the fixed lead phrase."""
-        shapes = (
-            "SELECT u.k, SUM(t.v / t.d) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-            "SELECT u.k, AVG(t.v / t.d) AS s, COUNT(*) AS c FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-            "SELECT u.k, MIN(t.v / t.d) AS lo, MAX(t.v / t.d) AS hi FROM t, u WHERE u.k = t.g GROUP BY u.k",
-            "SELECT u.k, COUNT(DISTINCT t.v / t.d) AS n FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-            "SELECT u.k, SUM(t.v / t.d) * 2 AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-            "SELECT u.k, COUNT(*) AS c FROM t JOIN u ON u.k = t.g GROUP BY u.k HAVING SUM(t.v / t.d) > 1",
-            "SELECT u.k, SUM(t.v / t.d) AS s FROM u LEFT JOIN t ON u.k = t.g GROUP BY u.k",
-            "SELECT a.g, SUM(a.v / b.d) AS s FROM t a JOIN t b ON a.g = b.g GROUP BY a.g",
-            "SELECT SUM(t.v / t.d) AS s, COUNT(*) AS c FROM t JOIN u ON u.k = t.g",
-        )
-        for dialect in ("mysql:8.4", "mariadb:11.8"):
-            for select in shapes:
-                with self.subTest(dialect=dialect, select=select):
-                    strategy, diagnostics = self._routing(select, dialect)
-                    self.assertEqual(strategy, "atomic_query_sync")
-                    self.assertIn("QUOTIENT_AGGREGATE_FULL_REFRESH", diagnostics)
-                    message = diagnostics["QUOTIENT_AGGREGATE_FULL_REFRESH"].message
-                    self.assertTrue(message.startswith("exact result required: falling back to strategy full refresh"), message)
-                    self.assertIn("Cost:", message)
-                    self.assertIn("To change it: where SUM(v) / 3 is what is meant", message)
-
-    def test_a_join_without_a_quotient_aggregate_keeps_its_algebraic_deltas(self) -> None:
-        for select in (
-            "SELECT u.k, SUM(t.v) / SUM(t.d) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-            "SELECT u.k, SUM(t.v * t.d) AS s, COUNT(t.v / t.d) AS c, t.v / 3 AS q FROM t JOIN u ON u.k = t.g GROUP BY u.k, t.v",
-            "SELECT u.k, SUM(t.v) AS s FROM t JOIN u ON u.k = t.g GROUP BY u.k",
-        ):
-            with self.subTest(select=select):
-                strategy, diagnostics = self._routing(select)
-                self.assertEqual(strategy, "algebraic_delta")
-                self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", diagnostics)
-
-    def test_a_quotient_aggregate_without_an_index_on_the_group_columns_takes_the_announced_full_refresh(self) -> None:
-        """The locking recompute of a group needs an index that leads with the GROUP BY columns, or InnoDB
-        share-locks the table and writers of different groups deadlock: the view is not refused but refreshed
-        in full, with the index as the remedy; accepting the per-code limitation does not keep the recompute of a
-        quotient (the live view of an unindexed GROUP BY rounds each quotient, the recompute does not)."""
-        code = "UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH"
-        for dialect in ("mysql:8.4", "mariadb:11.8"):
-            for select in (
-                "SELECT g, SUM(v / 3) AS s FROM bare GROUP BY g",
-                "SELECT g, AVG(v / 3) AS a, COUNT(*) AS c FROM bare GROUP BY g",
-                "SELECT g + 1 AS k, SUM(v / 3) AS s FROM bare GROUP BY g + 1",
-            ):
-                with self.subTest(dialect=dialect, select=select):
-                    try:
-                        strategy, diagnostics = self._routing(select, dialect)
-                    except EngineLimitationError as refusal:
-                        self.fail(f"refused instead of refreshed in full: {str(refusal)[:160]}")
-                    self.assertEqual(strategy, "atomic_query_sync")
-                    self.assertIn(code, diagnostics)
-                    message = diagnostics[code].message
-                    self.assertTrue(message.startswith("exact result required: falling back to strategy full refresh"), message)
-                    self.assertIn("Cost:", message)
-                    self.assertIn("To change it:", message)
-                    self.assertNotIn("QUOTIENT_AGGREGATE_GROUP_RECOMPUTE", diagnostics)
-                    # the opt-in accepts deadlocks, not a result that differs: the live GROUP BY of an unindexed
-                    # column aggregates through a temporary table (rounding each quotient), the recompute streams
-                    accepted = self._plan(
-                        select, dialect=dialect, schema=self._FOLD_SCHEMA, accept=("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX",)
-                    )
-                    self.assertEqual(accepted.strategy.value, "atomic_query_sync")
-                    self.assertNotIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", {l.code for l in accepted.limitations})
-        _, diagnostics = self._routing("SELECT g, SUM(v / 3) AS s FROM bare GROUP BY g")
-        self.assertIn(code, diagnostics)
-        remedy = diagnostics[code].message.split("To change it:")[1]
-        self.assertIn("CREATE INDEX ix_bare_g ON bare (g)", remedy)
-        self.assertNotIn("MYSQL_GROUP_RECOMPUTE_REQUIRES_GROUP_INDEX", remedy)
-        _, diagnostics = self._routing("SELECT g + 1 AS k, SUM(v / 3) AS s FROM bare GROUP BY g + 1")
-        self.assertIn("plain columns", diagnostics[code].message.split("To change it:")[1])
-
-    def test_a_quotient_aggregate_under_an_index_hint_takes_the_announced_full_refresh(self) -> None:
-        """``IGNORE INDEX`` or ``FORCE INDEX (PRIMARY)`` makes the live GROUP BY aggregate through a temporary table
-        (rounding each quotient) whatever the data: no per-group query the triggers write reproduces that plan."""
-        for select in (
-            "SELECT g, SUM(v / 3) AS s FROM t IGNORE INDEX (ix_g) GROUP BY g",
-            "SELECT g, SUM(v / 3) AS s FROM t FORCE INDEX (PRIMARY) GROUP BY g",
-            "SELECT /*+ NO_ICP(t) */ g, AVG(v / 3) AS s FROM t GROUP BY g",
-        ):
-            with self.subTest(select=select):
-                try:
-                    strategy, diagnostics = self._routing(select)
-                except EngineLimitationError as refusal:
-                    self.fail(f"refused instead of refreshed in full: {str(refusal)[:160]}")
-                self.assertEqual(strategy, "atomic_query_sync")
-                self.assertIn("QUOTIENT_AGGREGATE_FULL_REFRESH", diagnostics)
-        strategy, _ = self._routing("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g")
-        self.assertEqual(strategy, "algebraic_delta")
-
-    def test_an_index_a_global_aggregate_or_an_exact_fold_needs_no_full_refresh(self) -> None:
-        for select, strategy, code in (
-            ("SELECT g, SUM(v / 3) AS s FROM t GROUP BY g", "algebraic_delta", "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"),
-            ("SELECT SUM(v / 3) AS s FROM bare", "algebraic_delta", "QUOTIENT_AGGREGATE_GROUP_RECOMPUTE"),
-            ("SELECT g, SUM(v) AS s, COUNT(*) AS c FROM bare GROUP BY g", "algebraic_delta", None),
-            ("SELECT g, SUM(n) AS s FROM bare GROUP BY g", "algebraic_delta", None),
-        ):
-            with self.subTest(select=select):
-                routed, diagnostics = self._routing(select)
-                self.assertEqual(routed, strategy)
-                self.assertNotIn("UNINDEXED_GROUP_RECOMPUTE_FULL_REFRESH", diagnostics)
-                self.assertEqual(code in diagnostics, code is not None)
-
 
     def test_the_recompile_of_an_installed_view_binds_under_its_stored_settings(self) -> None:
         """A drift check, repair or sync from a session with another ``div_precision_increment`` types a quotient

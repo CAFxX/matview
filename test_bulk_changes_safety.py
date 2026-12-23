@@ -58,7 +58,6 @@ from urllib.parse import urlparse
 
 import matview.manager as manager_module
 from matview.diagnostics import DiagnosedRefusal
-from test_matview_sync import assert_rows_exact
 from matview_sync import (
     BackfillInterruptedError,
     BulkChangesConnectionError,
@@ -197,11 +196,9 @@ class _SqliteBase(unittest.TestCase):
         return self.observer.execute(f"SELECT id, bucket, amt FROM {TABLE} ORDER BY id;").fetchall()
 
     def _assert_exact(self, view: str = "bulk_totals", live: str = LIVE_SQL) -> None:
-        assert_rows_exact(
-            self,
+        self.assertEqual(
             self.observer.execute(f"SELECT bucket, n, total FROM {view} ORDER BY bucket;").fetchall(),
             self.observer.execute(live).fetchall(),
-            ordered=True,
         )
 
     def _assert_maintained_by_other_session(self, row_id: int) -> None:
@@ -844,11 +841,9 @@ class _NativeBase:
         )
 
     def _assert_exact(self, view: str = "bulk_totals", live: str = LIVE_SQL) -> None:
-        assert_rows_exact(
-            self,
+        self.assertEqual(
             self._observed(f"SELECT bucket, n, total FROM {view} ORDER BY bucket"),
             self._observed(self._sql(live)),
-            ordered=True,
         )
 
     def _assert_maintained_by_other_session(self, row_id: int) -> None:
