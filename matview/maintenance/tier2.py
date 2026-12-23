@@ -17,7 +17,6 @@ from ..engines import (
     Dialect,
     EngineSubdialect,
     UnsupportedMaterializedViewError,
-    _SQL_RESERVED_KEYWORDS,
     _sqlglot_dialect,
 )
 from ..logical_ir import (

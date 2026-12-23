@@ -23,7 +23,6 @@ import os
 import re
 import sys
 import threading
-import time
 import unittest
 import uuid
 from collections import Counter

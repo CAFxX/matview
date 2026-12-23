@@ -25,7 +25,7 @@ import os
 import unittest
 import uuid
 import warnings
-from typing import Any, Dict, FrozenSet, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 from matview_sync import (
     Dialect,

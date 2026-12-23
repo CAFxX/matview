@@ -11,7 +11,7 @@ import unittest
 
 import pytest
 
-from mixed_case_sweep import SWEEP_DML, SWEEP_NAMINGS, SWEEP_VIEWS
+from mixed_case_sweep import SWEEP_NAMINGS, SWEEP_VIEWS
 
 from matview.diagnostics import DiagnosedRefusal
 from matview_sync import (

@@ -62,7 +62,6 @@ import shutil
 import sqlite3
 import tempfile
 import threading
-import time
 import uuid
 import warnings
 from dataclasses import dataclass, field

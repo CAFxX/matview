@@ -23,7 +23,6 @@ from ..logical_ir import (
     IncrementalBackfillSpec,
     MaterializedViewPlan,
     SelectItem,
-    TableSchema,
 )
 from ..sql_frontend import (
     _find_top_level_token,

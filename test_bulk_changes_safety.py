@@ -48,7 +48,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import uuid
 import warnings

@@ -17,7 +17,7 @@ from __future__ import annotations
 import sqlite3
 import unittest
 from collections import Counter
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Sequence, Tuple
 
 from matview import Dialect, MaterializedViewManager
 from matview.engines import UnsupportedMaterializedViewError

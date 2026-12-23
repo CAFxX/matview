@@ -25,7 +25,6 @@ Run with ``MYSQL_DSN`` (the product is read from the server).
 
 from __future__ import annotations
 
-import os
 import warnings
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
