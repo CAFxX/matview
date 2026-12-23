@@ -411,7 +411,7 @@ class TestDeepImmutability(unittest.TestCase):
         ir = LogicalIR(
             raw_view=cast(Any, None), view=cast(Any, None), logical_view_name="v", db_view_name="v",
             primary_schema=schema, working_select_items=(), compound_reader_exprs=(),
-            extra_having_select_items=(), rewritten_having_clause=None,
+            rewritten_having_clause=None,
             decomposed_ok=True, effective_group_by_exprs=(),
             uall_grp_alias_map={"g": "g"}, uall_orig_item_map={},
         )

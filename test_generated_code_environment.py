@@ -3239,3 +3239,387 @@ class TestLongAggregateHelperColumnNames(unittest.TestCase):
             check("rollback")
         finally:
             pg.close()
+
+
+
+class TestPgOverlongIdentifierTruncation(unittest.TestCase):
+    """PostgreSQL truncates identifiers exceeding max_identifier_length in the
+    database's server_encoding (truncate_identifier / pg_mbcliplen). Matview
+    queries the live PostgreSQL connection via ``::name::text`` so custom
+    NAMEDATALEN and non-UTF8 encodings (LATIN1, SQL_ASCII) match the server."""
+
+    def test_offline_pg_canonicalize_honors_server_max_length_and_truncation(self) -> None:
+        from matview.binding import pg_canonicalize_overlong_identifiers
+
+        class _FakeCur:
+            def __init__(self, max_len: int, trunc_fn: Any) -> None:
+                self._max_len = max_len
+                self._trunc_fn = trunc_fn
+                self._rows: list[tuple[Any, ...]] = []
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                if "max_identifier_length" in sql:
+                    self._rows = [(self._max_len,)]
+                elif "::name::text" in sql:
+                    self._rows = [(v, self._trunc_fn(v)) for v in params[0]]
+
+            def fetchone(self) -> tuple[Any, ...] | None:
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self) -> list[tuple[Any, ...]]:
+                return list(self._rows)
+
+            def close(self) -> None:
+                pass
+
+        class _FakePgConn:
+            __module__ = "psycopg2.extensions"
+            autocommit = True
+
+            def __init__(self, max_len: int, trunc_fn: Any) -> None:
+                self._max_len = max_len
+                self._trunc_fn = trunc_fn
+
+            def cursor(self) -> _FakeCur:
+                return _FakeCur(self._max_len, self._trunc_fn)
+
+        # 1) Custom NAMEDATALEN = 32 (max_identifier_length = 31): unquoted,
+        #    quoted with embedded "" and untouched string literal.
+        conn31 = _FakePgConn(31, lambda s: s.encode("utf-8")[:31].decode("utf-8", errors="ignore"))
+        lit = "literal_" + "z" * 60
+        src = f'SELECT {"c_" + "y" * 40}, "A""{"B" * 40}", \'{lit}\' FROM {"t_" + "x" * 40}'
+        got = pg_canonicalize_overlong_identifiers(conn31, src)
+        self.assertIn("c_" + "y" * 29, got)
+        self.assertNotIn("c_" + "y" * 40, got)
+        self.assertIn('"A""' + "B" * 29 + '"', got)
+        self.assertIn(f"'{lit}'", got)
+        self.assertIn("t_" + "x" * 29, got)
+
+        # 2) Server returns the identifier unchanged (e.g. LATIN1 where 35-char
+        #    "é"*35 is 35 bytes <= 63 even though UTF-8 length is 70 > 63).
+        conn_lat1 = _FakePgConn(63, lambda s: s.encode("latin-1")[:63].decode("latin-1"))
+        lat_sql = f'SELECT id, "{"é" * 35}" FROM t'
+        self.assertEqual(pg_canonicalize_overlong_identifiers(conn_lat1, lat_sql), lat_sql)
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_overlong_identifiers_maintain_exact_across_shapes(self) -> None:
+        pg = _Pg()
+        lt = "t_" + "x" * 70
+        lc = "c_" + "y" * 70
+        la = "a_" + "z" * 70
+        ls = "s_" + "w" * 70
+        lv = "v_" + "m" * 70
+        lqc = "C_" + "Q" * 70
+        lutf = "é" * 35  # 70 UTF-8 bytes -> 62 bytes (31 chars) on UTF8
+        conn = None
+        try:
+            _run(pg.admin, f"DROP SCHEMA IF EXISTS {ls} CASCADE; CREATE SCHEMA {ls};")
+            conn = pg.connect(path=f"mv_env, {ls}")
+            _run(conn, f"CREATE TABLE mv_env.{lt} (id INT PRIMARY KEY, g INT NOT NULL)")
+            _run(
+                conn,
+                f'CREATE TABLE mv_env.b (id INT PRIMARY KEY, g INT NOT NULL, {lc} INT NOT NULL, '
+                f'"{lqc}" INT NOT NULL, "{lutf}" INT NOT NULL)',
+            )
+            _run(conn, f"CREATE TABLE {ls}.b2 (id INT PRIMARY KEY, g INT NOT NULL)")
+            _run(conn, f"INSERT INTO mv_env.{lt} VALUES (1, 10), (2, 20)")
+            _run(
+                conn,
+                "INSERT INTO mv_env.b VALUES (1, 1, 10, 100, 1000), (2, 1, 20, 200, 2000), (3, 2, 30, 300, 3000)",
+            )
+            _run(conn, f"INSERT INTO {ls}.b2 VALUES (1, 100), (2, 200)")
+            conn.commit()
+
+            shapes = {
+                "v_sole_lt": f"SELECT id, g FROM {lt}",
+                "v_bare_lc": f"SELECT id, {lc} FROM b",
+                "v_sum_lc": f"SELECT g, SUM({lc}) AS s FROM b GROUP BY g",
+                "v_grp_lc": f"SELECT {lc}, COUNT(*) AS c FROM b GROUP BY {lc}",
+                "v_expr_a": f"SELECT id, {lc} + 1 AS s FROM b",
+                "v_expr_b": f"SELECT id, CASE WHEN {lc} > 15 THEN 1 ELSE 0 END AS f FROM b",
+                "v_expr_c": f"SELECT {lc} % 2 AS k, COUNT(*) AS c FROM b GROUP BY {lc} % 2",
+                "v_alias_d": f"SELECT g AS {la}, COUNT(*) AS c FROM b GROUP BY {la}",
+                "v_union_e": f"SELECT id, g FROM {lt} UNION ALL SELECT id, g FROM b",
+                "v_cte": f"WITH c AS (SELECT id, {lc} AS v FROM b) SELECT id, v FROM c",
+                "v_subq_lt": f"SELECT id, g FROM (SELECT id, g FROM {lt}) s",
+                "v_long_schema": f"SELECT b.id, b2.g FROM b JOIN {ls}.b2 ON b.id = b2.id",
+                "v_quoted_lc": f'SELECT id, "{lqc}" FROM b',
+                "v_utf8_lc": f'SELECT id, "{lutf}" FROM b',
+                lv: f"SELECT id, g FROM {lt}",
+            }
+
+            mgr = pg.manager(conn)
+            for vn, body in shapes.items():
+                live_vn = f"live_{vn}"[:63]
+                _run(conn, f"CREATE VIEW mv_env.{live_vn} AS {body}")
+                conn.commit()
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")
+                    mgr.register_view(f"CREATE VIEW {vn} AS {body}")
+
+            def check(step: str) -> None:
+                for vn in shapes:
+                    live_vn = f"live_{vn}"[:63]
+                    self.assertEqual(
+                        _typed(conn, f"SELECT * FROM {vn}"),
+                        _typed(conn, f"SELECT * FROM mv_env.{live_vn}"),
+                        f"{vn} after {step}",
+                    )
+
+            check("populate")
+            _run(conn, f"INSERT INTO mv_env.{lt} VALUES (3, 30)")
+            _run(conn, "INSERT INTO mv_env.b VALUES (4, 2, 40, 400, 4000)")
+            _run(conn, f"INSERT INTO {ls}.b2 VALUES (3, 300)")
+            conn.commit()
+            check("insert")
+
+            _run(conn, f"UPDATE mv_env.{lt} SET g = 99 WHERE id = 1")
+            _run(conn, f'UPDATE mv_env.b SET {lc} = 55, "{lqc}" = 555, "{lutf}" = 5555 WHERE id = 2')
+            _run(conn, f"UPDATE {ls}.b2 SET g = 999 WHERE id = 2")
+            conn.commit()
+            check("update")
+
+            _run(conn, f"DELETE FROM mv_env.{lt} WHERE id = 2")
+            _run(conn, "DELETE FROM mv_env.b WHERE id = 3")
+            _run(conn, f"DELETE FROM {ls}.b2 WHERE id = 1")
+            conn.commit()
+            check("delete")
+
+            _run(conn, "INSERT INTO mv_env.b VALUES (9, 9, 99, 999, 9999)")
+            conn.rollback()
+            check("rollback")
+
+            drift = mgr.check_schema_drift()
+            self.assertTrue(all(v == "ok" for v in drift.values()), drift)
+            conn.rollback()
+            # Name-only lifecycle calls with the overlong view name resolve to the truncated catalog key.
+            self.assertTrue(mgr.drop_view(lv))
+        finally:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                    conn.close()
+                except Exception:
+                    pass
+            try:
+                _run(pg.admin, f"DROP SCHEMA IF EXISTS {ls} CASCADE")
+            except Exception:
+                pass
+            pg.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_latin1_and_sql_ascii_overlong_identifiers(self) -> None:
+        import psycopg2
+
+        assert PG_DSN is not None
+        admin = psycopg2.connect(PG_DSN)
+        admin.autocommit = True
+        dbs = ("mv_env_lat1", "mv_env_sqlascii")
+        try:
+            # --- 1. LATIN1 database: "é"*35 is 35 bytes (NOT truncated) and
+            # must NOT collide with sibling column "é"*31; "é"*70 truncates to 63 chars.
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_lat1")
+                cur.execute(
+                    "CREATE DATABASE mv_env_lat1 ENCODING 'LATIN1' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_lat1")
+            try:
+                c31, c35, c70 = "é" * 31, "é" * 35, "é" * 70
+                _run(
+                    conn,
+                    f'CREATE TABLE t (id INT PRIMARY KEY, "{c31}" INT NOT NULL, '
+                    f'"{c35}" INT NOT NULL, "{c70}" INT NOT NULL)',
+                )
+                _run(conn, "INSERT INTO t VALUES (1, 111, 999, 777), (2, 222, 888, 666)")
+                _run(conn, f'CREATE VIEW live_35 AS SELECT id, "{c35}" FROM t')
+                _run(conn, f'CREATE VIEW live_70 AS SELECT id, "{c70}" FROM t')
+                conn.commit()
+                mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+                mgr.register_view(f'CREATE VIEW v_35 AS SELECT id, "{c35}" FROM t')
+                mgr.register_view(f'CREATE VIEW v_70 AS SELECT id, "{c70}" FROM t')
+
+                def check_lat(step: str) -> None:
+                    self.assertEqual(
+                        _typed(conn, "SELECT * FROM v_35"),
+                        _typed(conn, "SELECT * FROM live_35"),
+                        f"LATIN1 v_35 after {step}",
+                    )
+                    self.assertEqual(
+                        _typed(conn, "SELECT * FROM v_70"),
+                        _typed(conn, "SELECT * FROM live_70"),
+                        f"LATIN1 v_70 after {step}",
+                    )
+
+                check_lat("populate")
+                _run(conn, "INSERT INTO t VALUES (3, 333, 555, 444)")
+                conn.commit()
+                check_lat("insert")
+                _run(conn, f'UPDATE t SET "{c35}" = 1234, "{c70}" = 5678 WHERE id = 1')
+                conn.commit()
+                check_lat("update")
+                _run(conn, "DELETE FROM t WHERE id = 2")
+                conn.commit()
+                check_lat("delete")
+                _run(conn, "INSERT INTO t VALUES (9, 1, 2, 3)")
+                conn.rollback()
+                check_lat("rollback")
+            finally:
+                conn.rollback()
+                conn.close()
+
+            # --- 2. SQL_ASCII database: short sibling column + >63-byte column & table.
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_sqlascii")
+                cur.execute(
+                    "CREATE DATABASE mv_env_sqlascii ENCODING 'SQL_ASCII' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_sqlascii")
+            try:
+                lt = "t_" + "x" * 70
+                c60 = "c_" + "y" * 58
+                c70 = "c_" + "y" * 68
+                _run(
+                    conn,
+                    f"CREATE TABLE {lt} (id INT PRIMARY KEY, {c60} INT NOT NULL, {c70} INT NOT NULL)",
+                )
+                _run(conn, f"INSERT INTO {lt} VALUES (1, 10, 100), (2, 20, 200)")
+                _run(conn, f"CREATE VIEW live_asc AS SELECT id, {c60}, {c70} FROM {lt}")
+                conn.commit()
+                mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+                mgr.register_view(f"CREATE VIEW v_asc AS SELECT id, {c60}, {c70} FROM {lt}")
+
+                def check_asc(step: str) -> None:
+                    self.assertEqual(
+                        _typed(conn, "SELECT * FROM v_asc"),
+                        _typed(conn, "SELECT * FROM live_asc"),
+                        f"SQL_ASCII v_asc after {step}",
+                    )
+
+                check_asc("populate")
+                _run(conn, f"INSERT INTO {lt} VALUES (3, 30, 300)")
+                conn.commit()
+                check_asc("insert")
+                _run(conn, f"UPDATE {lt} SET {c70} = 999 WHERE id = 1")
+                conn.commit()
+                check_asc("update")
+                _run(conn, f"DELETE FROM {lt} WHERE id = 2")
+                conn.commit()
+                check_asc("delete")
+                _run(conn, f"INSERT INTO {lt} VALUES (9, 1, 2)")
+                conn.rollback()
+                check_asc("rollback")
+            finally:
+                conn.rollback()
+                conn.close()
+        finally:
+            with admin.cursor() as cur:
+                for db in dbs:
+                    cur.execute(f"DROP DATABASE IF EXISTS {db}")
+            admin.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_canonicalize_probe_keeps_caller_transaction_and_honors_euc_jp(self) -> None:
+        import psycopg2
+
+        assert PG_DSN is not None
+        admin = psycopg2.connect(PG_DSN)
+        admin.autocommit = True
+        dbs = ("mv_env_lat1_tx", "mv_env_eucjp")
+        try:
+            # 1) LATIN1 database with client_encoding UTF8 and an open caller
+            #    transaction: an untranslatable identifier (€ * 22) must not
+            #    abort the caller's transaction or raise a raw driver error;
+            #    generate_materialized_view refuses with UnsupportedMaterializedViewError
+            #    and the caller's uncommitted row survives commit().
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_lat1_tx")
+                cur.execute(
+                    "CREATE DATABASE mv_env_lat1_tx ENCODING 'LATIN1' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_lat1_tx")
+            try:
+                _run(conn, "CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL)")
+                _run(conn, "CREATE TABLE w (v INT PRIMARY KEY)")
+                conn.commit()
+                _run(conn, "INSERT INTO w VALUES (42)")
+                euro22 = "€" * 22
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(
+                        conn,
+                        f'CREATE VIEW mv AS SELECT id, x AS "{euro22}" FROM t',
+                        dialect=Dialect.POSTGRES,
+                    )
+                conn.commit()
+                self.assertEqual(_run(conn, "SELECT v FROM w"), [(42,)])
+                # The same with an explicit BEGIN on an autocommit connection, with
+                # a UTF8 client so that the server (not the driver) rejects the name.
+                conn.rollback()
+                conn.set_client_encoding("UTF8")
+                conn.autocommit = True
+                _run(conn, "BEGIN")
+                _run(conn, "INSERT INTO w VALUES (43)")
+                with self.assertRaises(UnsupportedMaterializedViewError):
+                    generate_materialized_view(
+                        conn,
+                        f'CREATE VIEW mv AS SELECT id, x AS "{euro22}" FROM t',
+                        dialect=Dialect.POSTGRES,
+                    )
+                _run(conn, "COMMIT")
+                self.assertEqual(_run(conn, "SELECT v FROM w ORDER BY v"), [(42,), (43,)])
+                conn.autocommit = False
+            finally:
+                conn.rollback()
+                conn.close()
+
+            # 2) EUC_JP database: "é" is 3 bytes in EUC_JP (25 * 3 = 75 > 63
+            #    bytes, though only 50 bytes in UTF-8), so the server truncates
+            #    "é"*25 to 21 chars (63 bytes). Registration and maintenance must
+            #    match the live view in names, types, and rows.
+            with admin.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS mv_env_eucjp")
+                cur.execute(
+                    "CREATE DATABASE mv_env_eucjp ENCODING 'EUC_JP' "
+                    "LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                )
+            conn = psycopg2.connect(PG_DSN, dbname="mv_env_eucjp")
+            try:
+                c25 = "é" * 25
+                _run(conn, f'CREATE TABLE t (id INT PRIMARY KEY, "{c25}" INT NOT NULL)')
+                _run(conn, "INSERT INTO t VALUES (1, 10), (2, 20)")
+                _run(conn, f'CREATE VIEW live_ejp AS SELECT id, "{c25}" FROM t')
+                conn.commit()
+                mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+                mgr.register_view(f'CREATE VIEW v_ejp AS SELECT id, "{c25}" FROM t')
+
+                def check_ejp(step: str) -> None:
+                    self.assertEqual(
+                        _typed(conn, "SELECT * FROM v_ejp"),
+                        _typed(conn, "SELECT * FROM live_ejp"),
+                        f"EUC_JP v_ejp after {step}",
+                    )
+
+                check_ejp("populate")
+                _run(conn, "INSERT INTO t VALUES (3, 30)")
+                conn.commit()
+                check_ejp("insert")
+                _run(conn, f'UPDATE t SET "{c25}" = 99 WHERE id = 1')
+                conn.commit()
+                check_ejp("update")
+                _run(conn, "DELETE FROM t WHERE id = 2")
+                conn.commit()
+                check_ejp("delete")
+                _run(conn, "INSERT INTO t VALUES (9, 999)")
+                conn.rollback()
+                check_ejp("rollback")
+            finally:
+                conn.rollback()
+                conn.close()
+        finally:
+            with admin.cursor() as cur:
+                for db in dbs:
+                    cur.execute(f"DROP DATABASE IF EXISTS {db}")
+            admin.close()

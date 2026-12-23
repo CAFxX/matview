@@ -1,0 +1,19 @@
+# 0003: PostgreSQL drift after `apply_schema_ddl` is found by a catalog before/after diff, not by recognising the script's text
+
+- Status: accepted (landed in train 5, PR 490)
+- Who: lead, ordering "round 5" of the B5 fix agent (message 2026-12-18 ~11:10 UTC); implemented by the B5 agent; reviewed by an independent Opus reviewer
+- When: 2026-12-18
+- What: inside `apply_schema_ddl`, snapshot the catalog for every relation a registered view reads, inside the script's own transaction, before and after the script (`relfilenode`, `relname`, `relkind` and every `pg_attribute` slot including dropped slots). Any difference marks the views drifted and `sync_views` rebuilds them. The recognisers that read the script's text or tokens, and their tests and mutants, are deleted. Transaction control inside a script is handled by comparing `txid_current()` before and after, not by refusing it.
+- Why: B5's text-based detection of table-rewriting scripts was bypassed in each of the first four review rounds: sqlglot parsing a multi-action `ALTER` as an opaque `Command`, `ADD CONSTRAINT .. USING INDEX`, keyword-named tables, `DROP COLUMN`. The lead judged this the class of classifier the retrospective lessons say to avoid, and replaced the design instead of patching a fifth spelling. By construction the diff also covers rewrites made from `DO` blocks and functions.
+- Evidence:
+  - VERIFIED (independent, native): round-5/6 Opus reviewer re-ran every earlier repro on PostgreSQL 18.7 and 15, injected four faults (drop `relfilenode`, drop the column slots, skip the txid check, reuse the before-snapshot as after-snapshot) and the tests caught each; all 473 master mutant names were confirmed present by parsing `mutation_testing.py` with `ast` ([reviewer journal](../journal/2026-12-18-opus-review-of-b5-pg-drift-fixes-a00d8cdf.md), report 5).
+  - VERIFIED (author, reproduced by the reviewer): the net size went down (-260 lines) because 23 text-recogniser mutants and their code were deleted ([author journal](../journal/2026-12-18-fix-batch-b5-postgresql-p1-af131444.md)).
+  - VERIFIED: the four per-round bypasses are in the reviewer's reports and the lead's send-back messages, verbatim, in the two journals above.
+  - Known residual, recorded in TODO: a same-type rewrite or a column drop-and-re-add made outside `apply_schema_ddl` stays invisible to `check_schema_drift` (would need a superuser event trigger); documented in GUIDE.
+- Alternatives rejected:
+  - Writing the drift mark before the script runs (lead's first suggestion): the agent showed a mark written first is lost if the script itself rolls back.
+  - Refusing scripts that contain transaction control (round-2 design): replaced by the txid comparison once the diff design made refusal unnecessary.
+  - Patching the recogniser a fifth time.
+- Verification: round-5 review was SEND-BACK for four concrete items (55 master mutants deleted by a conflict resolved "taking one side"; statements after the script's own `COMMIT` silently rolled back; mark lost when a script fails after its own commit; per-DDL cost of 2938 queries against 2092); all four were fixed and round 6 returned MERGE with no new defect. An earlier read-only adversarial review by a depth-2 reviewer ([journal](../journal/2026-12-18-opus-review-of-pg-drift-change-ab4d1c1f.md)) found 4 P0 in the text-based design, which is the evidence that motivated the redesign.
+- Journals: [B5 fix agent](../journal/2026-12-18-fix-batch-b5-postgresql-p1-af131444.md), [B5 Opus reviewer](../journal/2026-12-18-opus-review-of-b5-pg-drift-fixes-a00d8cdf.md), [depth-2 adversarial review of the text-based design](../journal/2026-12-18-opus-review-of-pg-drift-change-ab4d1c1f.md), [train 5 assembler](../journal/2026-12-18-assemble-merge-train-5-aab8ce04.md)
+- Commits / PRs: PR 490; master commits d97a6931 (catalog comparison), 223158d2 (deletes the text readers), 71dc3014, 45fd3c47, 397e0055
