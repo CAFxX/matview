@@ -31,7 +31,7 @@ from matview import Dialect, MaterializedViewManager, generate_materialized_view
 from matview.diagnostics import SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT, DiagnosedRefusal
 from matview.dialects.sqlite import SQLiteDialectMixin
 from matview.engines import EngineLimitationError, UnsupportedMaterializedViewError
-from matview.sqlite_affinity import Stored, comparable_class, output_leaves, result_storage, sqlite_result_affinity
+from matview.sqlite_affinity import Stored, comparable_class, disagreeing_columns, output_leaves, result_storage, sqlite_result_affinity
 
 #: SQLite before 3.44 reports no declared type for a CAST or a BLOB column and gives a compound select's column the
 #: affinity of its first arm; from 3.44 it reports what a comparison uses.
@@ -1324,6 +1324,32 @@ class ResultStorageTests(unittest.TestCase):
             self.assertEqual(storage(f"SELECT p FROM f {join} g USING (p)", "BLOB"), Stored.RAW, join)
         # the compound of the same two columns keeps the pairs found for it (a REAL column keeps an INTEGER arm)
         self.assertEqual(storage("SELECT p FROM a UNION ALL SELECT p FROM b", "REAL"), Stored.DECLARED)
+
+    def test_a_column_that_using_merges_is_not_an_arm_of_a_compound(self) -> None:
+        """The arms of a compound whose filters are pushed into them compare by their own affinities; a column that USING
+        merges (the leaves of both tables) is one expression of no affinity of either, not two arms: a compound of it
+        with one more arm has columns that agree, which a compound of the two columns itself does not."""
+        columns = {"a": {"p": "INTEGER"}, "b": {"p": "TEXT"}}
+
+        def disagree(select: str) -> List[int]:
+            return disagreeing_columns(select, ["INTEGER"], lambda table: columns.get(table.lower()))
+
+        self.assertEqual(disagree("SELECT p FROM a UNION ALL SELECT p FROM b"), [0])
+        for join in ("FULL JOIN", "RIGHT JOIN"):
+            self.assertEqual(disagree(f"SELECT p FROM a {join} b USING (p) UNION ALL SELECT p FROM a"), [], join)
+
+    def test_an_arm_that_cannot_be_traced_disagrees_with_every_other_arm(self) -> None:
+        """A source the module cannot trace has an affinity only the engine knows: a compound with it is announced as one
+        whose arms may compare by different affinities, whatever the other arms are (an arm of a known affinity, or of
+        none)."""
+        columns = {"a": {"p": "INTEGER"}, "n": {"p": "BLOB"}}
+
+        def disagree(select: str) -> List[int]:
+            return disagreeing_columns(select, ["INTEGER"], lambda table: columns.get(table.lower()))
+
+        for other in ("SELECT p FROM a", "SELECT p FROM n", "SELECT 1"):
+            self.assertEqual(disagree(f"{other} UNION ALL SELECT p FROM unknown_table"), [0], other)
+        self.assertEqual(disagree("SELECT p FROM a UNION ALL SELECT p FROM a"), [])
 
     def test_a_using_column_behind_an_outer_join_has_the_leaves_of_both_tables(self) -> None:
         columns = {"t": {"k": "INTEGER"}, "u": {"k": "TEXT"}}

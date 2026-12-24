@@ -6361,6 +6361,20 @@ MUTANTS = (
         replacement='and leaf.affinity not in _MERGED_STABLE.get(klass, {klass}) | {"BLOB"}',
         target_test='test_sqlite_result_affinity.ResultStorageTests.test_a_merged_using_column_of_other_affinities_is_not_stored_under_the_affinity_of_the_first',
     ),
+    Mutant(
+        name='sqlite-merged-using-leaves-count-as-arms-of-a-compound',
+        source_path='matview/sqlite_affinity.py',
+        original='    if leaf.kind == "NULL" or leaf.merged:\n        return None\n',
+        replacement='    if leaf.kind == "NULL":\n        return None\n',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_a_column_that_using_merges_is_not_an_arm_of_a_compound',
+    ),
+    Mutant(
+        name='sqlite-untraceable-arm-of-a-compound-is-ignored',
+        source_path='matview/sqlite_affinity.py',
+        original='    if leaf.kind == "OTHER":\n        return "?"\n',
+        replacement='    if leaf.kind == "OTHER":\n        return None\n',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_an_arm_that_cannot_be_traced_disagrees_with_every_other_arm',
+    ),
 )
 
 
