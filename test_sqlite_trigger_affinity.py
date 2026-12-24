@@ -798,6 +798,16 @@ class PointedTests(unittest.TestCase):
             ["INSERT INTO b VALUES (1, 1, '5')", "INSERT INTO a VALUES (1, 1, 5)", "INSERT INTO a VALUES (2, 1, '5')",
              "UPDATE a SET gb = 5 WHERE id = 2", "DELETE FROM a WHERE id = 1"],
         )
+        # the same where the comparison does not decide the condition (under NOT it is not the TEXT probe of an index):
+        # the column is read without its affinity, and a NULL stays NULL
+        self.compare(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, gb BLOB); "
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, w TEXT);",
+            "SELECT a.k, COUNT(*) AS n FROM a JOIN b ON b.k = a.k AND NOT (a.gb <> b.w) GROUP BY a.k",
+            ["INSERT INTO b VALUES (1, 1, '5')", "INSERT INTO b VALUES (2, 1, NULL)", "INSERT INTO a VALUES (1, 1, 5)",
+             "INSERT INTO a VALUES (2, 1, '5')", "INSERT INTO a VALUES (3, 1, NULL)", "UPDATE a SET gb = 5 WHERE id = 2",
+             "DELETE FROM a WHERE id = 1"],
+        )
 
     def test_a_stored_aggregate_is_compared_with_a_subquery_as_the_original_does(self) -> None:
         # COUNT(*) has no affinity: against the TEXT column w it is converted to text ('5' = '05' is false), where the
