@@ -5946,6 +5946,13 @@ MUTANTS = (
         replacement="        for every_word in (False,):\n",
         target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_statement_is_quoted_only_where_sqlglot_cannot_read_it_and_only_next_to_a_dot",
     ),
+    Mutant(
+        name='select-item-tokenized-as-a-statement',
+        source_path='matview/sql_frontend.py',
+        original='        toks = _tokenize_sql(s, read=sg_d, commands=False)\n        if len(toks) >= 2 and toks[-2].token_type == SQLGlotTokenType.ALIAS:',
+        replacement='        toks = _tokenize_sql(s, read=sg_d)\n        if len(toks) >= 2 and toks[-2].token_type == SQLGlotTokenType.ALIAS:',
+        target_test='test_keyword_group_keys.SelectItemAliasTests.test_the_expression_of_an_aliased_item_does_not_swallow_the_alias',
+    ),
 )
 
 

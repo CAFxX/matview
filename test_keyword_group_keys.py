@@ -27,6 +27,8 @@ from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_k
 from matview.logical_ir import ColumnDef
 from matview.sql_frontend import (
     _is_simple_column_expr,
+    _parse_select_item,
+    _sqlglot_dialect,
     _quote_keywords_next_to_dots,
     _split_top_level,
     parseable_statement_text,
@@ -34,6 +36,7 @@ from matview.sql_frontend import (
     parse_sql_ast,
     parse_sql_expression_fragment,
 )
+import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
 from sqlglot.tokens import TokenType as SQLGlotTokenType
@@ -572,6 +575,43 @@ class BareWordTests(unittest.TestCase):
         self.assertNotIsInstance(
             parse_sql_ast("START TRANSACTION", Dialect.MYSQL), sqlglot_exp.Column
         )
+
+
+class SelectItemAliasTests(unittest.TestCase):
+    """A select item that starts with a command word (``execute AS x``) keeps its expression and its alias."""
+
+    @staticmethod
+    def _command_words(dialect: Dialect) -> List[str]:
+        tokenizer = sqlglot.Dialect.get_or_raise(_sqlglot_dialect(dialect)).tokenizer_class
+        return sorted(
+            word.lower()
+            for word, token_type in tokenizer.KEYWORDS.items()
+            if token_type in tokenizer.COMMANDS and " " not in word and word.lower() != "fetch"  # FETCH: a clause, refused
+        )
+
+    def test_the_expression_of_an_aliased_item_does_not_swallow_the_alias(self) -> None:
+        for dialect in (Dialect.SQLITE, Dialect.MYSQL, Dialect.POSTGRES):
+            words = self._command_words(dialect)
+            self.assertGreaterEqual(len(words), 9, words)  # the words come from the tokenizer, not from this test
+            for word in words:
+                for item, expression in ((f"{word} AS x", word), (f"{word} x", word), (f"{word} + 1 AS x", f"{word} + 1")):
+                    with self.subTest(dialect=dialect.value, item=item):
+                        parsed = _parse_select_item(item, 0, dialect)
+                        self.assertEqual((parsed.alias, parsed.raw_expr.strip().lower()), ("x", expression))
+
+    def test_the_generated_trigger_names_the_aliased_command_word_column(self) -> None:
+        for dialect, version, word in ((Dialect.MYSQL, "mysql:8.4", "execute"), (Dialect.SQLITE, "sqlite", "call")):
+            with self.subTest(dialect=dialect.value, word=word):
+                plan = generate_materialized_view(
+                    f"CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, {word} INTEGER);",
+                    f"CREATE VIEW v AS SELECT g, {word} AS x FROM t;",
+                    dialect=dialect,
+                    engine_version=version,
+                    accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"] if dialect == Dialect.MYSQL else [],
+                )
+                text = "\n".join(plan.trigger_ddls)
+                self.assertNotIn(" AS,", text)
+                self.assertNotIn(" AS)", text)
 
 
 class NativeSqliteGroupKeys(unittest.TestCase):

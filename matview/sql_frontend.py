@@ -3540,7 +3540,9 @@ def _parse_select_item(
     if isinstance(proj_ast, sqlglot_exp.Alias):
         alias = proj_ast.alias
         inner_node = proj_ast.this
-        toks = _tokenize_sql(s, read=sg_d)
+        # An expression fragment: a leading command word (``execute AS x``) is the name it is, not a statement
+        # that swallows the rest of the text (which cut the alias off the expression: ``execute AS``).
+        toks = _tokenize_sql(s, read=sg_d, commands=False)
         if len(toks) >= 2 and toks[-2].token_type == SQLGlotTokenType.ALIAS:
             expr = s[: toks[-2].start].strip()
         elif len(toks) >= 2:
