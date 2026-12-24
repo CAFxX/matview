@@ -679,7 +679,13 @@ class ExplicitCollationTests(unittest.TestCase):
                     for wrap in self.WRAPS:
                         for collation in ("NOCASE", "RTRIM", "BINARY"):
                             operand = wrap.format(x=literal, c=collation)
-                            for expression in (f"{column} {operator} {operand}", f"{operand} {operator} {column}"):
+                            for expression in (
+                                f"{column} {operator} {operand}",
+                                f"{operand} {operator} {column}",
+                                # the collation of a comparison is that of its operands: the value is compared by it outside
+                                f"({column} {operator} {operand}) || 'A' = '1a'",
+                                f"({operand} {operator} {column}) || 'A' IN ('1a', '0a')",
+                            ):
                                 outcome = oracle.judge(expression)
                                 judged += outcome != "invalid"
                                 if outcome not in ("same", "refused", "invalid"):
@@ -697,10 +703,12 @@ class BetweenCollationTests(unittest.TestCase):
         "NEW.x {n}BETWEEN ((NEW.rt) COLLATE RTRIM) AND 5", "NEW.x {n}BETWEEN 1 AND (NEW.rt COLLATE NOCASE)",
         "(NEW.x COLLATE NOCASE) {n}BETWEEN NEW.rt AND NEW.g", "NEW.i {n}BETWEEN 1 AND '5' COLLATE RTRIM",
         "NEW.g {n}BETWEEN NEW.nc AND NEW.rt COLLATE BINARY", "NEW.i {n}BETWEEN NEW.x AND (NEW.nc COLLATE RTRIM)",
+        "NEW.g {n}BETWEEN 'a' COLLATE NOCASE AND 9", "NEW.i {n}BETWEEN 0 AND '5' COLLATE NOCASE", "NEW.g {n}BETWEEN 'A' COLLATE RTRIM AND NEW.nc",
     )
     AROUND = (
         "iif({b}, NEW.rt, NEW.g) {n2}BETWEEN '5' AND NEW.x", "iif({b}, NEW.rt, NEW.nc) = 'A '", "coalesce({b}, NEW.rt) < NEW.nc",
         "iif({b}, NEW.rt, NEW.g) IN ('5', NEW.nc)", "printf('%s', NEW.rt) = iif({b}, NEW.rt, NEW.nc)", "({b}) = NEW.rt",
+        "({b}) || 'A' IN ('1a', '0a')", "({b}) || 'A' = '1A'",
     )
 
     def test_a_collate_of_a_bound_does_not_reach_the_expression_around_the_between(self) -> None:

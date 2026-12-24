@@ -6312,6 +6312,20 @@ MUTANTS = (
         replacement='                if False:  # the trigger row stands for the table of the view\n',
         target_test='test_sqlite_trigger_affinity.RemedyTests.test_every_refusal_names_a_remedy_and_the_remedy_is_exact',
     ),
+    Mutant(
+        name='sqlite-between-low-bound-with-a-collate-is-not-refused',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        self._require_collation_free(low)\n',
+        replacement='',
+        target_test='test_sqlite_expression_fidelity.BetweenCollationTests.test_a_collate_of_a_bound_does_not_reach_the_expression_around_the_between',
+    ),
+    Mutant(
+        name='sqlite-converted-number-literal-loses-its-collate',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='return self._in_place_of_core(node, sqlglot_exp.Literal.number(peeled.name))',
+        replacement='return sqlglot_exp.Literal.number(peeled.name)',
+        target_test='test_sqlite_expression_fidelity.ExplicitCollationTests.test_a_literal_the_rewrite_converts_keeps_its_collate',
+    ),
 )
 
 
