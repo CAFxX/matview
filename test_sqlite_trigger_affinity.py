@@ -909,6 +909,52 @@ class ReaderFilterCastTests(unittest.TestCase):
         ])
 
 
+class RemedyTests(unittest.TestCase):
+    """A refusal names a remedy, and the remedy is a view that registers and is exact (fifth review: the remedy 'a column of
+    the same table or CAST' did not work for a VALUES with a column in it, for a REAL operand against a VALUES or a list of
+    rows, nor for a list of rows with a column)."""
+
+    # (refused view, text its remedy contains, the view the remedy describes)
+    CASES = (
+        (
+            "SELECT id FROM t WHERE gi IN (VALUES (gx))",
+            "gi = gx",
+            "SELECT id FROM t WHERE gi = gx",
+        ),
+        (
+            "SELECT id FROM t WHERE gi IN (VALUES (gx), (gt))",
+            "gi = gx OR gi = gt",
+            "SELECT id FROM t WHERE gi = gx OR gi = gt",
+        ),
+        (
+            "SELECT id FROM t WHERE gr IN (VALUES (5), ('5'))",
+            "gr = 5 OR gr = '5'",
+            "SELECT id FROM t WHERE gr = 5 OR gr = '5'",
+        ),
+        (
+            "SELECT id FROM t WHERE (gr, gi) IN ((5, 1), (6, 2))",
+            "(gr, gi) = (5, 1) OR (gr, gi) = (6, 2)",
+            "SELECT id FROM t WHERE (gr, gi) = (5, 1) OR (gr, gi) = (6, 2)",
+        ),
+        (
+            "SELECT id FROM t WHERE (gt, gi) IN ((7, 0), (gx, 0))",
+            "(gt, gi) = (7, 0) OR (gt, gi) = (gx, 0)",
+            "SELECT id FROM t WHERE (gt, gi) = (7, 0) OR (gt, gi) = (gx, 0)",
+        ),
+    )
+
+    def test_every_refusal_names_a_remedy_and_the_remedy_is_exact(self) -> None:
+        for refused, text, remedy in self.CASES:
+            with self.subTest(refused=refused):
+                with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+                    Case(self, refused)
+                message = str(raised.exception)
+                self.assertIn("Remedy:", message)
+                self.assertIn(text, message.split("Remedy:", 1)[1])
+                self.assertNotIn("CAST(...", message)  # the CAST of the general remedy is refused in these shapes
+                Case(self, remedy).run()
+
+
 class RowListViewTests(unittest.TestCase):
     """``(a, b) IN ((1, 2), (x, 3))``: the engine compares every row by the affinities of the last one, so a list with a
     column or a CAST among its values is refused and a list of plain values is kept (evidence at the expression level:

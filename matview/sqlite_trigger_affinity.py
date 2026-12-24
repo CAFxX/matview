@@ -55,7 +55,13 @@ _COMPARISONS = (
 
 
 class AffinityUnresolved(Exception):
-    """An operand of a comparison with a trigger row has an affinity that is not known without running the query."""
+    """An operand of a comparison with a trigger row has an affinity that is not known without running the query.
+    ``remedy`` is the text of the equivalent written out where there is one that registers (the general remedy of the
+    refusal otherwise)."""
+
+    def __init__(self, text: str, remedy: Optional[str] = None) -> None:
+        super().__init__(text)
+        self.remedy = remedy
 
 
 class ExpressionTooLarge(AffinityUnresolved):
@@ -552,15 +558,15 @@ class _Rewriter:
             return values
         operand = self._peel(node.this)
         elements = operand.expressions if isinstance(operand, sqlglot_exp.Tuple) else [operand]
-        self._require_not_real(node, elements)
         width = len(elements)
         rows = values[0].expressions
         if any(not isinstance(row, sqlglot_exp.Tuple) or len(row.expressions) != width for row in rows):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
         listed = [row if width > 1 else row.expressions[0] for row in rows]
+        self._require_not_real(node, elements, listed)
         # a value that has an affinity of its own (a column, a CAST) is compared by it in a VALUES and by none in a list
         if any(self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions):
-            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, listed))
         node.set("expressions", listed)
         self.changed = True
         return listed
@@ -572,12 +578,27 @@ class _Rewriter:
         if any(True for _ in node.find_all(sqlglot_exp.Collate)):
             raise AffinityUnresolved(node.sql(dialect="sqlite"))
 
-    def _require_not_real(self, node: sqlglot_exp.In, elements: List[sqlglot_exp.Expr]) -> None:
+    def _written_out(self, operand: sqlglot_exp.Expr, values: List[sqlglot_exp.Expr]) -> str:
+        """``operand = value OR operand = value``: the comparisons that an ``IN`` of values stands for, each of which the
+        rewrite converts as the original's ``=`` is (the remedy of a list that the rewrite cannot compare as the engine
+        does)."""
+
+        def written(node: sqlglot_exp.Expr) -> str:
+            node = node.copy()
+            for column in node.find_all(sqlglot_exp.Column):
+                if column.table.upper() in ("NEW", "OLD"):  # the trigger row stands for the table of the view
+                    column.set("table", None)
+            return print_expression(node)
+
+        left = written(operand)
+        return " OR ".join(f"{left} = {written(value)}" for value in values)
+
+    def _require_not_real(self, node: sqlglot_exp.In, elements: List[sqlglot_exp.Expr], values: List[sqlglot_exp.Expr]) -> None:
         """A REAL operand is converted differently when it is compared with the rows of a VALUES (a list of row values is
         one) than with a list or with ``=``: the text '9007199254740993' becomes the integer for the latter and the float
         for the former (measured, test_sqlite_expression_fidelity.InListTests): not rewritten as a list of comparisons."""
         if any(self._affinities(element)[0] == "REAL" for element in elements):
-            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, values))
 
     def _in(self, node: sqlglot_exp.In) -> None:
         values = self._listed(node)
@@ -641,7 +662,7 @@ class _Rewriter:
         """``(a, b) IN ((1, 2), (3, 4))`` is ``(a, b) = (1, 2) OR (a, b) = (3, 4)``."""
         if not any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column)):
             return
-        self._require_not_real(node, self._peel(node.this).expressions)
+        self._require_not_real(node, self._peel(node.this).expressions, values)
         self._require_collation_free(node)
         # the engine compares every row by the affinities of the LAST row's elements (a list of rows is a compound select
         # of VALUES), which the comparison of each row by its own would not reproduce: a value that has an affinity of its
@@ -651,7 +672,7 @@ class _Rewriter:
         if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows) or any(
             self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions
         ):
-            raise AffinityUnresolved(node.sql(dialect="sqlite"))
+            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, values))
         _repeated(node.this)  # it is repeated for each value
         equals: List[sqlglot_exp.Expr] = [sqlglot_exp.EQ(this=node.this.copy(), expression=value.copy()) for value in values]
         joined = _joined(sqlglot_exp.Or, equals)

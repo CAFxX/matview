@@ -7866,7 +7866,12 @@ class DialectBaseMixin(MixinHost):
             raise UnsupportedMaterializedViewError(
                 f"View {self.logical_view_name!r}: a comparison of {what} with {exc} needs the affinity of that "
                 f"operand, which is not known without running the query, and what the maintenance compares has none "
-                f"of its own. Remedy: compare with a literal, a column of the same table or CAST(... AS <type>)."
+                f"of its own. Remedy: "
+                + (
+                    f"write the comparisons out, {exc.remedy} (each value is then compared as ``=`` compares it)."
+                    if exc.remedy
+                    else "compare with a literal, a column of the same table or CAST(... AS <type>)."
+                )
             ) from exc
 
     _STRICT_INT_BASE_TYPES: frozenset[str] = frozenset(
