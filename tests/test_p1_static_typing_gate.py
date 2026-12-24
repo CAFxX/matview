@@ -39,7 +39,7 @@ import matview.compiler as compiler_mod
 from matview._host import MixinHost
 from matview.compiler import IncrementalViewCompiler
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 CONFIG = json.loads((ROOT / "pyrightconfig.json").read_text())
 CI = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
 FLOOR = min(

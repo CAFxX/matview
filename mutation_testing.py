@@ -46,11 +46,11 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE_DIR = "matview"
 COPIED_FILES: Tuple[str, ...] = (
     "matview_sync.py",
-    "test_matview_sync.py",
-    "test_native_statistical_aggregates.py",
-    "test_comparison_class.py",
-    "test_avg_concurrent_maintenance.py",
-    "test_query_ast_fuzzer.py",
+    "tests/test_matview_sync.py",
+    "tests/test_native_statistical_aggregates.py",
+    "tests/test_comparison_class.py",
+    "tests/test_avg_concurrent_maintenance.py",
+    "tests/test_query_ast_fuzzer.py",
     "scripts/ci_lookup.py",
     "mixed_case_sweep.py",
 )
@@ -5348,6 +5348,8 @@ def _target_test_module(target_test: str) -> str:
 
 
 def _module_file(module: str) -> str:
+    if "." not in module and module.startswith("test_"):
+        return f"tests/{module}.py"
     return module.replace(".", "/") + ".py"
 
 
@@ -5456,10 +5458,8 @@ def _run(root: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
     census_site = str(ROOT / "scripts" / "census_site")
     env = {k: v for k, v in os.environ.items() if k != "MATVIEW_CENSUS_DIR"}
     kept = [d for d in env.get("PYTHONPATH", "").split(os.pathsep) if d and d != census_site]
-    if kept:
-        env["PYTHONPATH"] = os.pathsep.join(kept)
-    else:
-        env.pop("PYTHONPATH", None)
+    extra = [str(root), str(root / "tests")]
+    env["PYTHONPATH"] = os.pathsep.join([*extra, *kept])
     return subprocess.run(
         [sys.executable, "-B", *args],
         cwd=root,

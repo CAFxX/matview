@@ -33,7 +33,7 @@ from sqlglot.tokens import TokenType
 
 from matview import SqlLayoutError, generate_materialized_view, layout_sql
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import sql_showcase  # noqa: E402
