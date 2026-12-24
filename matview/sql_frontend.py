@@ -558,7 +558,12 @@ def _quote_keywords_next_to_dots(sql: str, tokens: Sequence[Any], dialect: Diale
         if (token.token_type == SQLGlotTokenType.VAR and not every_word) or not _is_bare_word(sql, token):
             continue
         before = tokens[index - 1].token_type == SQLGlotTokenType.DOT if index else False
-        after = index + 1 < len(tokens) and tokens[index + 1].token_type == SQLGlotTokenType.DOT
+        # ``NOT .5``: a dot followed by a number is the start of a numeric literal (``.5``), not a qualifier dot.
+        after = (
+            index + 1 < len(tokens)
+            and tokens[index + 1].token_type == SQLGlotTokenType.DOT
+            and not (index + 2 < len(tokens) and tokens[index + 2].token_type == SQLGlotTokenType.NUMBER)
+        )
         if before or after:
             name = ascii_fold(token.text) if dialect == Dialect.POSTGRES else token.text
             spans.append((token.start, token.end + 1, sqlglot_exp.to_identifier(name, quoted=True).sql(dialect=sg_dialect)))
@@ -591,22 +596,29 @@ def parse_sql_expression_fragment(sql: str, dialect: Dialect) -> Optional[sqlglo
     starts_statement = _is_bare_word(sql, tokens[0]) and tokens[0].text.lower() in _statement_words(sg_dialect)
     if quoted_text == sql and not starts_statement:
         return None
-    for text in dict.fromkeys((quoted_text, sql)):
-        try:
-            wrapped = sqlglot.parse(f"SELECT {text}", read=sg_dialect)
-        except sqlglot.errors.SqlglotError:
-            continue
-        if len(wrapped) != 1 or not isinstance(wrapped[0], sqlglot_exp.Select):
-            continue
-        select = wrapped[0]
-        projections = select.expressions
-        if (
-            {key for key, value in select.args.items() if value is not None} == {"expressions"}
-            and len(projections) == 1
-            and select.find(sqlglot_exp.Command) is None
-            and not (starts_statement and isinstance(projections[0], sqlglot_exp.Alias))
-        ):
-            return projections[0]
+    projection = _read_as_projection(quoted_text, sg_dialect)
+    if projection is None or (starts_statement and isinstance(projection, sqlglot_exp.Alias)):
+        return None
+    return projection
+
+
+def _read_as_projection(text: str, sg_dialect: str) -> Optional[sqlglot_exp.Expr]:
+    """`text` read as the one projection of ``SELECT <text>``, the position an expression fragment was cut out
+    of; None when it is not exactly one expression there (several projections, a clause, an unparsed command)."""
+    try:
+        wrapped = sqlglot.parse(f"SELECT {text}", read=sg_dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if len(wrapped) != 1 or not isinstance(wrapped[0], sqlglot_exp.Select):
+        return None
+    select = wrapped[0]
+    projections = select.expressions
+    if (
+        {key for key, value in select.args.items() if value is not None} == {"expressions"}
+        and len(projections) == 1
+        and select.find(sqlglot_exp.Command) is None
+    ):
+        return projections[0]
     return None
 
 
@@ -644,8 +656,9 @@ def parse_sql_ast(
 
     Expression fragments that begin with a statement keyword (for example
     ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
-    ``Command`` at statement level) are read in expression position first
-    (`parse_sql_expression_fragment`), before checking for unparsed ``Command`` nodes.
+    ``Command`` at statement level) are read in expression position (`parse_sql_expression_fragment`),
+    and so is any fragment that the statement-level parse turns into a ``Command`` (`_read_as_projection`),
+    before the remaining ``Command`` nodes are refused.
 
     Unless ``allow_command=True`` (used only when scanning schema DDL for
     ``CREATE TABLE`` / ``CREATE INDEX`` statements while skipping unrelated DDL
@@ -661,6 +674,12 @@ def parse_sql_ast(
             return _parse_bare_word(sql.strip(), sg_d)
     ast = sqlglot.parse_one(sql, read=sg_d)
     if not allow_command:
+        if isinstance(ast, sqlglot_exp.Command):
+            # Read as a statement, a fragment can begin an unparsed command (``if.k``, ``if + 1``: ``IF`` is
+            # a function name to the parser); as the projection it was cut out of, it is an expression.
+            projection = _read_as_projection(sql, sg_d)
+            if projection is not None:
+                return projection
         cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)
         if cmd is not None:
             raise UnsupportedMaterializedViewError(

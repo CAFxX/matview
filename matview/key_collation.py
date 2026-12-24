@@ -37,8 +37,8 @@ import sqlglot
 import sqlglot.errors
 from sqlglot import exp as E
 
-from .engines import Dialect, _sqlglot_dialect
-from .sql_frontend import parse_sql_expression_fragment
+from .engines import Dialect, UnsupportedMaterializedViewError
+from .sql_frontend import parse_sql_ast
 from .logical_ir import ColumnDef
 from .sql_type_text import parse_type_text, type_head_word
 
@@ -102,8 +102,8 @@ def _child_expressions(node: E.Expr):
 def classify_sqlite_key(sql: str, resolve: ColumnResolver) -> KeyClass:
     """Collation a SQLite key expression compares under (see module docstring)."""
     try:
-        root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.SQLITE))
-    except sqlglot.errors.SqlglotError as exc:
+        root = parse_sql_ast(sql, Dialect.SQLITE)
+    except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError) as exc:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
@@ -263,8 +263,8 @@ def mysql_binary_string_source(node: E.Expr, resolve: ColumnResolver) -> Optiona
 def classify_mysql_key(sql: str, resolve: ColumnResolver, dialect: Dialect = Dialect.MYSQL) -> KeyClass:
     """Whether a MySQL/MariaDB key expression is character-valued (see module docstring)."""
     try:
-        root = parse_sql_expression_fragment(sql, dialect) or sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
-    except sqlglot.errors.SqlglotError as exc:
+        root = parse_sql_ast(sql, dialect)
+    except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError) as exc:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
