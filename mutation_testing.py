@@ -6277,6 +6277,13 @@ MUTANTS = (
         replacement='        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows):\n',
         target_test='test_sqlite_expression_fidelity.InListTests.test_a_list_of_row_values_is_compared_by_the_affinities_of_its_last_row',
     ),
+    Mutant(
+        name='sqlite-reader-view-reads-the-filter-with-the-types-of-sqlglot',
+        source_path='matview/sql_frontend.py',
+        original='        return parse_expression(sql)\n',
+        replacement='        return parse_sql_ast(sql, dialect=dialect)\n',
+        target_test='test_sqlite_trigger_affinity.ReaderFilterCastTests.test_a_having_that_compares_with_a_cast_of_any_type_is_kept_as_written',
+    ),
 )
 
 

@@ -914,13 +914,24 @@ def build_create_view_sql(
     derived table is not updatable or insertable.
     """
     sg_dialect = _sqlglot_dialect(dialect)
-    proj_nodes = [parse_sql_ast(expr, dialect=dialect) for expr in select_exprs]
+
+    def parse(sql: str) -> sqlglot_exp.Expr:
+        if dialect != Dialect.SQLITE:
+            return parse_sql_ast(sql, dialect=dialect)
+        # sqlglot's SQLite reads the type of a CAST as its own (``STRING`` is ``TEXT``, ``DATE`` and ``JSON`` are calls of
+        # functions) and prints that, which is another expression for the engine (``CAST('1' AS STRING)`` has the NUMERIC
+        # affinity): the fragments are read with the types and the functions as they were written
+        from .sqlite_expression import parse_expression
+
+        return parse_expression(sql)
+
+    proj_nodes = [parse(expr) for expr in select_exprs]
     source: sqlglot_exp.Expr = _ast_table_expr(from_table, dialect)
     if derived_source:
         source = sqlglot_exp.select(sqlglot_exp.Star()).from_(source).subquery(alias=source.this.copy())
     query = sqlglot_exp.select(*proj_nodes).from_(source)
     if where_sql:
-        query = query.where(parse_sql_ast(where_sql, dialect=dialect))
+        query = query.where(parse(where_sql))
     props = None
     if algorithm:
         props = sqlglot_exp.Properties(

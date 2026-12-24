@@ -891,6 +891,24 @@ class TruthTestViewTests(unittest.TestCase):
         ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
 
 
+class ReaderFilterCastTests(unittest.TestCase):
+    """The reader view of a grouped view applies the HAVING to the store: its text is built from the filter, which must
+    keep the type of a CAST as it was written (``CAST('1' AS STRING)`` has the NUMERIC affinity, sqlglot reads it as TEXT;
+    ``DATE`` and ``JSON`` it reads as calls of functions): the fifth review's N3, with every type name that SQLite takes."""
+
+    TYPES = (
+        "STRING", "JSON", "DATE", "DATETIME", "TIMESTAMP", "TIME", "BYTEA", "BINARY", "VARBINARY(4)", "TEXT", "INTEGER", "INT", "REAL",
+        "NUMERIC", "BLOB", "VARCHAR(5)", "DOUBLE PRECISION", "DECIMAL(10, 2)", "BOOLEAN", "FLOAT", "CLOB", "XML", "UUID",
+    )
+
+    def test_a_having_that_compares_with_a_cast_of_any_type_is_kept_as_written(self) -> None:
+        ComparisonTests.run_all(self, [  # type: ignore[arg-type]  # a method of no state but ``subTest``
+            f"SELECT gi, COUNT(*) AS c FROM t GROUP BY gi HAVING COUNT(*) {operator} CAST({value} AS {kind})"
+            for kind in self.TYPES
+            for operator, value in (("=", "'1'"), ("IS", "1"))
+        ])
+
+
 class RowListViewTests(unittest.TestCase):
     """``(a, b) IN ((1, 2), (x, 3))``: the engine compares every row by the affinities of the last one, so a list with a
     column or a CAST among its values is refused and a list of plain values is kept (evidence at the expression level:
