@@ -104,6 +104,10 @@ Agent ids are not recorded in the saved files below (the runs wrote their own jo
 - [Adversarial review of fix/b12b @1dcc0efa, third look](journal/2026-12-22-review-of-fix-b12b-third-look.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
 - [Adversarial review of fix/b12b @687eb9c0, fourth look (b12c)](journal/2026-12-22-review-of-fix-b12b-fourth-look.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
 - [Adversarial review of fix/b13 @a0321ca7 (regressions found by the audit)](journal/2026-12-22-review-of-fix-b13.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of PR 498 @f09fbd4f (PostgreSQL transition-table name collisions)](journal/2026-12-22-review-of-pr-498-transition-tables.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of PRs 499 and 500](journal/2026-12-22-review-of-prs-499-and-500.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Adversarial review of fix/p500 @3a48b1f3 (rework of PR 500), first look](journal/2026-12-22-review-of-fix-p500-first-look.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
+- [Delta adversarial review of fix/p500 @c81801da, second look](journal/2026-12-22-review-of-fix-p500-delta.md): opus, depth 1, 1 report(s), 0 follow-up(s), agent id not recorded
 
 ## PROVENANCE MISSING
 
