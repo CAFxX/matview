@@ -673,5 +673,23 @@ class TextKeyProbeCostTests(SqliteCostTestCase):
                         self.assert_view_matches(conn, "mv", view, f"after {statement}")
 
 
+class ReaderJoinReadCostTests(SqliteCostTestCase):
+    """A join from the base table to the reader view reads the store by its primary key: the store's key column has the
+    affinity of the view's column (a BLOB column would not be searched by ``v.k = o.k``, which applies INTEGER affinity
+    to it: 114,831 steps at 20,000 rows on master, hunt 2026-12-24, showcase 03-customer_order_stats)."""
+
+    def test_a_join_from_the_base_table_searches_the_store_by_its_key(self) -> None:
+        view = "SELECT customer_id, COUNT(*) AS order_count FROM orders GROUP BY customer_id HAVING COUNT(*) >= 2"
+        conn = new_db("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL) STRICT;")
+        conn.executemany("INSERT INTO orders VALUES (?, ?)", [(i, i % 5000) for i in range(1, 20001)])
+        conn.commit()
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW stats AS {view};")
+        read = "SELECT o.id, v.order_count FROM orders AS o JOIN stats AS v ON v.customer_id = o.customer_id WHERE o.id BETWEEN 500 AND 520"
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + read)]
+        self.assertTrue(any("USING PRIMARY KEY (customer_id=?)" in step for step in plan), plan)
+        self.assertLessEqual(vm_steps(conn, read), 2000)
+        self.assertEqual(typed_rows(conn, read), typed_rows(conn, read.replace("stats AS v", f"({view}) AS v")))
+
+
 if __name__ == "__main__":
     unittest.main()
