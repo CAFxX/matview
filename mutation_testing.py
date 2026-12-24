@@ -6347,6 +6347,13 @@ MUTANTS = (
         replacement='"NEW")',
         target_test='test_sqlite_maintenance_cost.TextKeyProbeCostTests.test_the_probe_of_an_untyped_key_into_a_text_column_uses_the_index_and_is_exact',
     ),
+    Mutant(
+        name='sqlite-printed-chain-of-bitwise-not-is-not-separated',
+        source_path='matview/sqlite_expression.py',
+        original='        inner.set("this", sqlglot_exp.Paren(this=inner.this))\n',
+        replacement='        pass\n',
+        target_test='test_sqlite_expression_fidelity.UnaryChainTests.test_every_chain_of_prefix_operators_is_evaluated_as_the_original_is_or_refused',
+    ),
 )
 
 

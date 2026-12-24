@@ -116,6 +116,10 @@ def print_expression(node: sqlglot_exp.Expr) -> str:
         if negated is enclosed:
             return spelled
         negated.replace(replacement)
+    # sqlglot prints ``~ ~b`` as ``~~b``, which its tokenizer reads as the operator LIKE of PostgreSQL: the inner one is
+    # written in parentheses (the same expression for SQLite)
+    for inner in [n for n in enclosed.find_all(sqlglot_exp.BitwiseNot) if isinstance(n.this, sqlglot_exp.BitwiseNot)]:
+        inner.set("this", sqlglot_exp.Paren(this=inner.this))
     return _matview_generate(enclosed, "sqlite")
 
 

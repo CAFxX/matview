@@ -16,6 +16,7 @@ import unittest
 import warnings
 from typing import Any, List, Optional, Sequence
 
+from sqlglot import errors as sqlglot_errors
 from matview import Dialect, MaterializedViewManager
 from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, exact_comparisons, original_affinity
 from matview.sqlite_expression import (
@@ -724,6 +725,35 @@ class BetweenCollationTests(unittest.TestCase):
                             different.append(outcome)
         self.assertEqual(different[:3], [])
         self.assertGreater(refused, 0)
+
+
+class UnaryChainTests(unittest.TestCase):
+    """A chain of prefix operators is printed so that it reads back as the same chain: sqlglot prints ``~ ~ b`` as ``~~b``,
+    which its own tokenizer reads as the operator LIKE of PostgreSQL (the fifth review: ``- ~ ~ b = a`` was a ParseError of
+    the rewrite, not a refusal), and ``- -b`` as it is, as ``--b`` would be a comment."""
+
+    PREFIXES = ("-", "+", "~", "NOT", "- -", "~ ~", "- ~ ~", "~ - ~", "+ ~ ~", "NOT ~ ~", "~ ~ ~", "- + -")
+
+    def test_every_chain_of_prefix_operators_is_evaluated_as_the_original_is_or_refused(self) -> None:
+        oracle = RowOracle()
+        different, judged = [], 0
+        for prefix in self.PREFIXES:
+            for operand in ("NEW.g", "NEW.i", "NEW.x"):
+                for expression in (
+                    f"{prefix} {operand} = NEW.g",
+                    f"NEW.g = {prefix} {operand}",
+                    f"{prefix} {operand} < 5",
+                    f"CASE WHEN {prefix} {operand} IS NULL THEN 1 ELSE {prefix} {operand} = 3 END",
+                ):
+                    try:
+                        outcome = oracle.judge(expression)
+                    except sqlglot_errors.ParseError as error:  # the rewrite printed what it cannot read back
+                        outcome = f"{expression}: {str(error).splitlines()[0]}"
+                    judged += outcome != "invalid"
+                    if outcome not in ("same", "refused", "invalid"):
+                        different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(judged, 100)
 
 
 class OperatorMixTests(unittest.TestCase):
