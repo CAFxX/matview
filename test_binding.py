@@ -1745,6 +1745,133 @@ class StatementKeywordColumnTests(unittest.TestCase):
         os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"),
         "POSTGRES_DSN or MYSQL_DSN not set",
     )
+    def test_native_statement_keyword_columns_match_live_view(self) -> None:
+        from matview.engines import MaintenanceStrategy
+        from matview_sync import MaterializedViewManager
+
+        for h in _native("postgres", "mysql", "mariadb"):
+            with self.subTest(engine=h.label):
+                tag = uuid.uuid4().hex[:8]
+                conn = h.connect()
+                try:
+                    if isinstance(h, PostgresHarness):
+                        conn.autocommit = True
+                        cur = conn.cursor()
+                        cur.execute(f"CREATE SCHEMA h2204_{tag}")
+                        cur.execute(f"SET search_path TO h2204_{tag}")
+                        conn.autocommit = False
+                        cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, set INT, start INT)")
+                        cur.execute("INSERT INTO t VALUES (1, 1, 10, 100), (2, 1, -5, 200), (3, 2, -1, 100)")
+                        conn.commit()
+
+                        mgr = MaterializedViewManager(conn)
+                        views = [
+                            ("v_hmax", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MAX(set) > 0"),
+                            ("v_hmin", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MIN(set) > -10"),
+                            ("v_hsum", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING SUM(set) > 0"),
+                            ("v_start", "SELECT start, COUNT(*) AS n FROM t GROUP BY start"),
+                        ]
+                        for name, sel in views:
+                            mgr.register_view(f"CREATE VIEW {name} AS {sel}")
+                            cur = conn.cursor()
+                            cur.execute(f"CREATE VIEW live_{name} AS {sel}")
+                            conn.commit()
+
+                        def _check_pg(step: str) -> None:
+                            c = conn.cursor()
+                            for name, _ in views:
+                                c.execute(f"SELECT * FROM {name}")
+                                mv_rows = sorted(c.fetchall())
+                                mv_cols = [d[0].lower() for d in c.description]
+                                c.execute(f"SELECT * FROM live_{name}")
+                                live_rows = sorted(c.fetchall())
+                                live_cols = [d[0].lower() for d in c.description]
+                                self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
+                                self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
+
+                        _check_pg("initial")
+                        cur = conn.cursor()
+                        cur.execute("INSERT INTO t VALUES (4, 2, 20, 300)")
+                        conn.commit()
+                        _check_pg("insert")
+                        cur.execute("UPDATE t SET set = -20, start = 50 WHERE id = 1")
+                        conn.commit()
+                        _check_pg("update")
+                        cur.execute("DELETE FROM t WHERE id = 4")
+                        conn.commit()
+                        _check_pg("delete")
+                        cur.execute("INSERT INTO t VALUES (9, 9, 99, 999)")
+                        conn.rollback()
+                        _check_pg("rollback")
+                    else:
+                        cur = conn.cursor()
+                        cur.execute(f"CREATE DATABASE h2204_{tag}")
+                        cur.execute(f"USE h2204_{tag}")
+                        # Include both `start` and `begin` with distinct values to prove
+                        # `start` reads `start`, never `begin`.
+                        cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, start INT, `begin` INT)")
+                        cur.execute("INSERT INTO t VALUES (1, 1, 10, 901), (2, 1, 20, 902), (3, 2, 10, 903)")
+                        conn.commit()
+
+                        mgr = MaterializedViewManager(conn)
+                        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
+                        views = [
+                            ("v_proj", "SELECT id, start FROM t"),
+                            ("v_quoted", "SELECT id, `start` FROM t"),
+                            ("v_grp", "SELECT start, COUNT(*) AS n FROM t GROUP BY start"),
+                            ("v_arith", "SELECT id, start + 1 AS s1 FROM t"),
+                            ("v_where", "SELECT id FROM t WHERE start > 10"),
+                        ]
+                        for name, sel in views:
+                            plan = mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
+                            if name == "v_grp":
+                                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
+                            cur.execute(f"CREATE VIEW live_{name} AS {sel}")
+                        conn.commit()
+
+                        def _check_my(step: str) -> None:
+                            for name, _ in views:
+                                cur.execute(f"SELECT * FROM {name}")
+                                mv_rows = sorted(cur.fetchall())
+                                mv_cols = [d[0].lower() for d in cur.description]
+                                cur.execute(f"SELECT * FROM live_{name}")
+                                live_rows = sorted(cur.fetchall())
+                                live_cols = [d[0].lower() for d in cur.description]
+                                self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
+                                self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
+
+                        _check_my("initial")
+                        cur.execute("INSERT INTO t VALUES (4, 2, 30, 904)")
+                        conn.commit()
+                        _check_my("insert")
+                        cur.execute("UPDATE t SET start = 5 WHERE id = 2")
+                        conn.commit()
+                        _check_my("update")
+                        cur.execute("DELETE FROM t WHERE id = 1")
+                        conn.commit()
+                        _check_my("delete")
+                        cur.execute("INSERT INTO t VALUES (9, 9, 99, 999)")
+                        conn.rollback()
+                        _check_my("rollback")
+                finally:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        if isinstance(h, PostgresHarness):
+                            conn.autocommit = True
+                            conn.cursor().execute(f"DROP SCHEMA IF EXISTS h2204_{tag} CASCADE")
+                        else:
+                            conn.cursor().execute(f"DROP DATABASE IF EXISTS h2204_{tag}")
+                            conn.commit()
+                    finally:
+                        conn.close()
+
+    @unittest.skipUnless(
+        os.environ.get("POSTGRES_DSN") or os.environ.get("MYSQL_DSN"),
+        "POSTGRES_DSN or MYSQL_DSN not set",
+    )
     def test_native_join_with_mv_prefix_tables_matches_live_view(self) -> None:
         from matview_sync import MaterializedViewManager
 
@@ -2482,128 +2609,6 @@ class WindowKeywordClauseTests(unittest.TestCase):
             for first in range(0, len(views), self._NATIVE_BATCH):
                 with self.subTest(engine=h.label, views=first):
                     self._check_native_batch(h, views[first : first + self._NATIVE_BATCH])
-    def test_native_statement_keyword_columns_match_live_view(self) -> None:
-        from matview.engines import MaintenanceStrategy
-        from matview_sync import MaterializedViewManager
-
-        for h in _native("postgres", "mysql", "mariadb"):
-            with self.subTest(engine=h.label):
-                tag = uuid.uuid4().hex[:8]
-                conn = h.connect()
-                try:
-                    if isinstance(h, PostgresHarness):
-                        conn.autocommit = True
-                        cur = conn.cursor()
-                        cur.execute(f"CREATE SCHEMA h2204_{tag}")
-                        cur.execute(f"SET search_path TO h2204_{tag}")
-                        conn.autocommit = False
-                        cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, set INT, start INT)")
-                        cur.execute("INSERT INTO t VALUES (1, 1, 10, 100), (2, 1, -5, 200), (3, 2, -1, 100)")
-                        conn.commit()
-
-                        mgr = MaterializedViewManager(conn)
-                        views = [
-                            ("v_hmax", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MAX(set) > 0"),
-                            ("v_hmin", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING MIN(set) > -10"),
-                            ("v_hsum", "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING SUM(set) > 0"),
-                            ("v_start", "SELECT start, COUNT(*) AS n FROM t GROUP BY start"),
-                        ]
-                        for name, sel in views:
-                            mgr.register_view(f"CREATE VIEW {name} AS {sel}")
-                            cur = conn.cursor()
-                            cur.execute(f"CREATE VIEW live_{name} AS {sel}")
-                            conn.commit()
-
-                        def _check_pg(step: str) -> None:
-                            c = conn.cursor()
-                            for name, _ in views:
-                                c.execute(f"SELECT * FROM {name}")
-                                mv_rows = sorted(c.fetchall())
-                                mv_cols = [d[0].lower() for d in c.description]
-                                c.execute(f"SELECT * FROM live_{name}")
-                                live_rows = sorted(c.fetchall())
-                                live_cols = [d[0].lower() for d in c.description]
-                                self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
-                                self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
-
-                        _check_pg("initial")
-                        cur = conn.cursor()
-                        cur.execute("INSERT INTO t VALUES (4, 2, 20, 300)")
-                        conn.commit()
-                        _check_pg("insert")
-                        cur.execute("UPDATE t SET set = -20, start = 50 WHERE id = 1")
-                        conn.commit()
-                        _check_pg("update")
-                        cur.execute("DELETE FROM t WHERE id = 4")
-                        conn.commit()
-                        _check_pg("delete")
-                        cur.execute("INSERT INTO t VALUES (9, 9, 99, 999)")
-                        conn.rollback()
-                        _check_pg("rollback")
-                    else:
-                        cur = conn.cursor()
-                        cur.execute(f"CREATE DATABASE h2204_{tag}")
-                        cur.execute(f"USE h2204_{tag}")
-                        # Include both `start` and `begin` with distinct values to prove
-                        # `start` reads `start`, never `begin`.
-                        cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, start INT, `begin` INT)")
-                        cur.execute("INSERT INTO t VALUES (1, 1, 10, 901), (2, 1, 20, 902), (3, 2, 10, 903)")
-                        conn.commit()
-
-                        mgr = MaterializedViewManager(conn)
-                        accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
-                        views = [
-                            ("v_proj", "SELECT id, start FROM t"),
-                            ("v_quoted", "SELECT id, `start` FROM t"),
-                            ("v_grp", "SELECT start, COUNT(*) AS n FROM t GROUP BY start"),
-                            ("v_arith", "SELECT id, start + 1 AS s1 FROM t"),
-                            ("v_where", "SELECT id FROM t WHERE start > 10"),
-                        ]
-                        for name, sel in views:
-                            plan = mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
-                            if name == "v_grp":
-                                self.assertEqual(plan.strategy, MaintenanceStrategy.ALGEBRAIC_DELTA)
-                            cur.execute(f"CREATE VIEW live_{name} AS {sel}")
-                        conn.commit()
-
-                        def _check_my(step: str) -> None:
-                            for name, _ in views:
-                                cur.execute(f"SELECT * FROM {name}")
-                                mv_rows = sorted(cur.fetchall())
-                                mv_cols = [d[0].lower() for d in cur.description]
-                                cur.execute(f"SELECT * FROM live_{name}")
-                                live_rows = sorted(cur.fetchall())
-                                live_cols = [d[0].lower() for d in cur.description]
-                                self.assertEqual(mv_cols, live_cols, f"{step} {name} cols")
-                                self.assertEqual(mv_rows, live_rows, f"{step} {name} rows")
-
-                        _check_my("initial")
-                        cur.execute("INSERT INTO t VALUES (4, 2, 30, 904)")
-                        conn.commit()
-                        _check_my("insert")
-                        cur.execute("UPDATE t SET start = 5 WHERE id = 2")
-                        conn.commit()
-                        _check_my("update")
-                        cur.execute("DELETE FROM t WHERE id = 1")
-                        conn.commit()
-                        _check_my("delete")
-                        cur.execute("INSERT INTO t VALUES (9, 9, 99, 999)")
-                        conn.rollback()
-                        _check_my("rollback")
-                finally:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-                    try:
-                        if isinstance(h, PostgresHarness):
-                            conn.autocommit = True
-                            conn.cursor().execute(f"DROP SCHEMA IF EXISTS h2204_{tag} CASCADE")
-                        else:
-                            conn.cursor().execute(f"DROP DATABASE IF EXISTS h2204_{tag}")
-                            conn.commit()
-                    finally:
-                        conn.close()
 
 
 class BindObjectNameTests(unittest.TestCase):
