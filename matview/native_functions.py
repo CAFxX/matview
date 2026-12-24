@@ -25,7 +25,6 @@ consult a catalog and keeps the text-based classification.
 
 from __future__ import annotations
 
-import re
 import uuid
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -34,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as sqlglot_exp
+from sqlglot import TokenType as SQLGlotTokenType
 from sqlglot.dialects.sqlite import SQLite as _SQLiteDialect
 
 from .aggregate_semantics import known_aggregate_names
@@ -41,7 +41,7 @@ from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
 from .builtin_functions import MYSQL_BUILTIN_SCALAR_FUNCTIONS
 from .logical_ir import SelectItem, ViewSpec
 from .nondeterminism import POSTGRES_PLANNER_REFUSED_NAMES
-from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES
+from .sql_frontend import _FN_TO_AGG_ENUM, _STATISTICAL_ALIAS_NAMES, _tokenize_sql
 
 AGGREGATE = "aggregate"
 SCALAR = "scalar"
@@ -555,6 +555,17 @@ def catalog_set_returning_functions(conn: Any, spec: ViewSpec) -> Tuple[str, ...
     return tuple(sorted({c.name for c, k in classes.items() if k.kind == SET_RETURNING}))
 
 
+def _modelled_func_head_name(f: sqlglot_exp.Func, sg_d: str) -> Optional[str]:
+    toks = _tokenize_sql(f.sql(dialect=sg_d), read=sg_d)
+    if not toks:
+        return None
+    if len(toks) == 1 or toks[1].token_type == SQLGlotTokenType.L_PAREN:
+        t0 = toks[0].text
+        if t0.isidentifier() and t0.isascii():
+            return t0.upper()
+    return None
+
+
 def _modelled_function_names(spec: ViewSpec, dialect: Dialect) -> Set[str]:
     """Names of the functions sqlglot models (Func nodes other than
     Anonymous) in the select list and HAVING, as the dialect spells them."""
@@ -570,8 +581,8 @@ def _modelled_function_names(spec: ViewSpec, dialect: Dialect) -> Set[str]:
         for f in node.find_all(sqlglot_exp.Func):
             if isinstance(f, sqlglot_exp.Anonymous):
                 continue
-            head = f.sql(dialect=sg_d).split("(", 1)[0].strip().upper()
-            if head and re.fullmatch(r"[A-Z_][A-Z0-9_]*", head):
+            head = _modelled_func_head_name(f, sg_d)
+            if head:
                 out.add(head)
             key = getattr(f, "key", "")
             if key:
@@ -632,8 +643,8 @@ def _all_pg_modelled_function_names(spec: ViewSpec) -> Set[str]:
     for f in node.find_all(sqlglot_exp.Func):
         if isinstance(f, sqlglot_exp.Anonymous):
             continue
-        head = f.sql(dialect="postgres").split("(", 1)[0].strip().upper()
-        if head and re.fullmatch(r"[A-Z_][A-Z0-9_]*", head):
+        head = _modelled_func_head_name(f, "postgres")
+        if head:
             out.add(head)
         key = getattr(f, "key", "")
         if key:

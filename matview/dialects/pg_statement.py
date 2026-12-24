@@ -56,15 +56,25 @@ from __future__ import annotations
 
 import hashlib
 import itertools
-import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from sqlglot import TokenType as SQLGlotTokenType, exp as sqlglot_exp
+
 from .._host import MixinHost
-from ..engines import AggFunc, UnsupportedMaterializedViewError
+from ..engines import AggFunc, Dialect, UnsupportedMaterializedViewError
 from ..logical_ir import SelectItem, TableSchema
 from ..name_binding import pg_dollar_quote, pg_function_search_path
+from ..sql_frontend import _is_word_or_ident_token, _tokenize_sql, parse_sql_ast
+from ..sql_type_text import parse_type_text
 from .templates import render_procedural_sql
+
+
+def _split_pg_collation(dt_raw: str) -> Tuple[str, str]:
+    tt = parse_type_text(dt_raw, Dialect.POSTGRES)
+    if tt is not None and tt.collation is not None:
+        return tt.without_collation.strip(), f" COLLATE {tt.collation}"
+    return dt_raw, ""
 
 SIGN = "__mv_s"
 """Column carrying +1 (new row) or -1 (old row) in the signed delta."""
@@ -481,17 +491,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                     )
                 seen_cols.add(c_def.name)
                 raw_dt = (c_def.data_type or "TEXT").strip()
-                m_coll = re.search(
-                    r"(\s+COLLATE\s+(?:(?:\"[^\"]+\"|\S+)\.)?(?:\"[^\"]+\"|\S+))\s*$",
-                    raw_dt,
-                    re.IGNORECASE,
-                )
-                if m_coll:
-                    base_dt = raw_dt[: m_coll.start()].strip()
-                    coll_tail = m_coll.group(1)
-                else:
-                    base_dt = raw_dt
-                    coll_tail = ""
+                base_dt, coll_tail = _split_pg_collation(raw_dt)
                 dt_up = base_dt.upper()
                 if dt_up in ("CHARACTER VARYING", "VARCHAR"):
                     # Keep unbounded VARCHAR (OID 1043) instead of TEXT (OID 25)
@@ -523,9 +523,6 @@ class PgStatementMaintenanceMixin(MixinHost):
     def _pg_stage_cols_for_table(
         self, base_t: str, extra_cols: Sequence[str] = ()
     ) -> List[str]:
-        from sqlglot import exp as sqlglot_exp
-        from ..sql_frontend import parse_sql_ast
-
         ts = self._schemas_lower.get(base_t.lower())
         if ts is None:
             return []
@@ -585,17 +582,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 if c_def is not None and c_def.generated_virtual and c_def.generation_expr and ts is not None:
                     rewritten = self._pg_rewrite_vgen_expr(c_def.generation_expr, ts, rec)
                     dt_raw = (c_def.data_type or "").strip()
-                    m_coll = re.search(
-                        r"(\s+COLLATE\s+(?:(?:\"[^\"]+\"|\S+)\.)?(?:\"[^\"]+\"|\S+))\s*$",
-                        dt_raw,
-                        re.IGNORECASE,
-                    )
-                    if m_coll:
-                        base_dt = dt_raw[: m_coll.start()].strip()
-                        coll_tail = m_coll.group(1)
-                    else:
-                        base_dt = dt_raw
-                        coll_tail = ""
+                    base_dt, coll_tail = _split_pg_collation(dt_raw)
                     if base_dt and base_dt.upper() not in ("NULL", "USER-DEFINED", "ARRAY"):
                         exprs.append(f"CAST(({rewritten}) AS {base_dt}){coll_tail}")
                     else:
@@ -653,9 +640,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         """Qualify bare/quoted non-virtual column references in a PostgreSQL
         virtual generated column's expression with ``record_prefix``."""
         import sqlglot.errors
-        from sqlglot import TokenType as SQLGlotTokenType, exp as sqlglot_exp
-        from ..engines import Dialect
-        from ..sql_frontend import _tokenize_sql, parse_sql_ast, quote_sql_identifier
+        from ..sql_frontend import quote_sql_identifier
 
         non_vgen_by_exact = {c: c for c, cd in ts.columns.items() if not cd.generated_virtual}
         non_vgen_by_lower = {c.lower(): c for c, cd in ts.columns.items() if not cd.generated_virtual}
@@ -666,7 +651,14 @@ class PgStatementMaintenanceMixin(MixinHost):
         # time zone), EXTRACT/SUBSTRING/TRIM clauses, typed literals, and
         # named function parameters. Fall back to the token scanner only if
         # PG-specific syntax like OPERATOR(...) cannot round-trip cleanly.
-        if not re.search(r"\bOPERATOR\s*\(", expr, re.IGNORECASE):
+        expr_toks = _tokenize_sql(expr, read="postgres")
+        has_pg_operator = any(
+            expr_toks[i].text.upper() == "OPERATOR"
+            and i + 1 < len(expr_toks)
+            and expr_toks[i + 1].token_type == SQLGlotTokenType.L_PAREN
+            for i in range(len(expr_toks))
+        )
+        if not has_pg_operator:
             try:
                 ast = parse_sql_ast(expr, dialect=Dialect.POSTGRES)
                 changed = False
@@ -785,10 +777,7 @@ class PgStatementMaintenanceMixin(MixinHost):
         so we project every non-virtual column explicitly and compute each
         virtual column from its generation expression over the transition row.
         """
-        from sqlglot import exp as sqlglot_exp
-
-        from ..engines import Dialect
-        from ..sql_frontend import parse_sql_ast, quote_sql_identifier
+        from ..sql_frontend import quote_sql_identifier
 
         new_tbl, old_tbl = self._pg_transition_table_names()
         ts = self._schemas_lower.get(base_t.lower()) if base_t else None
@@ -796,7 +785,12 @@ class PgStatementMaintenanceMixin(MixinHost):
             return signed_rows_sql(event, new_table=new_tbl, old_table=old_tbl)
 
         raw_sql = self.view.raw_select_sql or ""
-        raw_sql_lower = raw_sql.lower()
+        raw_toks: List[object] = []
+        if raw_sql:
+            try:
+                raw_toks = list(_tokenize_sql(raw_sql, read="postgres"))
+            except Exception:
+                raw_toks = []
         uses_star = False
         if raw_sql:
             try:
@@ -806,12 +800,17 @@ class PgStatementMaintenanceMixin(MixinHost):
                     for star in parsed_view.find_all(sqlglot_exp.Star)
                 )
             except Exception:
-                uses_star = bool(
-                    re.search(
-                        r"\bselect\s+(?:distinct\s+)?(?:\*|\S+\.\*)|,\s*(?:\*|\S+\.\*)",
-                        raw_sql_lower,
-                    )
-                )
+                for idx_t, t in enumerate(raw_toks):
+                    if getattr(t, "token_type", None) == SQLGlotTokenType.STAR:
+                        prev_tt = getattr(raw_toks[idx_t - 1], "token_type", None) if idx_t > 0 else None
+                        if prev_tt in (SQLGlotTokenType.SELECT, SQLGlotTokenType.DISTINCT, SQLGlotTokenType.COMMA, SQLGlotTokenType.DOT):
+                            uses_star = True
+                            break
+        mentioned_idents_low = {
+            getattr(t, "text", "").lower()
+            for t in raw_toks
+            if _is_word_or_ident_token(t)
+        }
 
         def _select_list(rec: str) -> str:
             items: List[str] = []
@@ -823,17 +822,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 if c_def.generation_expr:
                     rewritten = self._pg_rewrite_vgen_expr(c_def.generation_expr, ts, rec)
                     dt_raw = (c_def.data_type or "").strip()
-                    m_coll = re.search(
-                        r"(\s+COLLATE\s+(?:(?:\"[^\"]+\"|\S+)\.)?(?:\"[^\"]+\"|\S+))\s*$",
-                        dt_raw,
-                        re.IGNORECASE,
-                    )
-                    if m_coll:
-                        base_dt = dt_raw[: m_coll.start()].strip()
-                        coll_tail = m_coll.group(1)
-                    else:
-                        base_dt = dt_raw
-                        coll_tail = ""
+                    base_dt, coll_tail = _split_pg_collation(dt_raw)
                     if base_dt and base_dt.upper() not in ("NULL", "USER-DEFINED", "ARRAY"):
                         items.append(f"CAST(({rewritten}) AS {base_dt}){coll_tail} AS {q_c}")
                     else:
@@ -841,10 +830,7 @@ class PgStatementMaintenanceMixin(MixinHost):
                 else:
                     # Check whether the view actually mentions this virtual column
                     # (or uses SELECT * / tbl.*). Ignore COUNT(*) which does not read columns.
-                    col_re = re.compile(
-                        rf'(?<![A-Za-z0-9_$])"?{re.escape(c_def.name.lower())}"?(?![A-Za-z0-9_$])'
-                    )
-                    if uses_star or col_re.search(raw_sql_lower):
+                    if uses_star or c_def.name.lower() in mentioned_idents_low:
                         raise UnsupportedMaterializedViewError(
                             f"PostgreSQL virtual generated column {ts.name}.{c_def.name} cannot be read from "
                             f"statement-trigger transition tables because its generation expression is unavailable."
@@ -2406,10 +2392,6 @@ class PgStatementMaintenanceMixin(MixinHost):
         """
         from typing import Any
         import sqlglot.errors
-        from sqlglot import exp as sqlglot_exp
-        from sqlglot import TokenType as SQLGlotTokenType
-        from ..engines import Dialect
-        from ..sql_frontend import _tokenize_sql, parse_sql_ast
 
         raw_sql = self.view.raw_select_sql.strip().rstrip(";").strip()
         if not raw_sql:
@@ -2497,10 +2479,17 @@ class PgStatementMaintenanceMixin(MixinHost):
             # into a single valid PostgreSQL `WITH [RECURSIVE] a AS (...), b AS (...)`.
             merged_outer = outer_prefix.strip()
             if inner_rec and not outer_rec:
-                merged_outer = re.sub(r"^WITH\b", "WITH RECURSIVE", merged_outer, count=1, flags=re.IGNORECASE)
-            inner_rest = re.sub(
-                r"^WITH\s+(?:RECURSIVE\s+)?", "", inner_prefix.strip(), count=1, flags=re.IGNORECASE
-            )
+                o_toks = _tokenize_sql(merged_outer, read="postgres")
+                if o_toks and o_toks[0].token_type == SQLGlotTokenType.WITH:
+                    pos = o_toks[0].end + 1
+                    merged_outer = merged_outer[:pos] + " RECURSIVE" + merged_outer[pos:]
+            inner_s = inner_prefix.strip()
+            i_toks = _tokenize_sql(inner_s, read="postgres")
+            if i_toks and i_toks[0].token_type == SQLGlotTokenType.WITH:
+                drop_idx = 2 if (len(i_toks) >= 2 and i_toks[1].token_type == SQLGlotTokenType.RECURSIVE) else 1
+                inner_rest = inner_s[i_toks[drop_idx].start :] if drop_idx < len(i_toks) else ""
+            else:
+                inner_rest = inner_s
             return f"{merged_outer}, {inner_rest}\n"
 
         # 1. Extract leading WITH [RECURSIVE] ... prefix verbatim.
@@ -2854,7 +2843,15 @@ class PgStatementMaintenanceMixin(MixinHost):
                     )
             else:
                 for idx_it, it in enumerate(self.view.select_items):
-                    if not it.alias or it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*"):
+                    if not it.alias:
+                        continue
+                    try:
+                        it_node = parse_sql_ast(it.raw_expr, dialect=Dialect.POSTGRES)
+                    except Exception:
+                        it_node = None
+                    if isinstance(it_node, sqlglot_exp.Star) or (
+                        isinstance(it_node, sqlglot_exp.Column) and isinstance(it_node.this, sqlglot_exp.Star)
+                    ):
                         continue
                     p_nd = (
                         bool(planned_nondet_flags[idx_it])
@@ -3324,7 +3321,27 @@ class PgStatementMaintenanceMixin(MixinHost):
         plan (either because the plan relies on ``_pg_key_text_fn`` or because
         it was compiled offline without the live nondeterministic collation)."""
         sql = self.view.raw_select_sql
-        if not re.search(r"\b(?:GROUP|DISTINCT|UNION|INTERSECT|EXCEPT|PARTITION|MIN|MAX)\b", sql, re.IGNORECASE):
+        guard_tts = frozenset({
+            SQLGlotTokenType.GROUP_BY,
+            SQLGlotTokenType.DISTINCT,
+            SQLGlotTokenType.UNION,
+            SQLGlotTokenType.INTERSECT,
+            SQLGlotTokenType.EXCEPT,
+            SQLGlotTokenType.PARTITION_BY,
+        })
+        guard_kws = frozenset({
+            "GROUP", "GROUP BY", "DISTINCT", "UNION", "INTERSECT", "EXCEPT",
+            "PARTITION", "PARTITION BY", "MIN", "MAX",
+        })
+        try:
+            guard_toks = _tokenize_sql(sql, read="postgres")
+        except Exception:
+            guard_toks = []
+        if not any(
+            t.token_type in guard_tts
+            or (t.token_type != SQLGlotTokenType.STRING and t.text.upper() in guard_kws)
+            for t in guard_toks
+        ):
             return None
         tables = sorted({t for t in self.view.referenced_tables})
         if not tables:
