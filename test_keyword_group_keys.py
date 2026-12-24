@@ -963,7 +963,11 @@ class CommandFirstWordTests(unittest.TestCase):
         for dialect in self._DIALECTS:
             for sql, node_type in (("if > 1", sqlglot_exp.GT), ("if = 1", sqlglot_exp.EQ), ("if AND k", sqlglot_exp.And), ("if > 1 AND k", sqlglot_exp.And)):
                 with self.subTest(dialect=dialect.name, sql=sql):
-                    self.assertIsInstance(parse_sql_ast(sql, dialect), node_type)
+                    try:
+                        node = parse_sql_ast(sql, dialect)
+                    except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError) as exc:
+                        self.fail(f"{sql!r} is an expression: {exc}")
+                    self.assertIsInstance(node, node_type)
 
     def test_a_comparison_with_if_and_a_trailing_name_is_no_expression(self) -> None:
         for dialect in self._DIALECTS:

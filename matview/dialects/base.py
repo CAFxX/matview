@@ -97,7 +97,12 @@ _PG_INTEGER_TYPE_NAMES = frozenset({
 })
 # Types a DISTINCT-aggregate value table cannot index (error 1170): its primary key
 # holds the value whole. (TEXT is stored as VARCHAR(191) there instead.)
-_MYSQL_UNINDEXABLE_ARGUMENT_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"})
+# Key types the server cannot index, with the error it raises when the backing table's key is created.
+_MYSQL_UNINDEXABLE_KEY_TYPES = {"MEDIUMTEXT": 1170, "LONGTEXT": 1170, "JSON": 3152}
+_MYSQL_UNINDEXABLE_ARGUMENT_TYPES = {
+    **{lob: 1170 for lob in ("TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT")},
+    "JSON": 3152,
+}
 _MYSQL_INTEGER_TYPE_NAMES = frozenset({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"})
 _MYSQL_NUMERIC_MODIFIERS = frozenset({(), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL")})
 
@@ -6364,6 +6369,13 @@ class DialectBaseMixin(MixinHost):
                         return f"group key {g.strip()} is an expression ({src.raw_expr.strip()}) in a UNION ALL branch"
                     items.append((src.raw_expr, self._key_resolver_by_alias(bs), self._key_resolver_by_name([ts])))
                 positions.append((f"group key {g.strip()}", items))
+        if mode in ("single", "join"):
+            for it in self._working_select_items:
+                func = it.agg_func
+                if it.is_aggregate and func in (AggFunc.MIN, AggFunc.MAX) and func is not None and it.arg_expr:
+                    held = self._classify_key(it.arg_expr, proper)
+                    if held.held:
+                        return f"{func.value}({it.arg_expr.strip()}): {held.reason}"
         for label, items in positions:
             classes: List[key_collation.KeyClass] = []
             for expr, res_proper, res_name in items:
@@ -6384,7 +6396,8 @@ class DialectBaseMixin(MixinHost):
                         if key_col is not None and key_type in _MYSQL_UNINDEXABLE_ARGUMENT_TYPES:
                             return (
                                 f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
-                                "(error 1170), and the distinct values are stored in an indexed value table"
+                                f"(error {_MYSQL_UNINDEXABLE_ARGUMENT_TYPES[key_type]}), and the distinct values are "
+                                "stored in an indexed value table"
                             )
                     else:
                         binary_col = (
@@ -6396,10 +6409,11 @@ class DialectBaseMixin(MixinHost):
                                 f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
                                 "not valid text (distinct values would share one key)"
                             )
-                        if key_col is not None and key_type in ("MEDIUMTEXT", "LONGTEXT"):
+                        if key_col is not None and key_type in _MYSQL_UNINDEXABLE_KEY_TYPES:
                             return (
                                 f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
-                                "(error 1170), and the group key is stored in an indexed backing column"
+                                f"(error {_MYSQL_UNINDEXABLE_KEY_TYPES[key_type]}), and the group key is stored in an "
+                                "indexed backing column"
                             )
                 if (cp.kind, cp.collation) != (cn.kind, cn.collation):
                     return f"{label}: a column name is declared differently by several tables of the view"

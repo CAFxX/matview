@@ -92,6 +92,7 @@ REGRESSION_TESTS = \
 	test_sqlite_name_resolution.py \
 	test_keyword_column_names.py \
 	test_keyword_group_keys.py \
+	test_statement_keyword_key_hold.py \
 	test_sqlite_implicit_rowid.py \
 	test_sqlite_schema_lifecycle.py \
 	test_sqlite_distinct_filtered_aggregates.py \
