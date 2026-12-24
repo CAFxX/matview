@@ -4113,6 +4113,13 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
             for script, want in cases.items():
                 with self.subTest(dialect=dialect.value, script=script):
                     self.assertEqual(create_view_names(script, dialect), want)
+        # A keyword written as an alias reads the same as any other alias: its view is named, and not skipped
+        # (a view that is not named is not recorded under the name it was requested by).
+        for dialect in (Dialect.POSTGRES, Dialect.MYSQL, Dialect.SQLITE):
+            for word in ("lock", "insert", "drop", "glob", "rollup", "if", "start", "window", "offset", "charset"):
+                script = f"CREATE VIEW {'v' * 70} AS SELECT {word}.k, COUNT(*) AS n FROM ta AS {word} GROUP BY {word}.k"
+                with self.subTest(dialect=dialect.value, word=word):
+                    self.assertEqual(create_view_names(script, dialect), ["v" * 70])
 
     def test_the_catalog_records_the_name_a_view_was_requested_by_only_when_it_differs(self) -> None:
         """The catalog keeps the spelling a view was requested by when the engine registers it under another
@@ -4294,6 +4301,58 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
             self.assertEqual(plan.view_name, stem)
             self.assertIn("c" * 63, plan.backing_table_ddl)
             self.assertNotIn("c" * 64, plan.backing_table_ddl)
+        finally:
+            pg.close()
+
+    @unittest.skipUnless(PG_DSN, "POSTGRES_DSN not set")
+    def test_native_pg_a_view_written_with_keyword_aliases_is_recorded_under_its_requested_name(self) -> None:
+        """A view whose text has a keyword for an alias (``AS lock``, ``AS insert``, ``AS glob``) is read like any
+        other: its over-long name is recorded, so that a second name that truncates to it is refused (the name
+        used to be left unread, and the second view replaced the first without a word)."""
+        from matview import ViewNameCollisionError
+
+        pg = _Pg()
+        try:
+            conn = pg.connect(path="mv_env")
+            _run(conn, "CREATE TABLE mv_env.t (id int PRIMARY KEY, k int, v int)")
+            _run(conn, "INSERT INTO mv_env.t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)")
+            conn.commit()
+            stem = "v" * 63
+            first, second = stem + "aaaa", stem + "bbbb"
+            mgr = pg.manager(conn)
+
+            def body(word: str) -> str:
+                return f"SELECT {word}.k, COUNT(*) AS n FROM t AS {word} GROUP BY {word}.k"
+
+            def recorded() -> dict[str, Any]:
+                conn.rollback()
+                try:
+                    return {k: v.get("requested_name") for k, v in mgr.get_catalog().items()}
+                finally:
+                    conn.rollback()
+
+            for word in ("lock", "insert", "glob", "drop"):
+                with self.subTest(word=word), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    mgr.register_view(f"CREATE VIEW {first} AS {body(word)}")
+                    conn.commit()
+                    self.assertEqual(recorded(), {stem: first})
+                    for call, argument in (
+                        (mgr.register_view, f"CREATE VIEW {second} AS {body(word)}"),
+                        (mgr.sync_views, [f"CREATE VIEW {second} AS {body(word)}"]),
+                    ):
+                        with self.assertRaises(ViewNameCollisionError):
+                            call(argument)
+                        conn.rollback()
+                    self.assertEqual(recorded(), {stem: first})
+                    self.assertEqual(sorted(_run(conn, f'SELECT * FROM "{stem}"')), [(1, 2), (2, 1)])
+                    conn.rollback()
+                    plan = generate_materialized_view(
+                        conn, f"CREATE VIEW {second} AS {body(word)}", dialect=Dialect.POSTGRES, ignore_limitations=True
+                    )
+                    self.assertEqual(plan.view_name, stem)
+                    self.assertTrue(mgr.drop_view(first))
+                    conn.commit()
         finally:
             pg.close()
 
@@ -4508,6 +4567,79 @@ class TestPgOverlongIdentifierTruncation(unittest.TestCase):
         with self.assertRaises(Handed):
             mgr._synchronize_views_after_ddl()
         self.assertEqual(seen, {"views": ["CREATE VIEW x AS SELECT 1"], "requested_names": {stem: stem + "aaaa"}})
+
+    def test_offline_a_script_with_keyword_aliases_is_truncated_like_any_other(self) -> None:
+        """The identifiers the server truncates are found in the statements as registration reads them: a keyword
+        written as an alias does not leave the view name (or a column) of its statement as written."""
+        from matview.manager import truncate_pg_identifiers_of_script
+        from matview.sql_frontend import create_view_names
+
+        conn = _FakePgConn(63)
+        long_name, long_column = "v" * 70, "c" * 70
+        for word in ("lock", "insert", "glob", "drop", "x"):
+            script = (
+                f"CREATE VIEW {long_name} AS SELECT {word}.k AS {long_column}, COUNT(*) AS n "
+                f"FROM ta AS {word} GROUP BY {word}.k; CREATE VIEW {long_name}2 AS SELECT {word}.k FROM ta AS {word}"
+            )
+            with self.subTest(word=word):
+                truncated = truncate_pg_identifiers_of_script(conn, script)
+                self.assertNotIn("v" * 64, truncated)
+                self.assertNotIn("c" * 64, truncated)
+                self.assertIn("v" * 63, truncated)
+                self.assertEqual(
+                    [len(name) for name in create_view_names(truncated, Dialect.POSTGRES)], [63, 63], truncated
+                )
+        # nothing to truncate: the script is returned as it was written
+        plain = "CREATE VIEW v AS SELECT lock.k FROM ta AS lock"
+        self.assertEqual(truncate_pg_identifiers_of_script(conn, plain), plain)
+
+    def test_offline_repair_rebuilds_a_view_by_the_name_it_was_requested_by(self) -> None:
+        """A rebuild registers the stored (truncated) definition again; the name it was requested by goes with
+        it, or the rebuild would refuse its own view as another name for it."""
+        stem = "v" * 63
+        mgr = self._pg_manager_over(_FakePgConn(63))
+        calls: list[dict[str, Any]] = []
+        mgr.register_view = lambda sql, **kwargs: calls.append({"sql": sql, **kwargs})  # type: ignore[method-assign]
+        mgr._stored_accept = lambda entry: None  # type: ignore[method-assign]
+        mgr._rebuild_registered_view(stem, {"view_sql": f"CREATE VIEW {stem} AS SELECT 1", "requested_name": stem + "aaaa"})
+        mgr._rebuild_registered_view(stem, {"view_sql": f"CREATE VIEW {stem} AS SELECT 1", "requested_name": None})
+        self.assertEqual(
+            [(c["sql"], c["requested_names"], c["force_rebuild"]) for c in calls],
+            [(f"CREATE VIEW {stem} AS SELECT 1", {stem: stem + "aaaa"}, True), (f"CREATE VIEW {stem} AS SELECT 1", None, True)],
+        )
+
+    def test_offline_sync_records_and_diff_seeds_the_requested_name_of_a_view(self) -> None:
+        """``sync_views`` registers a view it creates under the requested name it is given (and keeps it when it
+        updates the view); ``diff_views`` of the registered views reads them by the names they were requested by."""
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER)")
+        conn.commit()
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+
+        def recorded() -> dict[str, Any]:
+            return {k: e["requested_name"] for k, e in mgr.get_catalog().items()}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assertEqual(mgr.sync_views(["CREATE VIEW v AS SELECT id FROM t"], requested_names={"v": "v_asked"}), {"v": "created"})
+            self.assertEqual(recorded(), {"v": "v_asked"})
+            self.assertEqual(
+                mgr.sync_views(["CREATE VIEW v AS SELECT id, g FROM t"], requested_names={"v": "v_asked"}), {"v": "updated"}
+            )
+            self.assertEqual(recorded(), {"v": "v_asked"})
+            seeds: list[Any] = []
+            parse = mgr._parse_requested_views
+
+            def spy(view_sql: Any, requested_names: Any, **kwargs: Any) -> Any:
+                seeds.append(requested_names)
+                return parse(view_sql, requested_names, **kwargs)
+
+            mgr._parse_requested_views = spy  # type: ignore[method-assign]
+            mgr.diff_views()
+            mgr.diff_views(["CREATE VIEW v AS SELECT id, g FROM t"])
+        self.assertEqual(seeds, [{"v": "v_asked"}, None])
 
     def test_offline_the_refusal_of_a_registered_view_names_the_remedy_that_works(self) -> None:
         """The text tells the user what to do, and the thing it names is accepted: the view is addressed by the

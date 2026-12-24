@@ -4835,6 +4835,7 @@ def create_view_names(sql: str, dialect: Dialect) -> List[str]:
             continue
         if dialect == Dialect.POSTGRES:
             stmt = fold_postgres_unquoted_identifiers(stmt)
+        stmt = parseable_statement_text(stmt, dialect)
         try:
             ast = parse_sql_ast(stmt, dialect=dialect, allow_command=True)
         except sqlglot.errors.SqlglotError:

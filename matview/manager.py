@@ -81,6 +81,7 @@ from .sql_frontend import (
     build_alter_rename_table_sql,
     build_drop_sql,
     create_view_names,
+    parseable_statement_text,
     parse_plain_views,
     parse_sql_ast,
     parse_table_schema,
@@ -591,6 +592,21 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
                 self._rollback()
 
     return wrapper
+
+
+def truncate_pg_identifiers_of_script(conn: Any, script: str) -> str:
+    """`script` with the identifiers the PostgreSQL server would truncate truncated, or `script` itself when
+    there are none. Each statement is read the way registration reads it (`parseable_statement_text`: a keyword
+    written as an alias is a name there), or a view that uses one would be left untruncated and registered
+    under its requested name."""
+    rewritten: List[str] = []
+    changed = False
+    for statement in _split_top_level(script, ";", dialect=Dialect.POSTGRES):
+        read = parseable_statement_text(statement, Dialect.POSTGRES)
+        truncated = binding.pg_canonicalize_overlong_identifiers(conn, read)
+        changed = changed or truncated != read
+        rewritten.append(truncated)
+    return "; ".join(rewritten) if changed else script
 
 
 class MaterializedViewManager:
@@ -3787,10 +3803,7 @@ class MaterializedViewManager:
         if self.dialect != Dialect.POSTGRES or isinstance(view_sql, ViewSpec):
             return view_sql, requested
         items = [view_sql] if isinstance(view_sql, str) else list(view_sql)
-        canonical = [
-            binding.pg_canonicalize_overlong_identifiers(self.conn, item) if isinstance(item, str) else item
-            for item in items
-        ]
+        canonical = [truncate_pg_identifiers_of_script(self.conn, item) if isinstance(item, str) else item for item in items]
         out = canonical[0] if isinstance(view_sql, str) else canonical
         if canonical == items:
             return out, requested
@@ -3840,6 +3853,19 @@ class MaterializedViewManager:
         """Registered view -> the name it was requested by, for the views that are registered under another
         name (PostgreSQL truncates an over-long name)."""
         return {name: entry["requested_name"] for name, entry in catalog.items() if entry.get("requested_name")}
+
+    def _rebuild_registered_view(self, view_name: str, entry: Dict[str, Any]) -> None:
+        """Registers the stored definition of a registered view again, under the name it was requested by
+        (the stored text carries the truncated name, which `_refuse_renamed_view` would refuse as another
+        name for the view)."""
+        self.register_view(
+            entry["view_sql"],
+            populate=True,
+            force_rebuild=True,
+            ignore_limitations=self.ignore_limitations,
+            accept_limitations=self._stored_accept(entry),
+            requested_names=self._catalog_requested_names({view_name: entry}) or None,
+        )
 
     def _refuse_renamed_view(
         self, view_name: str, registered: Optional[Mapping[str, Any]], requested_name: Optional[str]
@@ -5266,14 +5292,7 @@ class MaterializedViewManager:
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view
                 # (never a blanket override of per-code limitations).
-                self.register_view(
-                    entry["view_sql"],
-                    populate=True,
-                    force_rebuild=True,
-                    ignore_limitations=self.ignore_limitations,
-                    accept_limitations=self._stored_accept(entry),
-                    requested_names={v_name: entry["requested_name"]} if entry.get("requested_name") else None,
-                )
+                self._rebuild_registered_view(v_name, entry)
                 results[v_name] = "rebuilt"
             else:
                 self._repair_view_contents(plan, v_name, schemas=schemas)
@@ -7057,9 +7076,7 @@ def generate_materialized_view(
                     object_prefix=object_prefix,
                 )
             if eff_dialect == Dialect.POSTGRES and isinstance(view_sql_or_spec, str):
-                view_sql_or_spec = binding.pg_canonicalize_overlong_identifiers(
-                    schema_sql_or_dict, view_sql_or_spec
-                )
+                view_sql_or_spec = truncate_pg_identifiers_of_script(schema_sql_or_dict, view_sql_or_spec)
         else:
             schemas = dict(schema_sql_or_dict)
 
