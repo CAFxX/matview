@@ -5334,6 +5334,26 @@ MUTANTS = (
         ),
         target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
     ),
+    Mutant(
+        name="mysql-partitioned-source-not-refused",
+        source_path="matview/planner.py",
+        original="                if ts and ts.is_partitioned:\n                    lims.append(",
+        replacement="                if False and ts and ts.is_partitioned:\n                    lims.append(",
+        target_test=(
+            "test_p1_manager_safety.TestDriftSwapsAndPartitions."
+            "test_mysql_partitioned_source_refused_by_default_and_accepted_with_warning"
+        ),
+    ),
+    Mutant(
+        name="sqlite-trigger-drift-ignores-ddl-tokens",
+        source_path="matview/manager.py",
+        original='                    if live_tokens != exp_tokens:\n                        out[name] = "triggers_modified"\n                        break',
+        replacement='                    if False and live_tokens != exp_tokens:\n                        out[name] = "triggers_modified"\n                        break',
+        target_test=(
+            "test_p1_manager_safety.TestDriftSwapsAndPartitions."
+            "test_sqlite_table_swap_and_trigger_tamper_drift_and_repair"
+        ),
+    ),
 )
 
 
