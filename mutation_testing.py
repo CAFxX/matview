@@ -6270,6 +6270,13 @@ MUTANTS = (
         replacement='    return isinstance(node, sqlglot_exp.Not)',
         target_test='test_sqlite_expression_fidelity.OperatorMixTests.test_every_mix_of_two_operators_is_evaluated_as_the_original_is_or_refused',
     ),
+    Mutant(
+        name='sqlite-row-in-list-compares-each-row-by-its-own-affinities',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows) or any(\n            self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions\n        ):\n',
+        replacement='        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows):\n',
+        target_test='test_sqlite_expression_fidelity.InListTests.test_a_list_of_row_values_is_compared_by_the_affinities_of_its_last_row',
+    ),
 )
 
 

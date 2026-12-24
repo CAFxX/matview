@@ -509,6 +509,37 @@ class InListTests(unittest.TestCase):
                     with self.subTest(expression=expression):
                         self.assertEqual(oracle.judge(expression), "same")
 
+    def test_a_list_of_row_values_is_compared_by_the_affinities_of_its_last_row(self) -> None:
+        """The engine turns ``(a, b) IN ((1, 2), (x, 2))`` into a compound select and compares every row by the affinity
+        of the LAST row's elements (a column of that row decides for the rows before it), not by that of its own; the
+        rewrite as ``(a, b) = (1, 2) OR (a, b) = (x, 2)`` compares each by its own. Where a row has an element with an
+        affinity of its own (a column, a CAST) the list is refused; a list of values without one is rewritten."""
+        oracle = RowOracle()
+        pairs = (("5", "'a'"), ("'7.0'", "NULL"), ("'5'", "5.5"))
+        own = ("NEW.x", "NEW.i", "NEW.g", "NEW.nc", "CAST(8 AS INTEGER)", "CAST('8' AS TEXT)", "CAST(8 AS NUMERIC)", "CAST(NEW.x AS TEXT)", "1 + 1", "'7'")
+        different, outcomes = [], collections.Counter()
+        for row in ("(NEW.g, NEW.i)", "(NEW.nc, NEW.x)", "(NEW.x, 5)"):
+            for n, (first, second) in enumerate(pairs):
+                for element in own:
+                    for m, lists in enumerate((
+                        f"(({first}, {second}), ({element}, {second}))",
+                        f"(({first}, {second}), ({second}, {element}))",
+                        f"(({element}, {first}), ({first}, {second}))",
+                        f"(({first}, {second}), ({first}, {first}), ({element}, {second}))",
+                    )):
+                        outcome = oracle.judge(f"{row} {'NOT ' if (n + m) % 2 else ''}IN {lists}")
+                        kind = outcome if outcome in ("same", "refused", "invalid") else "different"
+                        outcomes[kind] += 1
+                        if kind == "different":
+                            different.append(outcome)
+        self.assertEqual(different[:3], [])
+        self.assertGreater(outcomes["same"], 40)
+        self.assertGreater(outcomes["refused"], 100)
+        self.assertEqual(oracle.judge("(NEW.g, NEW.i) IN ((SELECT 1, 2))"), "refused")
+        # lists of values that have no affinity of their own are rewritten, not refused
+        for expression in ("(NEW.g, NEW.i) IN ((5, 7), ('5', NULL))", "(NEW.i, NEW.g) NOT IN ((1 + 1, '5'), (-1, 'a'))", "(NEW.nc, NEW.x) IN ((5, 7))"):
+            self.assertEqual(oracle.judge(expression), "same", expression)
+
     def test_a_real_operand_compared_with_a_values_or_a_row_list_is_exact_or_refused(self) -> None:
         """The engine converts the text of a number above 2**53 to the integer for ``r = '9007199254740993'`` and for a
         list, and to the float for the rows of a VALUES (which is what a list of row values is): the others are rewritten,

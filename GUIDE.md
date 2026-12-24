@@ -1639,7 +1639,9 @@ Requirements and behaviour:
   function) is printed as the user wrote it, and a collation is never named with a
   `COLLATE` of the rewrite's own, which would be seen by the expression around
   the comparison. Row values (`(a, b) = (1, 2)`, `IN`, `BETWEEN`, `CASE`) are
-  compared element by element, as SQLite does; `x IS [NOT] TRUE`, `FALSE`, `(y IN ())`
+  compared element by element, as SQLite does (a list of rows `IN ((1, 2), (x, 3))`
+  is compared by the affinities of its last row, so a list with a column or a `CAST` among its
+  values is refused); `x IS [NOT] TRUE`, `FALSE`, `(y IN ())`
   and `(y NOT IN ())` (also `IS [NOT] DISTINCT FROM`, through parentheses and
   `COLLATE`; the parser reads the last two as the constants 0 and 1, the keywords)
   test the truth of `x` and are not rewritten. A comparison is refused with a

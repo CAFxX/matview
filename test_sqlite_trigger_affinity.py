@@ -891,6 +891,26 @@ class TruthTestViewTests(unittest.TestCase):
         ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
 
 
+class RowListViewTests(unittest.TestCase):
+    """``(a, b) IN ((1, 2), (x, 3))``: the engine compares every row by the affinities of the last one, so a list with a
+    column or a CAST among its values is refused and a list of plain values is kept (evidence at the expression level:
+    ``test_sqlite_expression_fidelity.InListTests``)."""
+
+    def test_a_list_of_rows_with_a_value_of_an_affinity_of_its_own_is_refused_and_one_without_is_kept(self) -> None:
+        for select in (
+            "SELECT id FROM t WHERE (gt, gi) IN ((7, 0), (gx, 0))",
+            "SELECT id FROM t WHERE (gt, gi) IN ((7, 0), (CAST(8 AS INTEGER), 0))",
+            "SELECT id FROM t WHERE (gt, gi) NOT IN ((gi, 0), (7, 0))",
+        ):
+            with self.subTest(select=select), self.assertRaises(UnsupportedMaterializedViewError):
+                Case(self, select)
+        ComparisonTests.run_all(self, [  # type: ignore[arg-type]  # a method of no state but ``subTest``
+            "SELECT id FROM t WHERE (gt, gi) IN ((7, 0), ('7', 5), (NULL, 1 + 1))",
+            "SELECT id FROM t WHERE (gi, gt) NOT IN ((5, '5'), (-1, 'a'))",
+            "SELECT id FROM t WHERE (gt, gx) IN ((5, 7))",
+        ])
+
+
 class EngineFactTests(unittest.TestCase):
     """What the rewrite relies on of the engine, probed on the engine in use so that a change of SQLite fails loudly."""
 

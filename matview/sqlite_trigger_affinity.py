@@ -643,6 +643,15 @@ class _Rewriter:
             return
         self._require_not_real(node, self._peel(node.this).expressions)
         self._require_collation_free(node)
+        # the engine compares every row by the affinities of the LAST row's elements (a list of rows is a compound select
+        # of VALUES), which the comparison of each row by its own would not reproduce: a value that has an affinity of its
+        # own (a column, a CAST) is refused, as it is in a VALUES (``_listed``)
+        rows = [self._peel(row) for row in values]
+        # (a value that is not a row is invalid SQL, which the engine rejects: refused all the same)
+        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows) or any(
+            self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions
+        ):
+            raise AffinityUnresolved(node.sql(dialect="sqlite"))
         _repeated(node.this)  # it is repeated for each value
         equals: List[sqlglot_exp.Expr] = [sqlglot_exp.EQ(this=node.this.copy(), expression=value.copy()) for value in values]
         joined = _joined(sqlglot_exp.Or, equals)
