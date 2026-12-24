@@ -31,7 +31,7 @@ import sqlite3
 import unittest
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from matview import MaterializedViewManager, generate_materialized_view
@@ -274,6 +274,8 @@ MYSQL_NAME_POSITIONS: Dict[str, str] = {
     "index": "CREATE INDEX {w} ON pt_probe ({w})",
     "expression arguments": "SELECT MAX({w}), COUNT({w}), {w} + 1 FROM (SELECT 1 AS {w}) AS s",
     "output alias": "SELECT COUNT(*) AS {w} FROM (SELECT 1) AS s",
+    "common table expression": "WITH {w} AS (SELECT 1 AS a) SELECT a FROM {w}",
+    "insert into a table": "INSERT INTO {w} VALUES (1)",
 }
 
 
@@ -285,6 +287,16 @@ def measured_bare_unsafe_words() -> Dict[str, Dict[str, Any]]:
     """``product:release`` (major.minor; PostgreSQL: major) -> the exact server version measured and the words that server rejected as a bare
     name in some position (`MYSQL_NAME_POSITIONS`, `PG_NAME_POSITIONS`, `SQLITE_NAME_POSITIONS`)."""
     return json.loads(FIXTURE.read_text())["engines"]
+
+
+def _record_measurement(product: str, version: str, rejected: Mapping[str, str]) -> None:
+    """Appends what a native probe measured to the file named by ``MATVIEW_RECORD_BARE_UNSAFE`` (one JSON line per
+    server), the input for refreshing ``fixtures/bare_unsafe_words.json``; does nothing when it is not set."""
+    target = os.environ.get("MATVIEW_RECORD_BARE_UNSAFE")
+    if target:
+        release = version.split(".")[0] if product == "postgres" else ".".join(version.split(".")[:2])
+        with open(target, "a") as out:
+            out.write(json.dumps({"key": f"{product}:{release}", "version": version, "words": sorted(rejected)}) + "\n")
 
 
 def _measured_for(product: str, version: str) -> Optional[List[str]]:
@@ -419,6 +431,7 @@ SQLITE_NAME_POSITIONS: Dict[str, Tuple[str, ...]] = {
     "table name": ("CREATE TABLE {w} (a INT)", "INSERT INTO {w} VALUES (1)", "SELECT a FROM {w}"),
     "index name": ("CREATE TABLE pt (a INT)", "CREATE INDEX {w} ON pt (a)"),
     "view name": ("CREATE TABLE pt (a INT)", "CREATE VIEW {w} AS SELECT a FROM pt"),
+    "common table expression": ("WITH {w} AS (SELECT 1 AS a) SELECT a FROM {w}",),
 }
 
 
@@ -441,6 +454,7 @@ class NativeSqlite(unittest.TestCase):
                     conn.close()
                 if word in rejected:
                     break
+        _record_measurement("sqlite", sqlite3.sqlite_version, rejected)
         self.assertGreater(len(rejected), 40)
         self.assertEqual(
             {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.SQLITE) == w}, {},
@@ -466,6 +480,7 @@ PG_NAME_POSITIONS: Dict[str, Tuple[str, ...]] = {
     "table name": ("CREATE TEMP TABLE {w} (id int)",),
     "view name": ("CREATE TEMP VIEW {w} AS SELECT 1 AS a",),
     "index name": ("CREATE INDEX {w} ON pt_probe (id)",),
+    "common table expression": ("WITH {w} AS (SELECT 1 AS a) SELECT a FROM {w}", "INSERT INTO {w} VALUES (1)"),
 }
 
 
@@ -503,6 +518,7 @@ class NativePostgres(unittest.TestCase):
             version = str(cur.fetchone()[0])
         finally:
             conn.close()
+        _record_measurement("postgres", version.split()[0], rejected)
         self.assertGreater(len(rejected), 50, "the probe found the server's reserved words")
         self.assertEqual(
             {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.POSTGRES) == w}, {},
@@ -539,6 +555,8 @@ class NativeMysql(MysqlServerMixin, unittest.TestCase):
                             break
         finally:
             conn.close()
+        product = "mariadb" if "mariadb" in version.lower() else "mysql"
+        _record_measurement(product, version.split("-")[0], rejected)
         self.assertGreater(len(rejected), 200, "the probe found the server's reserved words")
         self.assertEqual(
             {w: p for w, p in rejected.items() if quote_sql_identifier(w, Dialect.MYSQL) == w}, {},
