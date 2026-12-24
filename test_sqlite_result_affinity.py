@@ -1306,19 +1306,22 @@ class ResultStorageTests(unittest.TestCase):
     def test_a_merged_using_column_of_other_affinities_is_not_stored_under_the_affinity_of_the_first(self) -> None:
         """Engine independent (SQLite 3.54 types the merged column of a FULL JOIN as the first table's column, 3.46 as none):
         no affinity converts what the COALESCE returns, and a REAL column would hold the INTEGER 5 of the other table as 5.0."""
-        columns = {name: {"p": kind} for name, kind in {"a": "REAL", "b": "INTEGER", "c": "NUMERIC", "d": "REAL", "e": "TEXT"}.items()}
+        columns = {name: {"p": kind} for name, kind in {"a": "REAL", "b": "INTEGER", "c": "NUMERIC", "d": "REAL", "e": "TEXT", "f": "BLOB", "g": "BLOB"}.items()}
 
         def storage(select: str, klass: str) -> Any:
             stored, problems = result_storage(select, [klass], lambda table: columns.get(table.lower()), True)
             return problems if problems else stored[0]
 
         for join in ("FULL JOIN", "RIGHT JOIN"):
-            for first, second, klass in (("a", "b", "REAL"), ("a", "c", "REAL"), ("b", "a", "INTEGER"), ("c", "a", "NUMERIC"), ("e", "b", "TEXT"), ("b", "e", "INTEGER")):
+            for first, second, klass in (("a", "b", "REAL"), ("a", "c", "REAL"), ("b", "a", "INTEGER"), ("c", "a", "NUMERIC"), ("e", "b", "TEXT"), ("b", "e", "INTEGER"),
+                                         ("a", "f", "REAL"), ("b", "f", "INTEGER"), ("c", "f", "NUMERIC"), ("e", "f", "TEXT")):
                 problems = storage(f"SELECT p FROM {first} {join} {second} USING (p)", klass)
                 self.assertIsInstance(problems, list, (first, second, join))
                 self.assertIn("merges columns of different affinities", problems[0])
             for first, second, klass in (("a", "d", "REAL"), ("b", "c", "INTEGER"), ("c", "b", "NUMERIC"), ("e", "e", "TEXT")):
                 self.assertEqual(storage(f"SELECT p FROM {first} {join} {second} USING (p)", klass), Stored.DECLARED, (first, second, join))
+            # two columns of no affinity merge into one that converts nothing
+            self.assertEqual(storage(f"SELECT p FROM f {join} g USING (p)", "BLOB"), Stored.RAW, join)
         # the compound of the same two columns keeps the pairs found for it (a REAL column keeps an INTEGER arm)
         self.assertEqual(storage("SELECT p FROM a UNION ALL SELECT p FROM b", "REAL"), Stored.DECLARED)
 

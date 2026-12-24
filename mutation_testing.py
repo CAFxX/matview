@@ -6354,6 +6354,13 @@ MUTANTS = (
         replacement='        pass\n',
         target_test='test_sqlite_expression_fidelity.UnaryChainTests.test_every_chain_of_prefix_operators_is_evaluated_as_the_original_is_or_refused',
     ),
+    Mutant(
+        name='sqlite-merged-using-column-accepts-a-leaf-of-no-affinity',
+        source_path='matview/sqlite_affinity.py',
+        original='and leaf.affinity not in _MERGED_STABLE.get(klass, {klass})',
+        replacement='and leaf.affinity not in _MERGED_STABLE.get(klass, {klass}) | {"BLOB"}',
+        target_test='test_sqlite_result_affinity.ResultStorageTests.test_a_merged_using_column_of_other_affinities_is_not_stored_under_the_affinity_of_the_first',
+    ),
 )
 
 
