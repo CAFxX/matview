@@ -879,6 +879,17 @@ class TruthTestViewTests(unittest.TestCase):
         selects += [f"SELECT id, {column} IS NOT TRUE COLLATE NOCASE AS b FROM t" for column in ("gt", "gi", "gx")]
         ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
 
+    def test_in_empty_and_not_in_empty_on_the_right_are_the_keywords_the_parser_makes_of_them(self) -> None:
+        """``x IN ()`` and ``x NOT IN ()`` are the constants 0 and 1 for the parser, and ``a IS (b IN ())`` a test of truth
+        of ``a``; ``NOT (b IN ())`` and ``NOT b IN ()`` are an ordinary operand (reviewer, fifth review)."""
+        selects = [
+            f"SELECT id FROM t WHERE {column} {operator} {right}"
+            for column in ("gt", "gi", "gx")
+            for operator in ("IS", "IS NOT", "IS NOT DISTINCT FROM", "IS DISTINCT FROM")
+            for right in ("(gi IN ())", "(gt NOT IN ())", "((gx IN ())) COLLATE NOCASE", "(NOT gi IN ())", "(NOT (gt NOT IN ()))")
+        ]
+        ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
+
 
 class EngineFactTests(unittest.TestCase):
     """What the rewrite relies on of the engine, probed on the engine in use so that a change of SQLite fails loudly."""

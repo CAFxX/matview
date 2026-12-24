@@ -34,6 +34,7 @@ from sqlglot import errors as sqlglot_errors, exp as sqlglot_exp
 
 from .sql_frontend import _sqlite_type_affinity
 from .sqlite_expression import (
+    POSTFIX_NOT,
     UnfaithfulReading,
     parse_expression,
     print_expression,
@@ -386,13 +387,22 @@ class _Rewriter:
         return isinstance(node, sqlglot_exp.Tuple) and any(self.carried(c) is not None for c in node.find_all(sqlglot_exp.Column))
 
     def _is_truth_test(self, node: sqlglot_exp.Expr) -> bool:
-        """Whether ``node`` is ``x IS [NOT] TRUE`` or ``FALSE`` (``IS [NOT] DISTINCT FROM`` are the same operators): SQLite
-        reads the keyword on the right, through any parentheses and COLLATE, as a test of the truth of ``x``, which
-        converts and compares nothing by affinity or collation (measured on every operand, test_sqlite_expression_fidelity
-        TruthTestTests). A number made of the keyword (``+TRUE``) is an operand of a comparison."""
-        return isinstance(node, (sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ)) and isinstance(
-            self._peel(node.expression), sqlglot_exp.Boolean
-        )
+        """Whether ``node`` is ``x IS [NOT] <keyword>`` (``IS [NOT] DISTINCT FROM`` are the same operators): SQLite reads
+        ``TRUE``, ``FALSE``, ``y IN ()`` and ``y NOT IN ()`` on the right, through any parentheses and COLLATE (the
+        parser turns the last two into the constants 0 and 1 and reads them as the keywords), as a test of the truth of
+        ``x``, which converts and compares nothing by affinity or collation (measured on every operand,
+        test_sqlite_expression_fidelity TruthTestTests and TruthTestOperandTests). ``NOT (y IN ())``, ``NOT y IN ()``,
+        ``+TRUE`` and every other operand is an operand of a comparison."""
+        if not isinstance(node, (sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ)):
+            return False
+        right = self._peel(node.expression)
+        if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):
+            right = right.this
+        return isinstance(right, sqlglot_exp.Boolean) or (isinstance(right, sqlglot_exp.In) and self._is_empty_list(right))
+
+    @staticmethod
+    def _is_empty_list(node: sqlglot_exp.In) -> bool:
+        return not node.args.get("expressions") and node.args.get("query") is None and node.args.get("unnest") is None and node.args.get("field") is None
 
     def _comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         if self._is_truth_test(node):

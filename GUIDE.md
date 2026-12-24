@@ -1639,9 +1639,10 @@ Requirements and behaviour:
   function) is printed as the user wrote it, and a collation is never named with a
   `COLLATE` of the rewrite's own, which would be seen by the expression around
   the comparison. Row values (`(a, b) = (1, 2)`, `IN`, `BETWEEN`, `CASE`) are
-  compared element by element, as SQLite does; `x IS [NOT] TRUE` and `FALSE` (also
-  `IS [NOT] DISTINCT FROM`, through parentheses and `COLLATE`) test the truth of `x`
-  and are not rewritten. A comparison is refused with a
+  compared element by element, as SQLite does; `x IS [NOT] TRUE`, `FALSE`, `(y IN ())`
+  and `(y NOT IN ())` (also `IS [NOT] DISTINCT FROM`, through parentheses and
+  `COLLATE`; the parser reads the last two as the constants 0 and 1, the keywords)
+  test the truth of `x` and are not rewritten. A comparison is refused with a
   remedy when the maintenance cannot read the carried operand as the original does:
   an operand whose affinity only the engine knows (a subquery, a row value
   compared with a subquery), an explicit `COLLATE` inside an expression, or an

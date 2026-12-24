@@ -6147,8 +6147,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-printed-operand-moved-under-an-operator-is-not-enclosed',
         source_path='matview/sqlite_expression.py',
-        original='    enclosed = node.copy()\n    enclose_by_sqlite_precedence(enclosed)\n    return _matview_generate(enclosed, "sqlite")\n',
-        replacement='    return _matview_generate(node, "sqlite")\n',
+        original='    enclose_by_sqlite_precedence(enclosed)\n    # sqlglot prints the operator',
+        replacement='    # sqlglot prints the operator',
         target_test='test_sqlite_expression_fidelity.RewrittenGroupingTests.test_a_loose_operand_copied_into_a_new_operator_keeps_its_grouping',
     ),
     Mutant(
@@ -6213,6 +6213,34 @@ MUTANTS = (
         original='        if any(self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions):\n            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n',
         replacement='',
         target_test='test_sqlite_expression_fidelity.InListTests.test_a_list_that_is_empty_or_a_values_is_evaluated_as_the_original_is',
+    ),
+    Mutant(
+        name='sqlite-truth-test-ignores-in-empty',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        return isinstance(right, sqlglot_exp.Boolean) or (isinstance(right, sqlglot_exp.In) and self._is_empty_list(right))\n',
+        replacement='        return isinstance(right, sqlglot_exp.Boolean)\n',
+        target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
+    ),
+    Mutant(
+        name='sqlite-truth-test-ignores-not-in-empty',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):\n            right = right.this\n',
+        replacement='',
+        target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
+    ),
+    Mutant(
+        name='sqlite-truth-test-reads-not-of-in-empty-as-the-operator-not-in',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):\n',
+        replacement='        if isinstance(right, sqlglot_exp.Not):\n',
+        target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
+    ),
+    Mutant(
+        name='sqlite-not-in-empty-is-printed-as-not-of-in',
+        source_path='matview/sqlite_expression.py',
+        original='    for negated in sorted(_empty_not_in(enclosed), key=lambda n: -n.depth):\n',
+        replacement='    for negated in []:\n',
+        target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
     ),
 )
 

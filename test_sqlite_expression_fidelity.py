@@ -405,6 +405,68 @@ class TruthTestTests(unittest.TestCase):
         self.assertEqual(refused, 0, "a test of truth is neither refused nor rewritten")
 
 
+class TruthTestOperandTests(unittest.TestCase):
+    """What the engine reads as a test of truth is decided by the parser, not by the value of the right operand: ``IS`` with
+    ``TRUE``, ``FALSE``, ``x IN ()`` and ``x NOT IN ()`` (``IN ()`` and ``NOT IN ()`` are the constants 0 and 1, which the
+    parser reads like the keywords), through any parentheses and COLLATE. Every other right operand, whatever its value
+    (``NOT (x IN ())``, ``NOT x IN ()``, ``EXISTS (...)``, ``1 = 1``, ``CASE ...``, a number), is compared as ``IS`` compares.
+    Probed on the engine: the rewrite must leave the first class alone and convert for the second."""
+
+    # ``{c}`` is a column of the row: x for the engine facts, a trigger row's column for the rewrite
+    TESTS = (
+        "TRUE", "FALSE", "{c} IN ()", "{c} NOT IN ()", "1 IN ()", "NULL IN ()", "NULL NOT IN ()", "TRUE IN ()", "{c} IN () IN ()",
+        "(SELECT 1) IN ()", "{c} IN () COLLATE NOCASE",
+    )
+    ORDINARY = (
+        "NOT 0", "NOT TRUE", "NOT FALSE", "NOT {c} IN ()", "NOT ({c} IN ())", "NOT {c} NOT IN ()", "NOT ({c} NOT IN ())", "EXISTS (SELECT 1)",
+        "NOT EXISTS (SELECT 1)", "1 = 1", "1 = 2", "CASE WHEN 1 THEN 1 END", "{c} IN (1)", "{c} NOT IN (1)", "{c} IN (SELECT 1 WHERE 0)",
+        "{c} NOT IN (SELECT 1 WHERE 0)", "{c} IN () = 0", "({c} IN ()) IS NULL", "{c} IN () AND 1", "+({c} IN ())", "-({c} NOT IN ())",
+        "~({c} IN ())", "CAST({c} IN () AS INTEGER)", "(SELECT {c} IN ())", "{c} BETWEEN 0 AND 0", "{c} LIKE 'b'", "{c} IS NULL", "1", "0", "'1'",
+        "+TRUE", "NOT NEW.i IN ()",
+    )
+    FORMS = ("({r})", "(({r}))", "({r}) COLLATE NOCASE", "(({r}) COLLATE BINARY)")
+
+    @staticmethod
+    def rows(conn: sqlite3.Connection, sql: str) -> List[Any]:
+        return [row[0] for row in conn.execute(f"SELECT {sql} FROM v")]
+
+    def conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE v (x)")
+        conn.executemany("INSERT INTO v VALUES (?)", [(x,) for x in (None, 0, 1, 5, -1, "0", "1", "5", "a", "", 5.5, 0.0, b"5", "05", " 5")])
+        return conn
+
+    def test_the_engine_reads_as_a_test_of_truth_what_the_parser_makes_of_true_false_and_in_empty(self) -> None:
+        conn = self.conn()
+        truth = {keyword: self.rows(conn, f"x IS {keyword}") for keyword in ("TRUE", "FALSE")}
+        for operand in (r.format(c="x") for r in self.TESTS):
+            constant = self.rows(conn, f"x IS ({operand})")
+            self.assertIn(constant, truth.values(), operand)
+            for form in self.FORMS:
+                self.assertEqual(self.rows(conn, "x IS " + form.format(r=operand)), constant, (operand, form))
+                self.assertEqual(self.rows(conn, "x IS NOT " + form.format(r=operand)), self.rows(conn, f"x IS NOT ({operand})"), (operand, form))
+        for operand in (r.format(c="x") for r in self.ORDINARY if "NEW" not in r):
+            self.assertNotIn(self.rows(conn, f"x IS ({operand})"), truth.values(), operand)
+
+    def test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted(self) -> None:
+        oracle = RowOracle()
+        wrong, outcomes = [], {"same": 0, "refused": 0}
+        for column in ("NEW.g", "NEW.i"):
+            for operand in ("NEW.g", "NEW.i", "NEW.nc", "NEW.x", "NEW.g COLLATE NOCASE", "5", "'5'"):
+                for operator in ("IS", "IS NOT", "IS NOT DISTINCT FROM", "IS DISTINCT FROM"):
+                    for right in self.TESTS + self.ORDINARY:
+                        for form in self.FORMS[:2] if column == "NEW.i" else self.FORMS[2:]:
+                            test = f"{operand} {operator} " + form.format(r=right.format(c=column))
+                            # next to a comparison the rewrite changes, the whole expression is printed again
+                            outcome = oracle.judge(test if "5" in operand else f"NEW.g = 5 AND {test}")
+                            if outcome in outcomes:
+                                outcomes[outcome] += 1
+                            elif outcome != "invalid":
+                                wrong.append(outcome)
+        self.assertEqual(wrong[:3], [])
+        self.assertGreater(outcomes["same"], 1000)
+
+
 class InListTests(unittest.TestCase):
     """``x IN ()`` is false whatever x is and compares nothing; ``x IN (VALUES (1), (2))`` and ``(a, b) IN (VALUES (1, 2))``
     compare as the lists ``IN (1, 2)`` and ``IN ((1, 2))`` do (the values of a VALUES have no affinity): all evaluated by the

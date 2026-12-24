@@ -38,6 +38,7 @@ from .sql_frontend import _matview_generate
 
 _WRITTEN = "written"  # meta of a parenthesis of the text
 _SYNTHESIZED = "synthesized"  # meta of a parenthesis sqlglot added
+POSTFIX_NOT = "postfix_not"  # meta of the Not that is the ``NOT`` of ``x NOT IN`` (``NOT x IN`` has the same tree)
 
 
 class _Parser(SQLiteParser):
@@ -51,6 +52,15 @@ class _Parser(SQLiteParser):
         if isinstance(parsed, sqlglot_exp.Paren):
             parsed.meta[_WRITTEN] = True
         return parsed
+
+    def _negate_range(self, this: Optional[sqlglot_exp.Expr] = None) -> Optional[sqlglot_exp.Expr]:
+        """``x NOT IN (...)`` (and ``NOT BETWEEN``, ``NOT GLOB`` ...): sqlglot reads the NOT that follows the operand as a NOT
+        in front of the predicate, which is the tree of ``NOT x IN (...)`` too. SQLite reads them differently (the first is
+        the operator ``NOT IN``, the second the operator ``NOT`` applied to the result), so the first is marked."""
+        negated = super()._negate_range(this)
+        if isinstance(negated, sqlglot_exp.Not):
+            negated.meta[POSTFIX_NOT] = True
+        return negated
 
     def _parse_written_cast(self) -> sqlglot_exp.Expr:
         """``CAST(value AS type)`` with the type as it was written: every token up to the closing parenthesis (SQLite
@@ -98,7 +108,27 @@ def print_expression(node: sqlglot_exp.Expr) -> str:
     rewrite and parsed again is the same expression."""
     enclosed = node.copy()
     enclose_by_sqlite_precedence(enclosed)
+    # sqlglot prints the operator ``NOT IN`` as the operator ``NOT`` in front of ``IN``, which differs where the right
+    # operand of IS is ``x NOT IN ()`` (a test of truth) and ``NOT x IN ()`` (a comparison): the first is printed as written
+    for negated in sorted(_empty_not_in(enclosed), key=lambda n: -n.depth):
+        spelled = f"{_matview_generate(negated.this.this, 'sqlite')} NOT IN ()"
+        replacement = sqlglot_exp.Var(this=spelled)
+        if negated is enclosed:
+            return spelled
+        negated.replace(replacement)
     return _matview_generate(enclosed, "sqlite")
+
+
+def _empty_not_in(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+    """The ``x NOT IN ()`` of ``node`` (the tree of the written ``NOT`` of the operator, not of the operator ``NOT``)."""
+    return [
+        n
+        for n in node.find_all(sqlglot_exp.Not)
+        if n.meta.get(POSTFIX_NOT)
+        and isinstance(n.this, sqlglot_exp.In)
+        and not n.this.args.get("expressions")
+        and all(n.this.args.get(k) is None for k in ("query", "unnest", "field"))
+    ]
 
 
 
