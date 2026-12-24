@@ -93,14 +93,19 @@ def event_has_old(event: str) -> bool:
     return event in ("DELETE", "UPDATE")
 
 
-def signed_rows_sql(event: str) -> str:
+def signed_rows_sql(
+    event: str,
+    *,
+    new_table: str = PG_NEW_TABLE,
+    old_table: str = PG_OLD_TABLE,
+) -> str:
     """The signed delta of one statement: every transition row with ``__mv_s``.
 
     The columns are ``__mv_s`` followed by the source table's columns, so view
     expressions rewritten against the derived table's alias stay valid.
     """
-    new = f"SELECT 1 AS {SIGN}, __mv_n.* FROM {PG_NEW_TABLE} AS __mv_n"
-    old = f"SELECT -1 AS {SIGN}, __mv_o.* FROM {PG_OLD_TABLE} AS __mv_o"
+    new = f"SELECT 1 AS {SIGN}, __mv_n.* FROM {new_table} AS __mv_n"
+    old = f"SELECT -1 AS {SIGN}, __mv_o.* FROM {old_table} AS __mv_o"
     if event == "INSERT":
         return new
     if event == "DELETE":
@@ -214,6 +219,45 @@ class PgStatementMaintenanceMixin(MixinHost):
     # ------------------------------------------------------------------
     # Triggers
     # ------------------------------------------------------------------
+    def _pg_transition_table_names(self) -> Tuple[str, str]:
+        """Return ``(new_table, old_table)`` transition-table aliases that do not
+        collide with any relation or CTE named by the view.
+
+        PostgreSQL resolves unqualified table names inside a statement-level
+        trigger function against its ``REFERENCING`` transition tables before
+        ``search_path``. If a view reads a user relation (table, view, or CTE)
+        named ``__mv_new_rows`` or ``__mv_old_rows``, using the default names
+        would shadow it and corrupt or fail refreshes. Views without such a
+        name keep the canonical ``PG_NEW_TABLE`` / ``PG_OLD_TABLE`` names.
+        """
+        from sqlglot import exp as sqlglot_exp
+
+        from ..engines import Dialect
+        from ..sql_frontend import parse_sql_ast
+
+        taken: Set[str] = {t.lower() for t in self.view.referenced_tables}
+        for _schema, name, _kind in self.view.engine_tables:
+            taken.add(name.lower())
+        for name in self.schemas:
+            taken.add(name.lower())
+        # Fail closed: a definition that does not parse raises here instead of
+        # silently omitting its relation and CTE names from ``taken``.
+        for sql in (self.view.original_select_sql, self.view.raw_select_sql):
+            if not sql:
+                continue
+            for tbl in parse_sql_ast(sql, Dialect.POSTGRES).find_all(sqlglot_exp.Table):
+                if tbl.name:
+                    taken.add(tbl.name.lower())
+        if PG_NEW_TABLE not in taken and PG_OLD_TABLE not in taken:
+            return PG_NEW_TABLE, PG_OLD_TABLE
+        idx = 1
+        while True:
+            cand_new = f"{PG_NEW_TABLE}_{idx}"
+            cand_old = f"{PG_OLD_TABLE}_{idx}"
+            if cand_new not in taken and cand_old not in taken:
+                return cand_new, cand_old
+            idx += 1
+
     def _pg_emit_statement_triggers(
         self,
         base_t: str,
@@ -243,12 +287,13 @@ class PgStatementMaintenanceMixin(MixinHost):
         trg_prefix = f"{p}trg_{view_order_key}_"
         q_base_t = self._q_source(base_t)
         suffix = {"INSERT": "_ai", "UPDATE": "_au", "DELETE": "_ad"}
+        new_tbl, old_tbl = self._pg_transition_table_names()
         referencing = {
-            "INSERT": f"NEW TABLE AS {PG_NEW_TABLE}",
-            "UPDATE": f"OLD TABLE AS {PG_OLD_TABLE} NEW TABLE AS {PG_NEW_TABLE}",
-            "DELETE": f"OLD TABLE AS {PG_OLD_TABLE}",
+            "INSERT": f"NEW TABLE AS {new_tbl}",
+            "UPDATE": f"OLD TABLE AS {old_tbl} NEW TABLE AS {new_tbl}",
+            "DELETE": f"OLD TABLE AS {old_tbl}",
         }
-        guard_table = {"INSERT": PG_NEW_TABLE, "UPDATE": PG_NEW_TABLE, "DELETE": PG_OLD_TABLE}
+        guard_table = {"INSERT": new_tbl, "UPDATE": new_tbl, "DELETE": old_tbl}
 
         ddls: List[str] = []
         trig_names: List[str] = []
@@ -559,17 +604,18 @@ class PgStatementMaintenanceMixin(MixinHost):
                     exprs.append(f"{rec}.{q_c}")
             return f"SELECT {', '.join(exprs)} FROM {tbl} AS {rec}"
 
+        new_tbl, old_tbl = self._pg_transition_table_names()
         out: Dict[str, str] = {}
         for ev in EVENTS:
             if ev == "INSERT":
-                body = _branch_select(1, "__mv_n", PG_NEW_TABLE)
+                body = _branch_select(1, "__mv_n", new_tbl)
             elif ev == "DELETE":
-                body = _branch_select(-1, "__mv_o", PG_OLD_TABLE)
+                body = _branch_select(-1, "__mv_o", old_tbl)
             else:
                 body = (
-                    f"{_branch_select(-1, '__mv_o', PG_OLD_TABLE)}\n"
+                    f"{_branch_select(-1, '__mv_o', old_tbl)}\n"
                     f"            UNION ALL\n"
-                    f"            {_branch_select(1, '__mv_n', PG_NEW_TABLE)}"
+                    f"            {_branch_select(1, '__mv_n', new_tbl)}"
                 )
             out[ev] = f"INSERT INTO {stg_tbl} ({', '.join(ins_cols)})\n            {body};"
         return out
@@ -744,9 +790,10 @@ class PgStatementMaintenanceMixin(MixinHost):
         from ..engines import Dialect
         from ..sql_frontend import parse_sql_ast, quote_sql_identifier
 
+        new_tbl, old_tbl = self._pg_transition_table_names()
         ts = self._schemas_lower.get(base_t.lower()) if base_t else None
         if ts is None or not any(c.generated_virtual for c in ts.columns.values()):
-            return signed_rows_sql(event)
+            return signed_rows_sql(event, new_table=new_tbl, old_table=old_tbl)
 
         raw_sql = self.view.raw_select_sql or ""
         raw_sql_lower = raw_sql.lower()
@@ -809,8 +856,8 @@ class PgStatementMaintenanceMixin(MixinHost):
             cols_sql = f"{sign} AS {SIGN}, {sel}" if sel else f"{sign} AS {SIGN}"
             return f"SELECT {cols_sql} FROM {tbl} AS {rec}"
 
-        new = _signed(1, "__mv_n", PG_NEW_TABLE)
-        old = _signed(-1, "__mv_o", PG_OLD_TABLE)
+        new = _signed(1, "__mv_n", new_tbl)
+        old = _signed(-1, "__mv_o", old_tbl)
         if event == "INSERT":
             return new
         if event == "DELETE":
