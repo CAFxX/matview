@@ -5591,21 +5591,11 @@ MUTANTS = (
     Mutant(
         name="fragment-keyword-qualifier-not-quoted",
         source_path="matview/sql_frontend.py",
-        original='    for text in dict.fromkeys((quoted_text, sql)):\n',
-        replacement='    for text in dict.fromkeys((sql,)):\n',
+        original='    projection = _read_as_projection(quoted_text, sg_dialect)\n',
+        replacement='    projection = _read_as_projection(sql, sg_dialect)\n',
         target_test=(
             "test_keyword_group_keys.QualifiedKeywordGroupKeys."
-            "test_a_keyword_qualifier_is_read_at_any_depth_and_in_any_position"
-        ),
-    ),
-    Mutant(
-        name="fragment-quoted-reading-not-first",
-        source_path="matview/sql_frontend.py",
-        original='    for text in dict.fromkeys((quoted_text, sql)):\n',
-        replacement='    for text in dict.fromkeys((sql, quoted_text)):\n',
-        target_test=(
-            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
-            "test_a_keyword_qualifier_is_read_at_any_depth_and_in_any_position"
+            "test_a_keyword_qualifier_is_read_at_any_depth_beside_a_dot"
         ),
     ),
     Mutant(
@@ -5631,8 +5621,8 @@ MUTANTS = (
     Mutant(
         name="fragment-alias-of-statement-word-kept",
         source_path="matview/sql_frontend.py",
-        original='            and not (starts_statement and isinstance(projections[0], sqlglot_exp.Alias))\n',
-        replacement='',
+        original='    if projection is None or (starts_statement and isinstance(projection, sqlglot_exp.Alias)):\n',
+        replacement='    if projection is None:\n',
         target_test=(
             "test_keyword_group_keys.QualifiedKeywordGroupKeys."
             "test_a_fragment_that_needs_no_such_reading_is_left_to_the_ordinary_parser"
@@ -5646,6 +5636,136 @@ MUTANTS = (
         target_test=(
             "test_keyword_group_keys.QualifiedKeywordGroupKeys."
             "test_a_list_that_starts_with_a_command_word_is_split_at_its_commas"
+        ),
+    ),
+    Mutant(
+        name="sqlite-key-reader-unused",
+        source_path="matview/key_collation.py",
+        original='        root = parse_sql_ast(sql, Dialect.SQLITE)\n',
+        replacement='        root = sqlglot.parse_one(sql, read="sqlite")\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_key_qualified_by_a_command_word_is_classified_not_given_up_on"
+        ),
+    ),
+    Mutant(
+        name="parse-sql-ast-skips-select-reparse",
+        source_path="matview/sql_frontend.py",
+        original='            projection = _read_as_projection(sql, sg_d)\n',
+        replacement='            projection = None\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_word_that_parses_as_a_command_is_an_expression_where_the_select_list_has_it"
+        ),
+    ),
+    Mutant(
+        name="keyword-before-a-number-dot-is-a-qualifier",
+        source_path="matview/sql_frontend.py",
+        original='            and not (index + 2 < len(tokens) and tokens[index + 2].token_type == SQLGlotTokenType.NUMBER)\n',
+        replacement='            and True\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_dot_that_starts_a_number_is_not_a_qualifier"
+        ),
+    ),
+    Mutant(
+        name="keyword-dot-fold-in-every-dialect",
+        source_path="matview/sql_frontend.py",
+        original='            name = ascii_fold(token.text) if dialect == Dialect.POSTGRES else token.text\n',
+        replacement='            name = ascii_fold(token.text)\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_keyword_is_quoted_on_either_side_of_a_dot_and_nowhere_else"
+        ),
+    ),
+    Mutant(
+        name="keyword-after-dot-looked-up-two-back",
+        source_path="matview/sql_frontend.py",
+        original='        before = tokens[index - 1].token_type == SQLGlotTokenType.DOT if index else False\n',
+        replacement='        before = tokens[index - 2].token_type == SQLGlotTokenType.DOT if index > 1 else False\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_keyword_is_quoted_on_either_side_of_a_dot_and_nowhere_else"
+        ),
+    ),
+    Mutant(
+        name="keyword-before-a-dot-test-inverted",
+        source_path="matview/sql_frontend.py",
+        original='            and tokens[index + 1].token_type == SQLGlotTokenType.DOT\n',
+        replacement='            and tokens[index + 1].token_type != SQLGlotTokenType.DOT\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_keyword_is_quoted_on_either_side_of_a_dot_and_nowhere_else"
+        ),
+    ),
+    Mutant(
+        name="projection-reader-accepts-a-clause-after-the-expression",
+        source_path="matview/sql_frontend.py",
+        original='        {key for key, value in select.args.items() if value is not None} == {"expressions"}\n',
+        replacement='        True\n',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_fragment_with_a_clause_after_the_word_is_not_an_expression"
+        ),
+    ),
+    Mutant(
+        name="split-top-level-script-without-commands",
+        source_path="matview/sql_frontend.py",
+        original='    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect), commands=sep == ";")',
+        replacement='    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect), commands=False)',
+        target_test=(
+            "test_keyword_group_keys.QualifiedKeywordGroupKeys."
+            "test_a_script_keeps_its_commands_so_that_a_statement_is_split_at_its_semicolon"
+        ),
+    ),
+    Mutant(
+        name="create-view-names-reads-the-text-as-written",
+        source_path="matview/sql_frontend.py",
+        original='        stmt = parseable_statement_text(stmt, dialect)\n        try:\n            ast = parse_sql_ast(stmt, dialect=dialect, allow_command=True)',
+        replacement='        try:\n            ast = parse_sql_ast(stmt, dialect=dialect, allow_command=True)',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_create_view_names_reads_a_script_the_way_registration_does"
+        ),
+    ),
+    Mutant(
+        name="pg-truncation-reads-the-script-as-written",
+        source_path="matview/manager.py",
+        original='        read = parseable_statement_text(statement, Dialect.POSTGRES)\n',
+        replacement='        read = statement\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_a_script_with_keyword_aliases_is_truncated_like_any_other"
+        ),
+    ),
+    Mutant(
+        name="repair-rebuild-drops-the-requested-name",
+        source_path="matview/manager.py",
+        original='            requested_names=self._catalog_requested_names({view_name: entry}) or None,\n',
+        replacement='            requested_names=None,\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_repair_rebuilds_a_view_by_the_name_it_was_requested_by"
+        ),
+    ),
+    Mutant(
+        name="sync-create-drops-the-requested-name",
+        source_path="matview/manager.py",
+        original='                    requested_name=requested.get(v_name),\n                )\n                status[v_name] = "created"',
+        replacement='                    requested_name=None,\n                )\n                status[v_name] = "created"',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_sync_records_and_diff_seeds_the_requested_name_of_a_view"
+        ),
+    ),
+    Mutant(
+        name="diff-does-not-seed-the-requested-names",
+        source_path="matview/manager.py",
+        original='            self._catalog_requested_names(catalog) if view_sqls is None else None,\n',
+        replacement='            None,\n',
+        target_test=(
+            "test_generated_code_environment.TestPgOverlongIdentifierTruncation."
+            "test_offline_sync_records_and_diff_seeds_the_requested_name_of_a_view"
         ),
     ),
     Mutant(
@@ -5778,11 +5898,11 @@ MUTANTS = (
     Mutant(
         name="mysql-key-fragment-reader-unused",
         source_path="matview/key_collation.py",
-        original='        root = parse_sql_expression_fragment(sql, dialect) or sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))\n',
-        replacement='        root = sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))\n',
+        original='        root = parse_sql_ast(sql, dialect)\n',
+        replacement='        root = sqlglot.parse_one(sql, read="mysql")\n',
         target_test=(
             "test_keyword_group_keys.QualifiedKeywordGroupKeys."
-            "test_a_group_key_qualified_by_a_keyword_alias_is_not_refused_as_underivable"
+            "test_a_key_qualified_by_a_command_word_is_classified_not_given_up_on"
         ),
     ),
     Mutant(
