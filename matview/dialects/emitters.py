@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import re
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -29,6 +28,7 @@ from ..logical_ir import (
 from ..nondeterminism import is_timestamp
 from ..sql_frontend import (
     _ast_table_expr,
+    _is_word_or_ident_token,
     _tokenize_sql,
     _unquote_ident,
     build_create_view_sql,
@@ -36,6 +36,42 @@ from ..sql_frontend import (
 )
 from .templates import render_procedural_sql
 
+
+
+def _build_backing_col_map(
+    compound_reader_exprs: Mapping[str, str],
+    work_items: Sequence[Any],
+    dialect: Dialect,
+) -> Dict[str, str]:
+    stored_work_aliases_lower = {it.alias.lower() for it in work_items if it.alias}
+    sg_d = _sqlglot_dialect(dialect)
+    out: Dict[str, str] = {}
+    for u_col, item_sql in compound_reader_exprs.items():
+        if item_sql == u_col:
+            continue
+        toks = _tokenize_sql(item_sql, read=sg_d)
+        has_mv_elem = any(
+            t.token_type != SQLGlotTokenType.STRING and t.text.startswith("__mv_elem_")
+            for t in toks
+        )
+        if not (has_mv_elem or u_col.lower() not in stored_work_aliases_lower):
+            continue
+        depth = 0
+        as_start: Optional[int] = None
+        for idx, tok in enumerate(toks):
+            if tok.token_type == SQLGlotTokenType.L_PAREN:
+                depth += 1
+            elif tok.token_type == SQLGlotTokenType.R_PAREN and depth > 0:
+                depth -= 1
+            elif (
+                depth == 0
+                and tok.token_type == SQLGlotTokenType.ALIAS
+                and idx == len(toks) - 2
+                and _is_word_or_ident_token(toks[idx + 1])
+            ):
+                as_start = tok.start
+        out[u_col] = item_sql[:as_start].rstrip() if as_start is not None else item_sql
+    return out
 
 
 def mysql_read_committed_guard_sql(mysql_major: int) -> str:
@@ -1052,13 +1088,42 @@ class DialectEmitMixin(MixinHost):
                 # Replace unconditional `SELECT <vals>\n    WHERE TRUE\n    ON CONFLICT`
                 # with direct `VALUES (<vals>)\n    ON CONFLICT` to avoid an extra
                 # SELECT subquery coroutine per row.
-                return re.sub(
-                    r"\n(\s*)SELECT\s+(.+?)\n\s*WHERE\s+TRUE\n(\s*ON\s+CONFLICT\b)",
-                    r"\n\1VALUES (\2)\n\3",
-                    stmt,
-                    count=1,
-                    flags=re.IGNORECASE | re.DOTALL,
-                )
+                try:
+                    toks = _tokenize_sql(stmt, read="sqlite")
+                except Exception:
+                    return stmt
+                depth = 0
+                sel_idx: Optional[int] = None
+                where_idx: Optional[int] = None
+                for idx, tok in enumerate(toks):
+                    if tok.token_type == SQLGlotTokenType.L_PAREN:
+                        depth += 1
+                    elif tok.token_type == SQLGlotTokenType.R_PAREN and depth > 0:
+                        depth -= 1
+                    elif depth == 0:
+                        if sel_idx is None and tok.token_type == SQLGlotTokenType.SELECT:
+                            sel_idx = idx
+                        elif sel_idx is not None and where_idx is None:
+                            if tok.token_type == SQLGlotTokenType.FROM:
+                                return stmt
+                            if tok.token_type == SQLGlotTokenType.WHERE:
+                                where_idx = idx
+                                break
+                if (
+                    sel_idx is not None
+                    and where_idx is not None
+                    and where_idx + 3 < len(toks)
+                    and toks[where_idx + 1].token_type == SQLGlotTokenType.TRUE
+                    and toks[where_idx + 2].token_type == SQLGlotTokenType.ON
+                    and toks[where_idx + 3].text.upper() == "CONFLICT"
+                ):
+                    t_sel = toks[sel_idx]
+                    t_where = toks[where_idx]
+                    t_on = toks[where_idx + 2]
+                    vals = stmt[t_sel.end + 1 : t_where.start].strip()
+                    on_prefix = stmt[toks[where_idx + 1].end + 1 : t_on.start]
+                    return f"{stmt[:t_sel.start]}VALUES ({vals}){on_prefix}{stmt[t_on.start:]}"
+                return stmt
 
             # Every application writer must enable recursive_triggers. With it
             # OFF, SQLite's REPLACE conflict algorithm (INSERT OR REPLACE,

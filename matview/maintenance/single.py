@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
@@ -12,7 +11,7 @@ from sqlglot.errors import SqlglotError
 from ..bound_sql import CHUNK_LOWER, CHUNK_UPPER, BoundSQL, Slot, bound_sql, sqlite_placeholder
 from ..dialects.templates import SCRIPT_CHUNK_BOUNDS, SCRIPT_SQLITE_FOLDED_UPPER
 from .._host import MixinHost
-from ..dialects.base import DialectBaseMixin
+from ..dialects.emitters import _build_backing_col_map
 from ..dialects.pg_statement import SIGN, PgAggregateSpec, PgDeltaSource, PgStatementBracket
 from ..engines import (
     AggFunc,
@@ -26,7 +25,6 @@ from ..logical_ir import (
     TableSchema,
 )
 from ..sql_frontend import (
-    _find_top_level_token,
     _fresh_internal_prefix,
     _is_simple_column_expr,
     _is_word_or_ident_token,
@@ -1257,10 +1255,17 @@ class Tier1SingleMixin(MixinHost):
                 c_def = self._lookup_col_def(node.sql(dialect=_sqlglot_dialect(self.dialect)))
                 if c_def is None:
                     return False
-                t = re.sub(r"\s+", " ", c_def.data_type.strip().upper())
-                if DialectBaseMixin._PG_INTEGER_TYPE_RE.fullmatch(t):
+                tt = parse_type_text(c_def.data_type, Dialect.POSTGRES)
+                if tt is None or not tt.plain_head or tt.array_dims or tt.collation is not None or tt.modifiers:
+                    return False
+                if tt.params is None and tt.head_words in _PG_INTEGER_TYPES:
                     return True
-                return bool(re.fullmatch(r"(?:NUMERIC|DECIMAL)\s*\(\s*\d+\s*,\s*\d+\s*\)", t))
+                return (
+                    tt.head_words in (("NUMERIC",), ("DECIMAL",))
+                    and tt.params is not None
+                    and len(tt.params) == 2
+                    and tt.params_are_ints
+                )
             if isinstance(node, sqlglot_exp.Literal):
                 return not node.args.get("is_string")
             if isinstance(node, (sqlglot_exp.Paren, sqlglot_exp.Neg)):
@@ -1851,17 +1856,9 @@ class Tier1SingleMixin(MixinHost):
                 group_mv_cols.append(mc)
         indexed_cols_lower = self._indexed_column_names_lower(group_mv_cols)
 
-        stored_work_aliases_lower = {it.alias.lower() for it in work_items if it.alias}
-        backing_col_map = {
-            u_col: re.sub(
-                r'\s+AS\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*$',
-                "",
-                expr_s,
-                flags=re.IGNORECASE,
-            )
-            for u_col, expr_s in self._compound_reader_exprs.items()
-            if expr_s != u_col and ("__mv_elem_" in expr_s or u_col.lower() not in stored_work_aliases_lower)
-        }
+        backing_col_map = _build_backing_col_map(
+            self._compound_reader_exprs, work_items, self.dialect
+        )
         backing_col_map_lower = {k.lower(): v for k, v in backing_col_map.items()}
 
         def _extract_ast_col_names_lower(sql_frag: str, *, is_index_col: bool = False) -> Set[str]:
@@ -4159,16 +4156,42 @@ class Tier1SingleMixin(MixinHost):
         if not where_cond:
             return stmt
         s = stmt.strip()
-        if re.match(r"^(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b", s, flags=re.IGNORECASE):
-            tk_where = _find_top_level_token(s, (SQLGlotTokenType.WHERE,), dialect=self.dialect)
-            if tk_where is not None:
-                after_pos = tk_where.end + 1
-                after = s[after_pos:]
-                if re.match(r"^INSERT\s+INTO\b", s, flags=re.IGNORECASE):
-                    m_true = re.match(r"^(\s*)TRUE\b", after, flags=re.IGNORECASE)
-                    if m_true:
-                        return f"{s[:after_pos]}{m_true.group(1)}({where_cond}){after[m_true.end():]}"
-                return f"{s[:after_pos]} ({where_cond}) AND {after.lstrip()}"
+        try:
+            toks = _tokenize_sql(s, read=_sqlglot_dialect(self.dialect))
+        except Exception:
+            return stmt
+        is_insert_into = (
+            len(toks) >= 2
+            and toks[0].token_type == SQLGlotTokenType.INSERT
+            and toks[1].token_type == SQLGlotTokenType.INTO
+        )
+        is_update = len(toks) >= 1 and toks[0].token_type == SQLGlotTokenType.UPDATE
+        is_delete_from = (
+            len(toks) >= 2
+            and toks[0].token_type == SQLGlotTokenType.DELETE
+            and toks[1].token_type == SQLGlotTokenType.FROM
+        )
+        if is_insert_into or is_update or is_delete_from:
+            depth = 0
+            where_idx: Optional[int] = None
+            for idx, tok in enumerate(toks):
+                if tok.token_type == SQLGlotTokenType.L_PAREN:
+                    depth += 1
+                elif tok.token_type == SQLGlotTokenType.R_PAREN and depth > 0:
+                    depth -= 1
+                elif depth == 0 and tok.token_type == SQLGlotTokenType.WHERE:
+                    where_idx = idx
+                    break
+            if where_idx is not None:
+                if (
+                    is_insert_into
+                    and where_idx + 1 < len(toks)
+                    and toks[where_idx + 1].token_type == SQLGlotTokenType.TRUE
+                ):
+                    t_true = toks[where_idx + 1]
+                    return f"{s[:t_true.start]}({where_cond}){s[t_true.end + 1:]}"
+                after_pos = toks[where_idx].end + 1
+                return f"{s[:after_pos]} ({where_cond}) AND {s[after_pos:].lstrip()}"
             if self.dialect == Dialect.MYSQL:
                 return f"IF ({where_cond}) THEN\n        {s}\n    END IF;"
         return stmt
