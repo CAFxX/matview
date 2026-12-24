@@ -229,6 +229,14 @@ def _operands(node: sqlglot_exp.Expr) -> Tuple[Tuple[Optional[sqlglot_exp.Expr],
     return ((node.this, False), (node.args.get("expression"), True))
 
 
+def _is_prefix_not(node: sqlglot_exp.Expr) -> bool:
+    """Whether ``node`` is the operator ``NOT`` (not the ``NOT`` of ``x NOT IN``), possibly in a parenthesis sqlglot added
+    (``g IS NOT NOT x`` is ``g IS NOT (NOT x)`` for both)."""
+    while _synthesized(node):
+        node = node.this
+    return isinstance(node, sqlglot_exp.Not) and not node.meta.get(POSTFIX_NOT)
+
+
 def _misgrouped(node: sqlglot_exp.Expr) -> List[Tuple[sqlglot_exp.Expr, sqlglot_exp.Expr]]:
     """``(operator, operand)`` of every operand of the tree that SQLite would not group into its operator when printed
     without parentheses: an operand of an operator of level L binds at least as tight as L (tighter for the right one, as
@@ -244,6 +252,8 @@ def _misgrouped(node: sqlglot_exp.Expr) -> List[Tuple[sqlglot_exp.Expr, sqlglot_
         for operand, is_right in _operands(operator):
             if operand is None:
                 continue
+            if is_right and isinstance(operator, sqlglot_exp.Binary) and _is_prefix_not(operand):
+                continue  # ``f = NOT d``: the NOT takes what binds tighter to its right, in sqlglot's tree and in SQLite's
             inner = _read_level(operand)
             if inner < level or (is_right and inner == level):
                 found.append((operator, operand))

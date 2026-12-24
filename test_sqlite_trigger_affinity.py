@@ -886,7 +886,7 @@ class TruthTestViewTests(unittest.TestCase):
             f"SELECT id FROM t WHERE {column} {operator} {right}"
             for column in ("gt", "gi", "gx")
             for operator in ("IS", "IS NOT", "IS NOT DISTINCT FROM", "IS DISTINCT FROM")
-            for right in ("(gi IN ())", "(gt NOT IN ())", "((gx IN ())) COLLATE NOCASE", "(NOT gi IN ())", "(NOT (gt NOT IN ()))")
+            for right in ("(gi IN ())", "(gt NOT IN ())", "((gx IN ())) COLLATE NOCASE", "(NOT gi IN ())", "NOT (gt NOT IN ())", "NOT gt NOT IN ()")
         ]
         ComparisonTests.run_all(self, selects)  # type: ignore[arg-type]  # a method of no state but ``subTest``
 

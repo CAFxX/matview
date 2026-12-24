@@ -740,13 +740,35 @@ class OperatorMixTests(unittest.TestCase):
         operands = ("NEW.x", "NEW.i", "NEW.g", "'5'", "5", "NULL")
         different, outcomes = [], collections.Counter()
         for _ in range(4000):
-            tails = [rng.choice(self.tails(rng.choice(operands))) for _ in range(3)]
+            tails = []
+            for _ in range(3):
+                operand = rng.choice(operands)
+                # the operator and its operand, or the operator and a NOT in front of its operand
+                tails.append(rng.choice(self.tails(operand) + [f"{op} NOT {operand}" for op in self.BINARY]))
             outcome = oracle.judge(f"{rng.choice(left)} {' '.join(tails)}")
             outcomes[outcome if outcome in ("same", "refused", "invalid") else "different"] += 1
             if outcome not in ("same", "refused", "invalid"):
                 different.append(outcome)
         self.assertEqual(different[:5], [])
         self.assertGreater(outcomes["same"], 3 * outcomes["refused"])
+
+    def test_a_not_in_front_of_the_right_operand_is_read_as_the_engine_reads_it(self) -> None:
+        """``f = NOT d`` is valid and ``NOT`` takes, as its operand, everything to its right that binds tighter than it
+        (``f = NOT d = 5`` is ``f = NOT (d = 5)``), in sqlglot's tree too: such a NOT is not a misgrouping, whatever comes
+        after it (the operand it has is checked where it stands)."""
+        oracle = RowOracle()
+        different, outcomes = [], collections.Counter()
+        for operator in self.BINARY:
+            for left in ("NEW.g", "NEW.i", "NEW.nc"):
+                plain = oracle.judge(f"{left} {operator} NOT NEW.x")
+                self.assertIn(plain, ("same", "invalid"), f"{left} {operator} NOT NEW.x")
+                for tail in self.tails("NEW.i") + self.tails("'5'"):
+                    outcome = oracle.judge(f"{left} {operator} NOT NEW.x {tail}")
+                    outcomes[outcome if outcome in ("same", "refused", "invalid") else "different"] += 1
+                    if outcome not in ("same", "refused", "invalid"):
+                        different.append(outcome)
+        self.assertEqual(different[:5], [])
+        self.assertGreater(outcomes["same"], 4 * outcomes["refused"])
 
     def test_the_bounds_of_a_between_may_hold_the_operators_of_the_engine(self) -> None:
         """SQLite reads ``x BETWEEN a IS b AND c`` with ``a IS b`` as the low bound; sqlglot reads ``IS`` there as a name:

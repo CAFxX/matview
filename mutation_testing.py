@@ -6242,6 +6242,34 @@ MUTANTS = (
         replacement='    for negated in []:\n',
         target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
     ),
+    Mutant(
+        name='sqlite-guard-refuses-a-not-before-the-right-operand',
+        source_path='matview/sqlite_expression.py',
+        original='            if is_right and isinstance(operator, sqlglot_exp.Binary) and _is_prefix_not(operand):\n',
+        replacement='            if False:\n',
+        target_test='test_sqlite_expression_fidelity.OperatorMixTests.test_a_not_in_front_of_the_right_operand_is_read_as_the_engine_reads_it',
+    ),
+    Mutant(
+        name='sqlite-guard-trusts-a-not-in-a-between-bound',
+        source_path='matview/sqlite_expression.py',
+        original='            if is_right and isinstance(operator, sqlglot_exp.Binary) and _is_prefix_not(operand):\n',
+        replacement='            if is_right and _is_prefix_not(operand):\n',
+        target_test='test_sqlite_expression_fidelity.OperatorMixTests.test_the_bounds_of_a_between_may_hold_the_operators_of_the_engine',
+    ),
+    Mutant(
+        name='sqlite-guard-does-not-look-through-the-parenthesis-of-sqlglot-for-a-not',
+        source_path='matview/sqlite_expression.py',
+        original='    while _synthesized(node):\n        node = node.this\n    return isinstance(node, sqlglot_exp.Not) and not node.meta.get(POSTFIX_NOT)',
+        replacement='    return isinstance(node, sqlglot_exp.Not) and not node.meta.get(POSTFIX_NOT)',
+        target_test='test_sqlite_expression_fidelity.OperatorMixTests.test_a_not_in_front_of_the_right_operand_is_read_as_the_engine_reads_it',
+    ),
+    Mutant(
+        name='sqlite-guard-trusts-the-not-of-a-postfix-not-in',
+        source_path='matview/sqlite_expression.py',
+        original='    return isinstance(node, sqlglot_exp.Not) and not node.meta.get(POSTFIX_NOT)',
+        replacement='    return isinstance(node, sqlglot_exp.Not)',
+        target_test='test_sqlite_expression_fidelity.OperatorMixTests.test_every_mix_of_two_operators_is_evaluated_as_the_original_is_or_refused',
+    ),
 )
 
 
