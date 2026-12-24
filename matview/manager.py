@@ -8,7 +8,6 @@ import functools
 import hashlib
 import json
 import random
-import re
 import sqlite3
 import sys
 import time
@@ -75,9 +74,11 @@ from . import binding, view_drop
 from .view_drop import DropObject, UnsafeDropError
 from .sql_frontend import (
     _extract_created_object,
+    _is_word_or_ident_token,
     _split_top_level,
     _strip_outer_ident_quotes,
     _strip_sql_comments,
+    _tokenize_sql,
     build_alter_rename_table_sql,
     build_drop_sql,
     parse_plain_views,
@@ -213,25 +214,106 @@ from .sql_frontend import (
 MATVIEW_GENERATOR_VERSION = "41"
 
 
+def _collapse_ws(text: str) -> str:
+    """Collapse runs of whitespace to a single ASCII space and strip ends."""
+    out: List[str] = []
+    in_ws = False
+    for ch in text:
+        if ch.isspace():
+            if not in_ws and out:
+                out.append(" ")
+            in_ws = True
+        else:
+            out.append(ch)
+            in_ws = False
+    if out and out[-1] == " ":
+        out.pop()
+    return "".join(out)
+
+
 def _definition_digest(select_sql: str, dialect: Dialect = Dialect.SQLITE) -> str:
     """Digest of a view's SELECT (comments and whitespace normalized), used to
     bind accepted limitation codes to the definition they were accepted for.
     A plain hash, not a MAC: it prevents accidental reuse of an acceptance for
     another definition; anyone who can write the catalog can recompute it."""
-    norm = re.sub(
-        r"\s+", " ", _strip_sql_comments(select_sql or "", dialect=dialect)
-    ).strip().rstrip(";").strip()
+    norm = _collapse_ws(_strip_sql_comments(select_sql or "", dialect=dialect)).rstrip(";").strip()
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
-def _stored_select_sql(view_sql: str) -> str:
+_NO_COMMANDS_TOKENIZER_CLASSES: Dict[str, Any] = {}
+
+
+def _tokenize_no_commands(sql: str, dialect: Dialect) -> List[Any]:
+    """Tokenize ``sql`` with sqlglot's dialect tokenizer with ``COMMANDS`` disabled,
+    so ``REPLACE INTO`` / ``DO`` statements expose their inner tokens."""
+    sg_d = _sqlglot_dialect(dialect)
+    cls = _NO_COMMANDS_TOKENIZER_CLASSES.get(sg_d)
+    if cls is None:
+        base = sqlglot.Dialect.get_or_raise(sg_d).tokenizer_class
+
+        class _NoCmdTokenizer(base):
+            COMMANDS: Set[Any] = set()
+
+        cls = _NoCmdTokenizer
+        _NO_COMMANDS_TOKENIZER_CLASSES[sg_d] = cls
+    return list(cls(dialect=sg_d).tokenize(sql))
+
+
+def _heredoc_body(stmt: str, tok: Any) -> str:
+    """Return the payload of a PostgreSQL dollar-quoted ``HEREDOC_STRING`` token,
+    stripping both untagged ``$$...$$`` and tagged ``$tag$...$tag$`` delimiters."""
+    heredoc = stmt[tok.start : tok.end + 1]
+    if len(heredoc) >= 4 and heredoc[0] == "$":
+        tag_len = heredoc.find("$", 1) + 1
+        if tag_len >= 2 and heredoc.endswith(heredoc[:tag_len]):
+            return heredoc[tag_len : len(heredoc) - tag_len]
+    return tok.text
+
+
+def _stored_select_sql(view_sql: str, dialect: Optional[Dialect] = None) -> str:
     """The SELECT of a catalog ``view_sql`` (as written by
     ``_serialize_view_sql_with_indexes``: ``CREATE VIEW n AS <select>;``
     followed by optional ``CREATE INDEX`` lines)."""
-    first = re.split(r";\s*\n\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b", view_sql or "", maxsplit=1, flags=re.IGNORECASE)[0]
-    ident_pat = r'(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|\S+)'
-    m = re.match(rf"\s*CREATE\s+VIEW\s+{ident_pat}\s+AS\s+(.*)$", first, flags=re.IGNORECASE | re.DOTALL)
-    return m.group(1) if m else first
+    src = view_sql or ""
+    sg_d = _sqlglot_dialect(dialect) if dialect is not None else "sqlite"
+    try:
+        toks = sqlglot.Dialect.get_or_raise(sg_d).tokenize(src)
+    except Exception:
+        return src
+    first = src
+    depth = 0
+    n_toks = len(toks)
+    for idx, tok in enumerate(toks):
+        if tok.token_type == SQLGlotTokenType.L_PAREN:
+            depth += 1
+        elif tok.token_type == SQLGlotTokenType.R_PAREN and depth > 0:
+            depth -= 1
+        elif depth == 0 and tok.token_type == SQLGlotTokenType.SEMICOLON:
+            nxt = idx + 1
+            if nxt + 1 < n_toks and toks[nxt].token_type == SQLGlotTokenType.CREATE:
+                if (
+                    toks[nxt + 1].token_type == SQLGlotTokenType.INDEX
+                    or (
+                        nxt + 2 < n_toks
+                        and toks[nxt + 1].token_type == SQLGlotTokenType.UNIQUE
+                        and toks[nxt + 2].token_type == SQLGlotTokenType.INDEX
+                    )
+                ):
+                    first = src[: tok.start]
+                    toks = toks[:idx]
+                    break
+    if (
+        len(toks) >= 4
+        and toks[0].token_type == SQLGlotTokenType.CREATE
+        and toks[1].token_type == SQLGlotTokenType.VIEW
+    ):
+        # Allow optional schema-qualified view name before AS.
+        as_idx = 3
+        if len(toks) >= 6 and toks[3].token_type == SQLGlotTokenType.DOT:
+            as_idx = 5
+        if as_idx < len(toks) and toks[as_idx].token_type == SQLGlotTokenType.ALIAS:
+            return first[toks[as_idx].end + 1 :].lstrip()
+    return first
 
 # How to repopulate a view whose pk-range backfill is incomplete.
 _REPAIR_GUIDANCE = (
@@ -1675,7 +1757,7 @@ class MaterializedViewManager:
                     isinstance(rec, dict)
                     and isinstance(rec.get("codes"), list)
                     and rec.get("definition")
-                    == _definition_digest(_stored_select_sql(row[1]), dialect=self.dialect)
+                    == _definition_digest(_stored_select_sql(row[1], dialect=self.dialect), dialect=self.dialect)
                 ):
                     codes = [str(c) for c in rec["codes"]]
                 else:
@@ -3997,7 +4079,9 @@ class MaterializedViewManager:
         errors: List[BaseException] = []
         with self._cursor() as cur:
             for table in sorted({str(t) for t in tables}, key=str.lower):
-                lit = "'" + quote_sql_identifier(table, self.dialect, allow_qualified=True).replace("'", "''") + "'"
+                lit = sqlglot_exp.Literal.string(
+                    quote_sql_identifier(table, self.dialect, allow_qualified=True)
+                ).sql(dialect="postgres")
                 rows = self._catalog_select(
                     cur,
                     f"WITH RECURSIVE __mv_down(relid) AS ("
@@ -4035,35 +4119,31 @@ class MaterializedViewManager:
                 "materialize from a table that is not a subscription target."
             )
 
-    _PG_IDENT_PAT = r'(?:"(?:""|[^"])+"|[A-Za-z_\x80-\uffff][A-Za-z0-9_$\x80-\uffff]*)'
-    _PG_CREATE_TRIGGER_RE = re.compile(
-        r'^\s*CREATE\s+TRIGGER\s+(' + _PG_IDENT_PAT + r')\s+'
-        r'(AFTER|BEFORE|INSTEAD\s+OF)\s+'
-        r'((?:INSERT|UPDATE|DELETE|TRUNCATE)(?:\s+OR\s+(?:INSERT|UPDATE|DELETE|TRUNCATE))*)\s+'
-        r'ON\s+(' + _PG_IDENT_PAT + r'(?:\.' + _PG_IDENT_PAT + r')?)'
-        r'(?:\s+REFERENCING\s+(.*?))?'
-        r'\s+FOR\s+EACH\s+(ROW|STATEMENT)\s+EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+'
-        r'(' + _PG_IDENT_PAT + r')\s*\(\s*\)',
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    _PG_CREATE_FUNCTION_HEADER_RE = re.compile(
-        r'^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(' + _PG_IDENT_PAT + r')\s*\(([^)]*)\)',
-        flags=re.IGNORECASE,
-    )
-    _PG_DOLLAR_BODY_RE = re.compile(
-        r'\bAS\s+(\$[A-Za-z0-9_]*\$)(.*?)\1',
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    _PG_RETURNS_RE = re.compile(
-        r'\bRETURNS\s+([A-Za-z_][A-Za-z0-9_.\s\[\]]*?)(?=\s+(?:AS\b|LANGUAGE\b|IMMUTABLE\b|STABLE\b|VOLATILE\b|STRICT\b|CALLED\b|RETURNS\b|PARALLEL\b|SECURITY\b|SET\b|COST\b|ROWS\b|LEAKPROOF\b|NOT\b)|$)',
-        flags=re.IGNORECASE,
-    )
     _PG_TRIGGER_EVENT_BITS = {
         "INSERT": 4,
         "DELETE": 8,
         "UPDATE": 16,
         "TRUNCATE": 32,
     }
+    _PG_FN_ATTR_STOP_WORDS = frozenset(
+        {
+            "AS",
+            "LANGUAGE",
+            "IMMUTABLE",
+            "STABLE",
+            "VOLATILE",
+            "STRICT",
+            "CALLED",
+            "RETURNS",
+            "PARALLEL",
+            "SECURITY",
+            "SET",
+            "COST",
+            "ROWS",
+            "LEAKPROOF",
+            "NOT",
+        }
+    )
 
     @staticmethod
     def _pg_unquote_ident(ident: str) -> str:
@@ -4071,6 +4151,10 @@ class MaterializedViewManager:
         if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
             return s[1:-1].replace('""', '"')
         return ascii_fold(s)
+
+    @staticmethod
+    def _pg_tok_ident(tok: Any) -> str:
+        return tok.text if tok.token_type == SQLGlotTokenType.IDENTIFIER else ascii_fold(tok.text)
 
     @classmethod
     def _pg_parse_expected_functions(
@@ -4081,22 +4165,59 @@ class MaterializedViewManager:
         ``CREATE [OR REPLACE] FUNCTION`` DDLs."""
         out: List[Tuple[str, Optional[str], Optional[str], str, bool, bool, bool]] = []
         for stmt in ddls:
-            m_hdr = cls._PG_CREATE_FUNCTION_HEADER_RE.match(stmt)
-            if m_hdr is None:
+            try:
+                toks = _tokenize_sql(stmt, read="postgres")
+            except Exception:
                 continue
-            m_body = cls._PG_DOLLAR_BODY_RE.search(stmt, pos=m_hdr.end())
-            if m_body is None:
+            n_toks = len(toks)
+            idx = 0
+            if idx >= n_toks or toks[idx].token_type != SQLGlotTokenType.CREATE:
                 continue
-            fn_name = cls._pg_unquote_ident(m_hdr.group(1))
-            args_raw = m_hdr.group(2).strip()
+            idx += 1
+            if (
+                idx + 1 < n_toks
+                and toks[idx].token_type == SQLGlotTokenType.OR
+                and toks[idx + 1].text.upper() == "REPLACE"
+            ):
+                idx += 2
+            if idx >= n_toks or toks[idx].token_type != SQLGlotTokenType.FUNCTION:
+                continue
+            idx += 1
+            if idx >= n_toks:
+                continue
+            fn_name = cls._pg_tok_ident(toks[idx])
+            idx += 1
+            if idx >= n_toks or toks[idx].token_type != SQLGlotTokenType.L_PAREN:
+                continue
+            idx += 1
+            arg_start = idx
+            depth = 1
+            while idx < n_toks and depth > 0:
+                if toks[idx].token_type == SQLGlotTokenType.L_PAREN:
+                    depth += 1
+                elif toks[idx].token_type == SQLGlotTokenType.R_PAREN:
+                    depth -= 1
+                idx += 1
+            if depth != 0:
+                continue
+            arg_toks = toks[arg_start : idx - 1]
+            # Locate `AS <dollar-quoted-body>`
+            body_idx: Optional[int] = None
+            for k in range(idx, n_toks - 1):
+                if (
+                    toks[k].token_type == SQLGlotTokenType.ALIAS
+                    and toks[k + 1].token_type == SQLGlotTokenType.HEREDOC_STRING
+                ):
+                    body_idx = k + 1
+                    break
+            if body_idx is None:
+                continue
             arg_type: Optional[str] = None
-            if args_raw:
-                # Strip optional parameter mode (IN/OUT/INOUT/VARIADIC) and
-                # leading parameter name while preserving multi-word types.
-                parts = args_raw.split()
-                if parts and parts[0].upper() in ("IN", "OUT", "INOUT", "VARIADIC"):
-                    parts = parts[1:]
-                if len(parts) >= 2 and parts[0].lower() not in (
+            if arg_toks:
+                at = list(arg_toks)
+                if at and at[0].text.upper() in ("IN", "OUT", "INOUT", "VARIADIC"):
+                    at = at[1:]
+                if len(at) >= 2 and at[0].text.lower() not in (
                     "double",
                     "character",
                     "time",
@@ -4104,21 +4225,56 @@ class MaterializedViewManager:
                     "bit",
                     "unsigned",
                 ):
-                    parts = parts[1:]
-                arg_type = " ".join(parts).lower() if parts else None
-            prosrc = m_body.group(2).replace("\r\n", "\n")
-            outer_sql = stmt[m_hdr.end() : m_body.start()] + " " + stmt[m_body.end() :]
-            m_ret = cls._PG_RETURNS_RE.search(outer_sql)
-            ret_type = re.sub(r"\s+", " ", m_ret.group(1).strip().lower()) if m_ret else None
-            requires_search_path = bool(
-                re.search(r"\bSET\s+search_path\b", outer_sql, flags=re.IGNORECASE)
-            )
-            is_strict = bool(
-                re.search(r"\b(?:STRICT|RETURNS\s+NULL\s+ON\s+NULL\s+INPUT)\b", outer_sql, flags=re.IGNORECASE)
-            )
-            is_immutable = bool(
-                re.search(r"\bIMMUTABLE\b", outer_sql, flags=re.IGNORECASE)
-            )
+                    at = at[1:]
+                if at:
+                    arg_type = _collapse_ws(stmt[at[0].start : at[-1].end + 1]).lower()
+            prosrc = _heredoc_body(stmt, toks[body_idx]).replace("\r\n", "\n")
+            ret_type: Optional[str] = None
+            requires_search_path = False
+            is_strict = False
+            is_immutable = False
+            for seg in (toks[idx : body_idx - 1], toks[body_idx + 1 :]):
+                n_seg = len(seg)
+                for k, ot in enumerate(seg):
+                    up = ot.text.upper()
+                    if ret_type is None and up == "RETURNS" and k + 1 < n_seg:
+                        # Skip `RETURNS NULL ON NULL INPUT`
+                        if (
+                            k + 4 < n_seg
+                            and seg[k + 1].text.upper() == "NULL"
+                            and seg[k + 2].text.upper() == "ON"
+                            and seg[k + 3].text.upper() == "NULL"
+                            and seg[k + 4].text.upper() == "INPUT"
+                        ):
+                            is_strict = True
+                            continue
+                        r_start = k + 1
+                        r_end = r_start
+                        while (
+                            r_end < n_seg
+                            and seg[r_end].token_type != SQLGlotTokenType.SEMICOLON
+                            and seg[r_end].text.upper() not in cls._PG_FN_ATTR_STOP_WORDS
+                        ):
+                            r_end += 1
+                        if r_end > r_start:
+                            ret_type = _collapse_ws(
+                                stmt[seg[r_start].start : seg[r_end - 1].end + 1]
+                            ).lower()
+                    elif up == "SET" and k + 1 < n_seg and seg[k + 1].text.lower() == "search_path":
+                        requires_search_path = True
+                    elif up == "STRICT":
+                        is_strict = True
+                    elif (
+                        up == "RETURNS"
+                        and k + 4 < n_seg
+                        and seg[k + 1].text.upper() == "NULL"
+                        and seg[k + 2].text.upper() == "ON"
+                        and seg[k + 3].text.upper() == "NULL"
+                        and seg[k + 4].text.upper() == "INPUT"
+                    ):
+                        is_strict = True
+                    elif up == "IMMUTABLE":
+                        is_immutable = True
             out.append((fn_name, arg_type, ret_type, prosrc, requires_search_path, is_strict, is_immutable))
         return out
 
@@ -4130,16 +4286,88 @@ class MaterializedViewManager:
         from PostgreSQL ``CREATE TRIGGER`` DDLs."""
         out: List[Tuple[str, str, str, int, str, str]] = []
         for stmt in ddls:
-            m = cls._PG_CREATE_TRIGGER_RE.match(stmt)
-            if m is None:
+            try:
+                toks = _tokenize_sql(stmt, read="postgres")
+            except Exception:
                 continue
-            trg_name = cls._pg_unquote_ident(m.group(1))
-            timing = re.sub(r"\s+", " ", m.group(2).strip().upper())
-            events = [ev.strip().upper() for ev in re.split(r"\s+OR\s+", m.group(3).strip(), flags=re.IGNORECASE)]
-            table_ref = m.group(4).strip()
-            ref_clause = (m.group(5) or "").strip()
-            level = m.group(6).strip().upper()
-            fn_name = cls._pg_unquote_ident(m.group(7))
+            n_toks = len(toks)
+            idx = 0
+            if (
+                n_toks < 10
+                or toks[0].token_type != SQLGlotTokenType.CREATE
+                or toks[1].token_type != SQLGlotTokenType.TRIGGER
+            ):
+                continue
+            trg_name = cls._pg_tok_ident(toks[2])
+            idx = 3
+            timing_up = toks[idx].text.upper()
+            if timing_up in ("AFTER", "BEFORE"):
+                timing = timing_up
+                idx += 1
+            elif timing_up == "INSTEAD" and idx + 1 < n_toks and toks[idx + 1].text.upper() == "OF":
+                timing = "INSTEAD OF"
+                idx += 2
+            else:
+                continue
+            events: List[str] = []
+            while idx < n_toks:
+                ev = toks[idx].text.upper()
+                if ev in cls._PG_TRIGGER_EVENT_BITS:
+                    events.append(ev)
+                    idx += 1
+                    if idx < n_toks and toks[idx].token_type == SQLGlotTokenType.OR:
+                        idx += 1
+                        continue
+                break
+            if not events or idx >= n_toks or toks[idx].token_type != SQLGlotTokenType.ON:
+                continue
+            idx += 1
+            if idx >= n_toks:
+                continue
+            tbl_start = toks[idx].start
+            tbl_end = toks[idx].end
+            idx += 1
+            if idx + 1 < n_toks and toks[idx].token_type == SQLGlotTokenType.DOT:
+                tbl_end = toks[idx + 1].end
+                idx += 2
+            table_ref = stmt[tbl_start : tbl_end + 1].strip()
+            old_tbl = ""
+            new_tbl = ""
+            if idx < n_toks and toks[idx].text.upper() == "REFERENCING":
+                idx += 1
+                while idx < n_toks and not (
+                    toks[idx].token_type == SQLGlotTokenType.FOR
+                    and idx + 1 < n_toks
+                    and toks[idx + 1].text.upper() == "EACH"
+                ):
+                    if (
+                        toks[idx].text.upper() in ("OLD", "NEW")
+                        and idx + 2 < n_toks
+                        and toks[idx + 1].token_type == SQLGlotTokenType.TABLE
+                    ):
+                        is_old = toks[idx].text.upper() == "OLD"
+                        name_idx = idx + 2
+                        if toks[name_idx].token_type == SQLGlotTokenType.ALIAS and name_idx + 1 < n_toks:
+                            name_idx += 1
+                        if is_old:
+                            old_tbl = cls._pg_tok_ident(toks[name_idx])
+                        else:
+                            new_tbl = cls._pg_tok_ident(toks[name_idx])
+                        idx = name_idx + 1
+                    else:
+                        idx += 1
+            if not (
+                idx + 6 < n_toks
+                and toks[idx].token_type == SQLGlotTokenType.FOR
+                and toks[idx + 1].text.upper() == "EACH"
+                and toks[idx + 2].text.upper() in ("ROW", "STATEMENT")
+                and toks[idx + 3].text.upper() == "EXECUTE"
+                and toks[idx + 4].text.upper() in ("FUNCTION", "PROCEDURE")
+                and toks[idx + 6].token_type == SQLGlotTokenType.L_PAREN
+            ):
+                continue
+            level = toks[idx + 2].text.upper()
+            fn_name = cls._pg_tok_ident(toks[idx + 5])
             tgtype = 0
             if level == "ROW":
                 tgtype |= 1
@@ -4149,23 +4377,6 @@ class MaterializedViewManager:
                 tgtype |= 64
             for ev in events:
                 tgtype |= cls._PG_TRIGGER_EVENT_BITS.get(ev, 0)
-            old_tbl = ""
-            new_tbl = ""
-            if ref_clause:
-                m_old = re.search(
-                    r"\bOLD\s+TABLE\s+(?:AS\s+)?(" + cls._PG_IDENT_PAT + r")",
-                    ref_clause,
-                    flags=re.IGNORECASE,
-                )
-                if m_old:
-                    old_tbl = cls._pg_unquote_ident(m_old.group(1))
-                m_new = re.search(
-                    r"\bNEW\s+TABLE\s+(?:AS\s+)?(" + cls._PG_IDENT_PAT + r")",
-                    ref_clause,
-                    flags=re.IGNORECASE,
-                )
-                if m_new:
-                    new_tbl = cls._pg_unquote_ident(m_new.group(1))
             out.append((trg_name, table_ref, fn_name, tgtype, old_tbl, new_tbl))
         return out
 
@@ -4276,18 +4487,83 @@ class MaterializedViewManager:
                 out.setdefault(name, status)
         return out
 
-    # Header of a SQLite trigger up to its body: timing (BEFORE when omitted)
-    # and event.
-    _SQLITE_TRIGGER_EVENT_RE = re.compile(
-        r"\b(?:(BEFORE|AFTER|INSTEAD\s+OF)\s+)?(INSERT|UPDATE|DELETE)\b(?:\s+OF\b.*?)?\s+ON\s",
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    _SQLITE_TRIGGER_WRITE_RE = re.compile(
-        r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+"
-        r'(?:(?:main|"main")\s*\.\s*)?("(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[^\s"`\]\(.;]+)',
-        flags=re.IGNORECASE,
-    )
-    _SQLITE_RAISE_SKIP_RE = re.compile(r"\bRAISE\s*\(\s*(?:FAIL|IGNORE)\b", flags=re.IGNORECASE)
+    @staticmethod
+    def _extract_body_write_targets(body: str, dialect: Dialect, *, sqlite_main_only: bool = False) -> Set[str]:
+        """Extract lower-cased table names written by INSERT/REPLACE/MERGE/UPDATE/DELETE
+        statements in a trigger or procedure body using sqlglot's tokenizer."""
+        try:
+            toks = _tokenize_no_commands(body, dialect)
+        except Exception:
+            return set()
+        targets: Set[str] = set()
+        n_toks = len(toks)
+        idx = 0
+        while idx < n_toks:
+            tok = toks[idx]
+            tt = tok.token_type
+            target_idx: Optional[int] = None
+            if tt == SQLGlotTokenType.INSERT:
+                k = idx + 1
+                if k < n_toks and toks[k].text.upper() == "IGNORE":
+                    k += 1
+                elif k + 1 < n_toks and toks[k].token_type == SQLGlotTokenType.OR:
+                    k += 2
+                if k < n_toks and toks[k].token_type == SQLGlotTokenType.INTO:
+                    target_idx = k + 1
+            elif tt == SQLGlotTokenType.REPLACE:
+                if idx + 1 < n_toks and toks[idx + 1].token_type == SQLGlotTokenType.INTO:
+                    target_idx = idx + 2
+            elif tt == SQLGlotTokenType.MERGE:
+                if idx + 1 < n_toks and toks[idx + 1].token_type == SQLGlotTokenType.INTO:
+                    target_idx = idx + 2
+            elif tt == SQLGlotTokenType.UPDATE:
+                k = idx + 1
+                if (
+                    dialect == Dialect.MYSQL
+                    and k < n_toks
+                    and toks[k].token_type != SQLGlotTokenType.IDENTIFIER
+                    and toks[k].text.upper() == "IGNORE"
+                ):
+                    k += 1
+                elif k + 1 < n_toks and toks[k].token_type == SQLGlotTokenType.OR:
+                    k += 2
+                target_idx = k
+            elif tt == SQLGlotTokenType.DELETE:
+                if idx + 1 < n_toks and toks[idx + 1].token_type == SQLGlotTokenType.FROM:
+                    target_idx = idx + 2
+            if target_idx is not None and target_idx < n_toks:
+                t_tok = toks[target_idx]
+                if (
+                    target_idx + 2 < n_toks
+                    and toks[target_idx + 1].token_type == SQLGlotTokenType.DOT
+                    and (not sqlite_main_only or t_tok.text.lower() == "main")
+                ):
+                    t_tok = toks[target_idx + 2]
+                    idx = target_idx + 3
+                else:
+                    idx = target_idx + 1
+                if _is_word_or_ident_token(t_tok):
+                    targets.add(t_tok.text.lower())
+            else:
+                idx += 1
+        return targets
+
+    @staticmethod
+    def _sqlite_body_has_raise_skip(body: str) -> bool:
+        try:
+            toks = _tokenize_no_commands(body, Dialect.SQLITE)
+        except Exception:
+            return False
+        n_toks = len(toks)
+        for idx, tok in enumerate(toks):
+            if (
+                tok.text.upper() == "RAISE"
+                and idx + 2 < n_toks
+                and toks[idx + 1].token_type == SQLGlotTokenType.L_PAREN
+                and toks[idx + 2].text.upper() in ("FAIL", "IGNORE")
+            ):
+                return True
+        return False
 
     def _sqlite_trigger_order_drift(self, catalog: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
         """``{view: "triggers_out_of_order"}``: a user ``AFTER`` trigger on a
@@ -4318,14 +4594,47 @@ class MaterializedViewManager:
         }
 
         def head_and_body(sql: str) -> Tuple[Optional[Tuple[str, str]], str]:
-            m_begin = re.search(r"\bBEGIN\b", sql, flags=re.IGNORECASE)
-            head = sql[: m_begin.start()] if m_begin else sql
-            body = sql[m_begin.end():] if m_begin else ""
-            m_ev = self._SQLITE_TRIGGER_EVENT_RE.search(head)
-            if not m_ev:
+            try:
+                toks = _tokenize_sql(sql, read="sqlite")
+            except Exception:
+                return None, ""
+            begin_idx: Optional[int] = None
+            for idx, tok in enumerate(toks):
+                if tok.token_type == SQLGlotTokenType.BEGIN or tok.text.upper() == "BEGIN":
+                    begin_idx = idx
+                    break
+            head_toks = toks[:begin_idx] if begin_idx is not None else toks
+            body = sql[toks[begin_idx].end + 1 :] if begin_idx is not None else ""
+            # Find [BEFORE | AFTER | INSTEAD OF] (INSERT | UPDATE | DELETE) ... ON
+            on_idx: Optional[int] = None
+            for idx, tok in enumerate(head_toks):
+                if tok.token_type == SQLGlotTokenType.ON:
+                    on_idx = idx
+                    break
+            if on_idx is None:
                 return None, body
-            timing = re.sub(r"\s+", " ", (m_ev.group(1) or "BEFORE").upper())
-            return (timing, m_ev.group(2).upper()), body
+            for idx in range(on_idx):
+                if head_toks[idx].token_type == SQLGlotTokenType.IDENTIFIER:
+                    continue
+                up = head_toks[idx].text.upper()
+                if up in ("INSERT", "UPDATE", "DELETE"):
+                    timing = "BEFORE"
+                    if (
+                        idx >= 1
+                        and head_toks[idx - 1].token_type != SQLGlotTokenType.IDENTIFIER
+                        and head_toks[idx - 1].text.upper() in ("BEFORE", "AFTER")
+                    ):
+                        timing = head_toks[idx - 1].text.upper()
+                    elif (
+                        idx >= 2
+                        and head_toks[idx - 2].token_type != SQLGlotTokenType.IDENTIFIER
+                        and head_toks[idx - 2].text.upper() == "INSTEAD"
+                        and head_toks[idx - 1].token_type != SQLGlotTokenType.IDENTIFIER
+                        and head_toks[idx - 1].text.upper() == "OF"
+                    ):
+                        timing = "INSTEAD OF"
+                    return (timing, up), body
+            return None, body
 
         maint: Dict[str, Tuple[int, str, str]] = {}  # name -> (rowid, table, event)
         user: List[Tuple[int, str, str, str]] = []  # (rowid, table, event, body)
@@ -4340,9 +4649,9 @@ class MaterializedViewManager:
             if str(t_name).lower() in maint_names:
                 maint[str(t_name).lower()] = (int(rowid), str(tbl).lower(), event)
                 continue
-            writes = {_strip_outer_ident_quotes(m.group(1)).lower() for m in self._SQLITE_TRIGGER_WRITE_RE.finditer(body)}
+            writes = self._extract_body_write_targets(body, Dialect.SQLITE, sqlite_main_only=True)
             effects_on.setdefault(str(tbl).lower(), []).append(
-                (writes, bool(self._SQLITE_RAISE_SKIP_RE.search(body))))
+                (writes, self._sqlite_body_has_raise_skip(body)))
             if timing == "AFTER":
                 user.append((int(rowid), str(tbl).lower(), event, body))
         source_tables = {tbl for _, tbl, _ in maint.values()}
@@ -4351,9 +4660,9 @@ class MaterializedViewManager:
             """The trigger body, or a trigger chain it starts (a write to
             another table or to a view whose INSTEAD OF trigger writes on),
             writes a source table or raises FAIL/IGNORE. Bounded depth."""
-            if self._SQLITE_RAISE_SKIP_RE.search(body):
+            if self._sqlite_body_has_raise_skip(body):
                 return True
-            frontier = {_strip_outer_ident_quotes(m.group(1)).lower() for m in self._SQLITE_TRIGGER_WRITE_RE.finditer(body)}
+            frontier = self._extract_body_write_targets(body, Dialect.SQLITE, sqlite_main_only=True)
             seen: Set[str] = set()
             for _ in range(16):
                 if frontier & source_tables:
@@ -4383,12 +4692,6 @@ class MaterializedViewManager:
                     break
         return out
 
-    _MYSQL_IDENT_PAT = r"(?:`(?:``|[^`])+`|[A-Za-z0-9_$]+)"
-    _MYSQL_AFTER_TRIGGER_RE = re.compile(
-        r"^\s*CREATE\s+TRIGGER\s+(" + _MYSQL_IDENT_PAT + r")\s+AFTER\s+(INSERT|UPDATE|DELETE)\s+ON\s+(" + _MYSQL_IDENT_PAT + r")\s+FOR\s+EACH\s+ROW\b",
-        flags=re.IGNORECASE,
-    )
-
     def _mysql_maintenance_trigger_first(self, cur: Any, stmt: str, own_names: Sequence[str]) -> str:
         """MySQL/MariaDB fire the triggers of one table, event and timing in
         ``ACTION_ORDER`` (creation order unless ``FOLLOWS``/``PRECEDES``).
@@ -4399,10 +4702,25 @@ class MaterializedViewManager:
         unless they ask to precede it, which the drift check reports)."""
         if self.dialect != Dialect.MYSQL:
             return stmt
-        m = self._MYSQL_AFTER_TRIGGER_RE.match(stmt)
-        if not m:
+        try:
+            toks = _tokenize_sql(stmt, read="mysql")
+        except Exception:
             return stmt
-        table = _strip_outer_ident_quotes(m.group(3))
+        if not (
+            len(toks) >= 10
+            and toks[0].token_type == SQLGlotTokenType.CREATE
+            and toks[1].token_type == SQLGlotTokenType.TRIGGER
+            and toks[3].text.upper() == "AFTER"
+            and toks[4].text.upper() in ("INSERT", "UPDATE", "DELETE")
+            and toks[5].token_type == SQLGlotTokenType.ON
+            and toks[7].token_type == SQLGlotTokenType.FOR
+            and toks[8].text.upper() == "EACH"
+            and toks[9].text.upper() == "ROW"
+        ):
+            return stmt
+        table = toks[6].text
+        event = toks[4].text.upper()
+        insert_pos = toks[9].end + 1
         own = {str(n).lower() for n in own_names}
         self._execute_param(
             cur,
@@ -4411,21 +4729,13 @@ class MaterializedViewManager:
                 "AND event_object_table = ", Slot.NEXT, " AND event_manipulation = ", Slot.NEXT, " AND action_timing = 'AFTER' "
                 "ORDER BY action_order"
             ),
-            (table, m.group(2).upper()),
+            (table, event),
         )
         first = next((str(r[0]) for r in cur.fetchall() or [] if str(r[0]).lower() not in own), None)
         if first is None:
             return stmt
         q = "`" + first.replace("`", "``") + "`"
-        return stmt[: m.end()] + f" PRECEDES {q}" + stmt[m.end():]
-
-    # A write to a table in a procedural body (PL/pgSQL, MySQL trigger body).
-    _BODY_WRITE_RE = re.compile(
-        r"\b(?:INSERT(?:\s+(?:IGNORE|OR\s+\w+))?\s+INTO|REPLACE\s+INTO|MERGE\s+INTO|"
-        r"UPDATE(?:\s+(?:IGNORE|OR\s+\w+))?|DELETE\s+FROM)\s+"
-        r'(?:(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\w+)\s*\.\s*)?("(?:""|[^"])+"|`(?:``|[^`])+`|\w+)',
-        flags=re.IGNORECASE,
-    )
+        return stmt[:insert_pos] + f" PRECEDES {q}" + stmt[insert_pos:]
 
     def _join_source_order_drift(self, catalog: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
         """``{view: "triggers_out_of_order"}`` (MySQL/MariaDB): a user trigger
@@ -4467,7 +4777,7 @@ class MaterializedViewManager:
             for n, tname, evs, order, body, after in trigs:
                 if n.lower() in maint_names or not after:
                     continue
-                writes = {_strip_outer_ident_quotes(m.group(1)).lower() for m in self._BODY_WRITE_RE.finditer(body)}
+                writes = self._extract_body_write_targets(body, Dialect.MYSQL)
                 if not (writes & (sources - {tname})):
                     continue
                 if any(m_t == tname and (m_ev & evs) and order < m_order for _, m_t, m_ev, m_order, _, _ in mine):
@@ -5355,18 +5665,28 @@ class MaterializedViewManager:
         return f"{tbl[:avail]}_{h}{suf}"
 
     def _make_replace_view_ddl(self, reader_ddl: str) -> str:
-        if re.search(r"^\s*CREATE\s+OR\s+REPLACE\b", reader_ddl, flags=re.IGNORECASE):
+        try:
+            toks = _tokenize_sql(reader_ddl, read=_sqlglot_dialect(self.dialect))
+        except Exception:
             return reader_ddl
-        pattern = re.compile(
-            r"^\s*CREATE\s+(?:ALGORITHM\s*=\s*[A-Za-z0-9_]+\s+)?VIEW\b",
-            flags=re.IGNORECASE,
+        if not toks or toks[0].token_type != SQLGlotTokenType.CREATE:
+            return reader_ddl
+        if (
+            len(toks) >= 3
+            and toks[1].token_type == SQLGlotTokenType.OR
+            and toks[2].text.upper() == "REPLACE"
+        ):
+            return reader_ddl
+        is_create_view = len(toks) >= 2 and toks[1].token_type == SQLGlotTokenType.VIEW
+        is_mysql_alg_view = (
+            len(toks) >= 5
+            and toks[1].text.upper() == "ALGORITHM"
+            and toks[2].token_type == SQLGlotTokenType.EQ
+            and toks[4].token_type == SQLGlotTokenType.VIEW
         )
-        if pattern.search(reader_ddl):
-            return pattern.sub(
-                lambda m: re.sub(r"(?i)\bCREATE\b", "CREATE OR REPLACE", m.group(0), count=1),
-                reader_ddl,
-                count=1,
-            )
+        if is_create_view or is_mysql_alg_view:
+            pos = toks[0].end + 1
+            return reader_ddl[:pos] + " OR REPLACE" + reader_ddl[pos:]
         return reader_ddl
 
     def _build_shadow_swap_sqls(
@@ -5603,21 +5923,36 @@ class MaterializedViewManager:
                     cur.execute(stmt)
 
     def _bulk_shadow_swap(self, cur: Any, plan: MaterializedViewPlan, entry: Dict[str, Any]) -> None:
+        sg_d = _sqlglot_dialect(self.dialect)
+
+        def _rewrite_create_table_name(ddl: str, old_name: str, new_name: str) -> str:
+            try:
+                toks = _tokenize_sql(ddl, read=sg_d)
+            except Exception:
+                return ddl
+            n_toks = len(toks)
+            old_low = old_name.lower()
+            for idx in range(n_toks):
+                if (
+                    toks[idx].token_type == SQLGlotTokenType.CREATE
+                    and idx + 1 < n_toks
+                    and toks[idx + 1].token_type == SQLGlotTokenType.TABLE
+                ):
+                    k = idx + 2
+                    if (
+                        k + 2 < n_toks
+                        and toks[k].text.upper() == "IF"
+                        and toks[k + 1].token_type == SQLGlotTokenType.NOT
+                        and toks[k + 2].token_type == SQLGlotTokenType.EXISTS
+                    ):
+                        k += 3
+                    if k < n_toks and toks[k].text.lower() == old_low:
+                        return ddl[: toks[idx].start] + f"CREATE TABLE {new_name}" + ddl[toks[k].end + 1 :]
+            return ddl
+
         shadow_tbl = self._shadow_name(plan.backing_table_name)
         cur.execute(f"DROP TABLE IF EXISTS {shadow_tbl};")
-        shadow_ddl = re.sub(
-            rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"{re.escape(plan.backing_table_name)}\"|`{re.escape(plan.backing_table_name)}`|{re.escape(plan.backing_table_name)})\b",
-            f"CREATE TABLE {shadow_tbl}",
-            plan.backing_table_ddl,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-        if shadow_ddl == plan.backing_table_ddl:
-            shadow_ddl = plan.backing_table_ddl.replace(
-                f"CREATE TABLE {plan.backing_table_name}",
-                f"CREATE TABLE {shadow_tbl}",
-                1,
-            )
+        shadow_ddl = _rewrite_create_table_name(plan.backing_table_ddl, plan.backing_table_name, shadow_tbl)
         cur.execute(shadow_ddl)
 
         shadow_aux_map: Dict[str, str] = {}
@@ -5625,48 +5960,69 @@ class MaterializedViewManager:
             s_aux = self._shadow_name(aux_t)
             shadow_aux_map[aux_t] = s_aux
             cur.execute(f"DROP TABLE IF EXISTS {s_aux};")
-            s_aux_ddl = re.sub(
-                rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"{re.escape(aux_t)}\"|`{re.escape(aux_t)}`|{re.escape(aux_t)})\b",
-                f"CREATE TABLE {s_aux}",
-                aux_ddl,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            if s_aux_ddl == aux_ddl:
-                s_aux_ddl = aux_ddl.replace(f"CREATE TABLE {aux_t}", f"CREATE TABLE {s_aux}", 1)
+            s_aux_ddl = _rewrite_create_table_name(aux_ddl, aux_t, s_aux)
             cur.execute(s_aux_ddl)
 
-        def any_quoting(name: str) -> str:
-            n = re.escape(name)
-            return f'(?:"{n}"|`{n}`|{n})'
+        backing_low = plan.backing_table_name.lower()
+        aux_low_map = {k.lower(): v for k, v in shadow_aux_map.items()}
+        all_live_low_map = {backing_low: shadow_tbl, **aux_low_map}
 
         for stmt in plan.get_populate_statements(incremental_backfill=False):
-            s_stmt = stmt
-            for verb in ("INSERT INTO", "MERGE INTO"):
-                verb_re = verb.replace(" ", r"\s+")
-                s_stmt = re.sub(
-                    rf"\b{verb_re}\s+{any_quoting(plan.backing_table_name)}\b",
-                    f"{verb} {shadow_tbl}",
-                    s_stmt,
-                    flags=re.IGNORECASE,
-                )
-            for aux_t, s_aux in shadow_aux_map.items():
-                for verb in ("INSERT INTO", "MERGE INTO", "FROM", "JOIN"):
-                    verb_re = verb.replace(" ", r"\s+")
-                    s_stmt = re.sub(
-                        rf"\b{verb_re}\s+{any_quoting(aux_t)}\b",
-                        f"{verb} {s_aux}",
-                        s_stmt,
-                        flags=re.IGNORECASE,
-                    )
-            # Column references qualified by a live table name (e.g. SQLite's
-            # ON CONFLICT ... SET __mv_row_count = <store>.__mv_row_count + 1)
-            # must name the shadow table being populated, or the statement
-            # fails (or reads the live table).
-            for live_t, shadow_t in [(plan.backing_table_name, shadow_tbl), *shadow_aux_map.items()]:
-                s_stmt = re.sub(
-                    rf"(?<![\w.]){any_quoting(live_t)}\.", f"{shadow_t}.", s_stmt, flags=re.IGNORECASE
-                )
+            try:
+                toks = _tokenize_sql(stmt, read=sg_d)
+            except Exception:
+                cur.execute(stmt)
+                continue
+            spans: List[Tuple[int, int, str]] = []
+            n_toks = len(toks)
+            idx = 0
+            while idx < n_toks:
+                tok = toks[idx]
+                tt = tok.token_type
+                # 1. INSERT INTO / MERGE INTO <backing or aux>
+                if (
+                    tt in (SQLGlotTokenType.INSERT, SQLGlotTokenType.MERGE)
+                    and idx + 2 < n_toks
+                    and toks[idx + 1].token_type == SQLGlotTokenType.INTO
+                    and _is_word_or_ident_token(toks[idx + 2])
+                    and toks[idx + 2].text.lower() in all_live_low_map
+                ):
+                    spans.append((toks[idx + 2].start, toks[idx + 2].end + 1, all_live_low_map[toks[idx + 2].text.lower()]))
+                    idx += 3
+                    continue
+                # 2. FROM / JOIN <aux>
+                if (
+                    tt in (SQLGlotTokenType.FROM, SQLGlotTokenType.JOIN)
+                    and idx + 1 < n_toks
+                    and _is_word_or_ident_token(toks[idx + 1])
+                    and toks[idx + 1].text.lower() in aux_low_map
+                ):
+                    spans.append((toks[idx + 1].start, toks[idx + 1].end + 1, aux_low_map[toks[idx + 1].text.lower()]))
+                    idx += 2
+                    continue
+                # 3. Column references qualified by a live table name (<store>.col)
+                if (
+                    _is_word_or_ident_token(tok)
+                    and tok.text.lower() in all_live_low_map
+                    and idx + 1 < n_toks
+                    and toks[idx + 1].token_type == SQLGlotTokenType.DOT
+                    and (idx == 0 or toks[idx - 1].token_type != SQLGlotTokenType.DOT)
+                ):
+                    spans.append((tok.start, tok.end + 1, all_live_low_map[tok.text.lower()]))
+                    idx += 2
+                    continue
+                idx += 1
+            if spans:
+                parts: List[str] = []
+                cursor = 0
+                for st, en, rep in spans:
+                    parts.append(stmt[cursor:st])
+                    parts.append(rep)
+                    cursor = en
+                parts.append(stmt[cursor:])
+                s_stmt = "".join(parts)
+            else:
+                s_stmt = stmt
             cur.execute(s_stmt)
 
         # The maintenance functions/triggers reference the backing table by
@@ -6312,59 +6668,85 @@ class MaterializedViewManager:
                                     "apply_schema_ddl() creates the index and repairs in one step)."
                                 )
                     else:
-                        trig_patterns = [
-                            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", re.IGNORECASE)
-                            for t in to_create_trigs
-                        ]
+                        sg_d = _sqlglot_dialect(self.dialect)
+                        to_create_trigs_low = {t.lower() for t in to_create_trigs}
+
+                        def _created_fn_name_low(ddl: str) -> Optional[str]:
+                            try:
+                                toks = _tokenize_sql(ddl, read=sg_d)
+                            except Exception:
+                                return None
+                            n_toks = len(toks)
+                            for idx in range(n_toks):
+                                if toks[idx].token_type == SQLGlotTokenType.CREATE:
+                                    k = idx + 1
+                                    if (
+                                        k + 1 < n_toks
+                                        and toks[k].token_type == SQLGlotTokenType.OR
+                                        and toks[k + 1].text.upper() == "REPLACE"
+                                    ):
+                                        k += 2
+                                    if k + 1 < n_toks and toks[k].token_type == SQLGlotTokenType.FUNCTION:
+                                        return toks[k + 1].text.lower()
+                            return None
+
                         needed_fn_names: Set[str] = set()
                         matched_trig_ddls: List[str] = []
                         for stmt in plan.trigger_ddls:
-                            if any(p.search(stmt) for p in trig_patterns):
+                            try:
+                                toks = _tokenize_sql(stmt, read=sg_d)
+                            except Exception:
+                                toks = []
+                            if any(
+                                _is_word_or_ident_token(tok) and tok.text.lower() in to_create_trigs_low
+                                for tok in toks
+                            ):
                                 matched_trig_ddls.append(stmt)
-                                fn_m = re.search(
-                                    r"\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-                                    stmt,
-                                    re.IGNORECASE,
-                                )
-                                if fn_m:
-                                    needed_fn_names.add(fn_m.group(1).lower())
+                                n_toks = len(toks)
+                                for idx in range(n_toks - 3):
+                                    if (
+                                        toks[idx].text.upper() == "EXECUTE"
+                                        and toks[idx + 1].text.upper() in ("FUNCTION", "PROCEDURE")
+                                        and _is_word_or_ident_token(toks[idx + 2])
+                                        and toks[idx + 3].token_type == SQLGlotTokenType.L_PAREN
+                                    ):
+                                        needed_fn_names.add(toks[idx + 2].text.lower())
                         fn_ddls = [
                             stmt
                             for stmt in plan.trigger_ddls
-                            if any(
-                                re.search(
-                                    rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:\"?{re.escape(fn)}\"?)\b",
-                                    stmt,
-                                    re.IGNORECASE,
-                                )
-                                for fn in needed_fn_names
-                            )
+                            if _created_fn_name_low(stmt) in needed_fn_names
                             and stmt not in matched_trig_ddls
                         ]
                         # Also pull in helper functions invoked via PERFORM from matched trigger functions
                         # (e.g., PostgreSQL Stage 3 multi-source reconcile functions).
                         helper_fn_names: Set[str] = set()
                         for stmt in fn_ddls:
-                            for pm in re.finditer(
-                                r"\bPERFORM\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-                                stmt,
-                                re.IGNORECASE,
-                            ):
-                                cand = pm.group(1).lower()
-                                if cand not in needed_fn_names:
-                                    helper_fn_names.add(cand)
+                            try:
+                                fn_toks = _tokenize_sql(stmt, read=sg_d)
+                            except Exception:
+                                fn_toks = []
+                            # PERFORM calls live inside the dollar-quoted PL/pgSQL body;
+                            # tokenize each heredoc body to find `PERFORM <fn>(`.
+                            for ftok in fn_toks:
+                                if ftok.token_type == SQLGlotTokenType.HEREDOC_STRING:
+                                    try:
+                                        body_toks = _tokenize_sql(_heredoc_body(stmt, ftok), read=sg_d)
+                                    except Exception:
+                                        body_toks = []
+                                    for b_idx in range(len(body_toks) - 2):
+                                        if (
+                                            body_toks[b_idx].text.upper() == "PERFORM"
+                                            and _is_word_or_ident_token(body_toks[b_idx + 1])
+                                            and body_toks[b_idx + 2].token_type == SQLGlotTokenType.L_PAREN
+                                        ):
+                                            cand = body_toks[b_idx + 1].text.lower()
+                                            if cand not in needed_fn_names:
+                                                helper_fn_names.add(cand)
                         if helper_fn_names:
                             helper_ddls = [
                                 stmt
                                 for stmt in plan.trigger_ddls
-                                if any(
-                                    re.search(
-                                        rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:\"?{re.escape(fn)}\"?)\b",
-                                        stmt,
-                                        re.IGNORECASE,
-                                    )
-                                    for fn in helper_fn_names
-                                )
+                                if _created_fn_name_low(stmt) in helper_fn_names
                                 and stmt not in matched_trig_ddls
                                 and stmt not in fn_ddls
                             ]

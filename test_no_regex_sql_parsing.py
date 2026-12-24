@@ -420,24 +420,6 @@ ALLOWLIST: dict[tuple[str, str, str], tuple[int, str, str]] = {
     # matview/maintenance/zset.py
     ('matview/maintenance/zset.py', 'Tier1ZSetMixin._projection_row_pk_expr._clean', 're'): (2, SQL, ''),
     ('matview/maintenance/zset.py', 'Tier1ZSetMixin._table_pk_is_nonnull', 're'): (1, SQL, ''),
-    # matview/manager.py
-    ('matview/manager.py', 'MaterializedViewManager', 're'): (9, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 're'): (11, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap', 'str'): (2, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._bulk_shadow_swap.any_quoting', 're'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._join_source_order_drift', 're'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._make_replace_view_ddl', 're'): (5, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._mysql_maintenance_trigger_first', 're'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_functions', 're'): (7, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_functions', 'str'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._pg_parse_expected_triggers', 're'): (5, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._pg_subscription_targets', 'str'): (1, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift', 're'): (2, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.head_and_body', 're'): (3, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager._sqlite_trigger_order_drift.reaches_source', 're'): (2, SQL, ''),
-    ('matview/manager.py', 'MaterializedViewManager.diff_views', 're'): (8, SQL, ''),
-    ('matview/manager.py', '_definition_digest', 're'): (1, SQL, ''),
-    ('matview/manager.py', '_stored_select_sql', 're'): (2, SQL, ''),
     # matview/native_functions.py
     ('matview/native_functions.py', '_all_pg_modelled_function_names', 're'): (1, SQL, ''),
     ('matview/native_functions.py', '_all_pg_modelled_function_names', 'str'): (1, SQL, ''),
@@ -695,7 +677,7 @@ class ScanWorkTest(unittest.TestCase):
 
 
 # Totals at the time the guard landed; lower them as sites are removed, never raise them.
-SQL_CEILING = 235
+SQL_CEILING = 173
 NON_SQL_CEILING = 20
 
 
