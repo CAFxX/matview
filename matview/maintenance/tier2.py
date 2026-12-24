@@ -528,7 +528,7 @@ class Tier2Mixin(MixinHost):
         return out_ast.sql(dialect=sg_d)
 
     def _tier2_probe_sql(
-        self, sql: str, alias_by_idx: Dict[int, str], row_indexes: Sequence[int]
+        self, sql: str, alias_by_idx: Dict[int, str], row_indexes: Sequence[int], condition: bool = False
     ) -> Optional[str]:
         """``sql``, an expression of a group probe (an ON condition or a group key) over the aliases ``alias_by_idx``,
         where ``row_indexes`` are the joins that are the trigger row as a derived table, which has not the affinity of
@@ -537,7 +537,7 @@ class Tier2Mixin(MixinHost):
         if not row_indexes or self.dialect != Dialect.SQLITE:
             return sql
         try:
-            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes))
+            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes), condition)
         except UnsupportedMaterializedViewError:
             return None
 
@@ -586,7 +586,7 @@ class Tier2Mixin(MixinHost):
                     )
                     if remapped_on is None:
                         return None
-                    remapped_on = self._tier2_probe_sql(remapped_on, alias_by_idx, row_indexes)
+                    remapped_on = self._tier2_probe_sql(remapped_on, alias_by_idx, row_indexes, condition=True)
                     if remapped_on is None:
                         return None
                     on_sql = f" ON {remapped_on}"

@@ -617,5 +617,61 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
                 self.assert_view_matches(conn, "mv", view, "after the writes")
 
 
+class TextKeyProbeCostTests(SqliteCostTestCase):
+    """A write to the table of an untyped column ``u.x`` that a view joins to a TEXT column ``t.g`` probes ``t`` by that
+    key. The original compares them without a conversion (two columns, neither numeric), the trigger row converts its
+    value to TEXT, so the probe is the comparison without the conversion: reading ``t.g`` behind a unary plus (an index
+    is not used for it, a scan per write: 30,013 steps at 10,000 rows) or comparing it as it is where the value is not
+    a number (``typeof(NEW.x) NOT IN ('integer', 'real')``: 28 steps), measured by the fifth review."""
+
+    SCHEMA = "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, v INTEGER, c TEXT COLLATE NOCASE); CREATE TABLE u(id INTEGER PRIMARY KEY, x, w INTEGER);"
+    VIEW = "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t JOIN u ON t.g = u.x GROUP BY t.g"
+    KEYS = ("'5'", "5", "5.0", "'abc'", "NULL", "x'35'", "'05'", "-3", "'-3'", "'a3'", "'A3'")
+
+    def test_the_probe_of_an_untyped_key_into_a_text_column_uses_the_index_and_is_exact(self) -> None:
+        rows = 10000
+        conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+        conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 2500), i, f"a{i % 2500}") for i in range(rows)])
+        conn.commit()
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {self.VIEW};")
+        for key in self.KEYS:
+            statement = f"INSERT INTO u VALUES (NULL, {key}, 1)"
+            with self.subTest(statement=statement):
+                self.assertLessEqual(vm_steps(conn, statement), 600, statement)
+                self.assert_view_matches(conn, "mv", self.VIEW, f"after {statement}")
+        self.assertLessEqual(vm_steps(conn, "INSERT INTO u VALUES (NULL, 'A3', 1)"), 600)
+        for statement in ("UPDATE u SET x = '7' WHERE id = 1", "UPDATE u SET x = 7 WHERE id = 2", "DELETE FROM u WHERE id = 3"):
+            with self.subTest(statement=statement):
+                self.assertLessEqual(vm_steps(conn, statement), 600, statement)
+                self.assert_view_matches(conn, "mv", self.VIEW, f"after {statement}")
+
+    CONDITIONS = (
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.x = t.g GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON (t.g = u.x) AND t.v > 3 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t LEFT JOIN u ON t.g = u.x GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g = u.x OR t.v = 2 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON NOT (t.g = u.x) GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g = u.x AND u.w > 0 WHERE t.v < 9 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g IS u.x GROUP BY t.g",
+        "SELECT t.g, SUM(t.g = u.x) AS n FROM t JOIN u ON t.v = u.w GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.c = u.x GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.x = t.c AND u.x = 'A3' COLLATE BINARY GROUP BY t.g",
+    )
+
+    def test_a_comparison_that_does_not_decide_a_condition_keeps_its_three_valued_result(self) -> None:
+        """``NOT (t.g = u.x)`` is NULL for a NULL ``t.g`` and a number for the key: the guard is only for what decides."""
+        for view in self.CONDITIONS:
+            with self.subTest(view=view):
+                conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 5) if i % 7 else None, i % 10, f"A{i % 5}") for i in range(40)])
+                conn.commit()
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+                for key in self.KEYS + ("'3'", "3"):
+                    for statement in (f"INSERT INTO u VALUES (NULL, {key}, {len(key) % 3})", f"UPDATE u SET x = {key} WHERE id = 1", "DELETE FROM u WHERE id = 2"):
+                        conn.execute(statement)
+                        conn.commit()
+                        self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
+
 if __name__ == "__main__":
     unittest.main()

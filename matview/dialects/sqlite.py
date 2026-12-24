@@ -148,23 +148,27 @@ class SQLiteDialectMixin(MixinHost):
             for name, col in schema.columns.items()
         }
 
-    def _sqlite_exact_alias_comparisons(self, expr: str, target_alias: str, rec_prefix: str) -> str:
+    def _sqlite_exact_alias_comparisons(self, expr: str, target_alias: str, rec_prefix: str, condition: bool = False) -> str:
         """``expr`` of a join, in which the columns of the alias ``target_alias`` were replaced by the trigger row
         ``rec_prefix``, with its comparisons rewritten to compare as the original's do: the row has no affinity and
-        the columns of the other tables have their own."""
+        the columns of the other tables have their own. ``condition``: only whether ``expr`` is true is used."""
         tables = {join.alias.lower(): self._sqlite_join_columns(join) for join in self.view.joins}
         tables[rec_prefix.lower()] = tables.get(target_alias.lower(), {})
-        return self._sqlite_exact_qualified_comparisons(expr, tables, {rec_prefix.lower()})
+        return self._sqlite_exact_qualified_comparisons(expr, tables, {rec_prefix.lower()}, condition)
 
-    def _sqlite_exact_probe_comparisons(self, expr: str, alias_by_idx: Dict[int, str], row_indexes: Set[int]) -> str:
+    def _sqlite_exact_probe_comparisons(
+        self, expr: str, alias_by_idx: Dict[int, str], row_indexes: Set[int], condition: bool = False
+    ) -> str:
         """``expr`` (an ON condition of the join graph of a group probe, whose tables are named by ``alias_by_idx``)
         with its comparisons rewritten to compare as the original's do, where the tables of ``row_indexes`` are the
         trigger row as a derived table, which has no TEXT affinity (``u.w = 5`` is false for a TEXT ``w`` holding '5')."""
         tables = {alias.lower(): self._sqlite_join_columns(self.view.joins[idx]) for idx, alias in alias_by_idx.items()}
-        return self._sqlite_exact_qualified_comparisons(expr, tables, {alias_by_idx[idx].lower() for idx in row_indexes})
+        return self._sqlite_exact_qualified_comparisons(
+            expr, tables, {alias_by_idx[idx].lower() for idx in row_indexes}, condition
+        )
 
     def _sqlite_exact_qualified_comparisons(
-        self, expr: str, tables: Dict[str, Dict[str, Tuple[str, str]]], rows: Set[str]
+        self, expr: str, tables: Dict[str, Dict[str, Tuple[str, str]]], rows: Set[str], condition: bool = False
     ) -> str:
         """``expr`` with its comparisons rewritten to compare as the original's do (``sqlite_trigger_affinity``).
         ``tables`` has the columns of every table by the qualifier ``expr`` names it with; the columns of the
@@ -180,7 +184,7 @@ class SQLiteDialectMixin(MixinHost):
                 return None
             return CarriedColumn(found[0], "NONE" if qualifier in rows else found[0], found[1])
 
-        return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table")
+        return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table", condition)
 
     def _sqlite_exact_reader_filter(self, filter_sql: str) -> str:
         """The filter the reader view applies to the store (a HAVING over the store's columns) with its comparisons

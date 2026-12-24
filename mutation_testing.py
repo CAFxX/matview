@@ -5426,7 +5426,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-trigger-row-comparisons-are-not-rewritten-in-a-join',
         source_path='matview/maintenance/join.py',
-        original='            return self._sqlite_exact_alias_comparisons(substituted, target_alias, rec_prefix)\n',
+        original='            return self._sqlite_exact_alias_comparisons(substituted, target_alias, rec_prefix, condition)\n',
         replacement='            return substituted\n',
         target_test='test_sqlite_trigger_affinity.ComparisonTests.test_joins',
     ),
@@ -6133,14 +6133,14 @@ MUTANTS = (
     Mutant(
         name='sqlite-tier2-probe-keeps-the-affinity-of-the-trigger-row',
         source_path='matview/maintenance/tier2.py',
-        original='            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes))\n',
+        original='            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes), condition)\n',
         replacement='            return sql\n',
         target_test='test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping.test_sqlite_join_key_affinity_mix_matches_live_view',
     ),
     Mutant(
         name='sqlite-tier2-probe-recomputes-every-group',
         source_path='matview/maintenance/tier2.py',
-        original='            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes))\n',
+        original='            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes), condition)\n',
         replacement='            return None\n',
         target_test='test_p2_window_partition_scoping.TestTier2OuterJoinGroupScoping.test_sqlite_tier2_join_writes_stay_o1_index_driven',
     ),
@@ -6325,6 +6325,27 @@ MUTANTS = (
         original='return self._in_place_of_core(node, sqlglot_exp.Literal.number(peeled.name))',
         replacement='return sqlglot_exp.Literal.number(peeled.name)',
         target_test='test_sqlite_expression_fidelity.ExplicitCollationTests.test_a_literal_the_rewrite_converts_keeps_its_collate',
+    ),
+    Mutant(
+        name='sqlite-text-key-probe-guard-is-dropped',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='typeof({self._sql(row)}) NOT IN (\'integer\', \'real\')")',
+        replacement='typeof({self._sql(row)}) IS NOT NULL")',
+        target_test='test_sqlite_maintenance_cost.TextKeyProbeCostTests.test_the_probe_of_an_untyped_key_into_a_text_column_uses_the_index_and_is_exact',
+    ),
+    Mutant(
+        name='sqlite-text-key-probe-ignores-the-position-of-the-comparison',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        if not (self.condition and isinstance(node, sqlglot_exp.EQ) and self._is_decisive(node)):',
+        replacement='        if not (self.condition and isinstance(node, sqlglot_exp.EQ)):',
+        target_test='test_sqlite_maintenance_cost.TextKeyProbeCostTests.test_a_comparison_that_does_not_decide_a_condition_keeps_its_three_valued_result',
+    ),
+    Mutant(
+        name='sqlite-text-key-probe-is-not-asked-for-a-join-condition',
+        source_path='matview/maintenance/join.py',
+        original='"NEW", condition=True)',
+        replacement='"NEW")',
+        target_test='test_sqlite_maintenance_cost.TextKeyProbeCostTests.test_the_probe_of_an_untyped_key_into_a_text_column_uses_the_index_and_is_exact',
     ),
 )
 

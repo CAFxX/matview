@@ -103,10 +103,12 @@ def _element(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
     return node
 
 
-def exact_comparisons(expr: str, carried: Carried) -> str:
+def exact_comparisons(expr: str, carried: Carried, condition: bool = False) -> str:
     """``expr`` with every comparison that has a carried column as an operand rewritten to compare as the original
     view's column does. ``carried(column)`` is ``(original affinity, actual affinity)`` of a column that stands for
-    another, None for any other column. Raises ``AffinityUnresolved``."""
+    another, None for any other column. ``condition`` says that only whether ``expr`` is true is used (a join or a
+    WHERE condition), which allows a comparison that decides it (not under NOT) to be written where an index serves it.
+    Raises ``AffinityUnresolved``."""
     try:
         item = parse_expression(expr)
     except sqlglot_errors.ParseError as exc:
@@ -115,7 +117,7 @@ def exact_comparisons(expr: str, carried: Carried) -> str:
         return expr
     require_sqlite_grouping(item)
     wrapper = sqlglot_exp.Paren(this=item)  # the root has a parent, so that it can be replaced like any other node
-    walker = _Rewriter(carried)
+    walker = _Rewriter(carried, condition)
     for node in reversed(list(wrapper.find_all(*_COMPARISONS, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Case))):
         walker.rewrite(node)
     if not walker.changed:
@@ -139,8 +141,9 @@ def _joined(connective: type, operands: List[sqlglot_exp.Expr]) -> sqlglot_exp.E
 
 
 class _Rewriter:
-    def __init__(self, carried: Carried) -> None:
+    def __init__(self, carried: Carried, condition: bool = False) -> None:
         self.carried = carried
+        self.condition = condition
         self.changed = False
 
     # -- affinity of an operand ------------------------------------------------------------------
@@ -438,6 +441,10 @@ class _Rewriter:
         if pair is None and self._affinity_free(left, right):
             return node
         if pair is None:
+            probe = self._text_key_probe(node, left, right)
+            if probe is not None:
+                self.changed = True
+                return probe
             node.set("this", self._bare(left))
             node.set("expression", self._bare(right))
             self.changed = True
@@ -455,6 +462,46 @@ class _Rewriter:
         node.set("this", pair.left)
         node.set("expression", pair.right)
         self.changed = True
+        return node
+
+    def _is_decisive(self, node: sqlglot_exp.Expr) -> bool:
+        """Whether only whether ``node`` is true matters to the expression: it is the whole expression or an operand of
+        AND and OR (``NULL`` and false are alike there), not of NOT, IS, a comparison, a CASE or a function."""
+        parent = node.parent
+        while parent is not None:
+            if not isinstance(parent, (sqlglot_exp.Paren, sqlglot_exp.And, sqlglot_exp.Or)):
+                return False
+            parent = parent.parent
+        return True
+
+    def _text_key_probe(
+        self, node: sqlglot_exp.Expr, left: sqlglot_exp.Expr, right: sqlglot_exp.Expr
+    ) -> Optional[sqlglot_exp.Expr]:
+        """``t.g = NEW.x`` for a TEXT column ``t.g`` and a trigger row's value of a column of no affinity, in a condition:
+        the original compares two columns, neither numeric, without a conversion, the engine converts the row's value
+        to TEXT, so that a number (which the original does not equal to any text) matched its text. The value is not
+        converted for any other class, so ``t.g = NEW.x AND typeof(NEW.x) NOT IN ('integer', 'real')`` is the original's
+        comparison, and an index of ``t.g`` serves it (the same comparison behind a unary plus is a scan per write). A
+        number is no text of a TEXT column, and a comparison that is false or NULL is not true: the conjunction is
+        equal wherever only whether it is true is used (``_is_decisive``). None where the operands are anything else."""
+        if not (self.condition and isinstance(node, sqlglot_exp.EQ) and self._is_decisive(node)):
+            return None
+        for column, row in ((left, right), (right, left)):
+            column, row = self._without_parentheses(column), self._without_parentheses(row)
+            if (
+                isinstance(column, sqlglot_exp.Column)
+                and isinstance(row, sqlglot_exp.Column)
+                and self._affinities(column) == ("TEXT", "TEXT")
+                and self._affinities(row) == ("BLOB", "NONE")
+            ):
+                guard = parse_expression(f"typeof({self._sql(row)}) NOT IN ('integer', 'real')")
+                return sqlglot_exp.Paren(this=sqlglot_exp.And(this=node.copy(), expression=guard))
+        return None
+
+    @staticmethod
+    def _without_parentheses(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+        while isinstance(node, sqlglot_exp.Paren):
+            node = node.this
         return node
 
     @staticmethod

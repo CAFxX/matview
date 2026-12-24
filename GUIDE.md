@@ -1633,7 +1633,9 @@ Requirements and behaviour:
   is left alone, so the index on the column stays usable; one that needs a
   conversion the engine would not make, such as `INTEGER` against `TEXT`, reads the
   column behind a unary plus, which no index serves, and keeps the collation the
-  original compared by), and a stored
+  original compared by; a join of a `TEXT` column to a column without a declared
+  type is the exception, probed as `t.g = NEW.x AND typeof(NEW.x) NOT IN ('integer', 'real')`,
+  which an index of `t.g` serves and which is the original's comparison), and a stored
   aggregate keeps none under `HAVING COUNT(*) > '1'`. The rewrite changes only the
   comparisons: every other part of the expression (a `CAST` to any type name, any
   function) is printed as the user wrote it, and a collation is never named with a
