@@ -5967,6 +5967,34 @@ MUTANTS = (
         replacement="    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect)\n",
         target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_keyword_qualifier_is_read_at_any_depth_beside_a_dot",
     ),
+    Mutant(
+        name='operand-reads-with-the-statement-parser',
+        source_path='matview/dialects/base.py',
+        original='            node = parse_sql_ast(expr, dialect=self.dialect)\n        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):\n            return f"({expr})"',
+        replacement='            node = sqlglot.parse_one(expr, read=_sqlglot_dialect(self.dialect))\n        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):\n            return f"({expr})"',
+        target_test='test_keyword_group_keys.OperandAndUnreadableTextTests.test_operand_parenthesizes_what_the_reader_reads_and_what_it_cannot_read',
+    ),
+    Mutant(
+        name='operand-refusal-propagates',
+        source_path='matview/dialects/base.py',
+        original='            node = parse_sql_ast(expr, dialect=self.dialect)\n        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):',
+        replacement='            node = parse_sql_ast(expr, dialect=self.dialect)\n        except sqlglot.errors.SqlglotError:',
+        target_test='test_keyword_group_keys.OperandAndUnreadableTextTests.test_operand_parenthesizes_what_the_reader_reads_and_what_it_cannot_read',
+    ),
+    Mutant(
+        name='command-reread-without-the-first-word-quoted',
+        source_path='matview/sql_frontend.py',
+        original='                projection = _read_with_the_first_word_quoted(sql, dialect)\n',
+        replacement='                projection = None\n',
+        target_test='test_keyword_group_keys.CommandFirstWordTests.test_a_comparison_with_if_is_an_expression_in_every_dialect',
+    ),
+    Mutant(
+        name='command-reread-keeps-an-alias',
+        source_path='matview/sql_frontend.py',
+        original='    return None if isinstance(projection, sqlglot_exp.Alias) else projection\n',
+        replacement='    return projection\n',
+        target_test='test_keyword_group_keys.CommandFirstWordTests.test_a_comparison_with_if_and_a_trailing_name_is_no_expression',
+    ),
 )
 
 

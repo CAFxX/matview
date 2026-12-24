@@ -647,6 +647,23 @@ def parseable_statement_text(sql: str, dialect: Dialect) -> str:
     return sql
 
 
+def _read_with_the_first_word_quoted(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
+    """`sql` read as one projection with its first word quoted, for a fragment that begins with a word the parser
+    cannot place (``if > 1``, ``if AND k``: ``IF`` is a function name to it, with no argument list here). The
+    statement-level parse of such text is an unparsed Command, so the first word names a column, as it does
+    anywhere in an expression. A result with an alias is no expression (``if foo``)."""
+    try:
+        tokens = _tokenize_column_def(sql, read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if not tokens or not _is_bare_word(sql, tokens[0]):
+        return None
+    first = tokens[0]
+    quoted = sqlglot_exp.to_identifier(first.text, quoted=True).sql(dialect=_sqlglot_dialect(dialect))
+    projection = _read_as_projection(sql[: first.start] + quoted + sql[first.end + 1 :], _sqlglot_dialect(dialect))
+    return None if isinstance(projection, sqlglot_exp.Alias) else projection
+
+
 def parse_sql_ast(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -690,6 +707,8 @@ def parse_sql_ast(
             # Read as a statement, a fragment can begin an unparsed command (``if.k``, ``if + 1``: ``IF`` is
             # a function name to the parser); as the projection it was cut out of, it is an expression.
             projection = _read_as_projection(sql, sg_d)
+            if projection is None:
+                projection = _read_with_the_first_word_quoted(sql, dialect)
             if projection is not None:
                 return projection
         cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)

@@ -7264,8 +7264,8 @@ class DialectBaseMixin(MixinHost):
         top node is an operator of lower precedence (``NOT x IS NULL`` is ``NOT (x IS NULL)``, ``a OR b <=> c`` is
         ``a OR (b <=> c)``), or when sqlglot cannot read it; a column, literal or call is left as written."""
         try:
-            node = sqlglot.parse_one(expr, read=_sqlglot_dialect(self.dialect))
-        except sqlglot.errors.SqlglotError:
+            node = parse_sql_ast(expr, dialect=self.dialect)
+        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
             return f"({expr})"
         return f"({expr})" if isinstance(node, (sqlglot_exp.Binary, sqlglot_exp.Unary, sqlglot_exp.Predicate)) else expr
 

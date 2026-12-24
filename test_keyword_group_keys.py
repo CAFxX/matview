@@ -18,9 +18,10 @@ import itertools
 import sqlite3
 import unittest
 import warnings
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple, cast
 
 from matview import MaterializedViewManager, generate_materialized_view
+from matview.dialects.base import DialectBaseMixin
 from matview.engines import _SQL_RESERVED_KEYWORDS, Dialect, UnsupportedMaterializedViewError
 from matview.reserved_words import BARE_UNSAFE_NAMES
 from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_key
@@ -923,3 +924,48 @@ if __name__ == "__main__":
                 self._drop(mgr, cur, "kw_v")
                 conn.commit()
         conn.close()
+
+
+class OperandAndUnreadableTextTests(unittest.TestCase):
+    def test_operand_parenthesizes_what_the_reader_reads_and_what_it_cannot_read(self) -> None:
+        import types
+
+        host = cast(Any, types.SimpleNamespace(dialect=Dialect.MYSQL))
+        operand = DialectBaseMixin._operand
+        self.assertEqual(operand(host, "replace(a, 'x', 'y') + 1"), "(replace(a, 'x', 'y') + 1)")
+        self.assertEqual(operand(host, "replace(a, 'x', 'y')"), "replace(a, 'x', 'y')")
+        self.assertEqual(operand(host, "NOT replace(a, 'x', 'y')"), "(NOT replace(a, 'x', 'y'))")
+        self.assertEqual(operand(host, "start"), "start")
+        try:
+            wrapped = operand(host, "execute foo bar")
+        except UnsupportedMaterializedViewError as exc:
+            self.fail(f"text sqlglot cannot read is parenthesized, not refused: {exc}")
+        self.assertEqual(wrapped, "(execute foo bar)")
+
+    def test_unreadable_statement_text_is_an_unknown_key(self) -> None:
+        for classify in (lambda sql, resolve: classify_mysql_key(sql, resolve, Dialect.MYSQL),):
+            with self.subTest():
+                try:
+                    key = classify("execute foo bar", lambda c: None)
+                except UnsupportedMaterializedViewError as exc:
+                    self.fail(f"text sqlglot cannot read is an unknown key, not a refusal: {exc}")
+                self.assertEqual(key.kind, KeyKind.UNKNOWN, key)
+
+
+class CommandFirstWordTests(unittest.TestCase):
+    """``if`` is no statement start, yet sqlglot's statement parser keeps ``if > 1`` as an unparsed Command (``IF``
+    is a function name to it, with no argument list): read as the projection it was cut out of, the first word is
+    a column name, as it is anywhere in an expression."""
+
+    _DIALECTS = (Dialect.SQLITE, Dialect.MYSQL, Dialect.POSTGRES)
+
+    def test_a_comparison_with_if_is_an_expression_in_every_dialect(self) -> None:
+        for dialect in self._DIALECTS:
+            for sql, node_type in (("if > 1", sqlglot_exp.GT), ("if = 1", sqlglot_exp.EQ), ("if AND k", sqlglot_exp.And), ("if > 1 AND k", sqlglot_exp.And)):
+                with self.subTest(dialect=dialect.name, sql=sql):
+                    self.assertIsInstance(parse_sql_ast(sql, dialect), node_type)
+
+    def test_a_comparison_with_if_and_a_trailing_name_is_no_expression(self) -> None:
+        for dialect in self._DIALECTS:
+            with self.subTest(dialect=dialect.name), self.assertRaises(UnsupportedMaterializedViewError):
+                parse_sql_ast("if > 1 foo", dialect)
