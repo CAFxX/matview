@@ -18,6 +18,8 @@ affinity) on each column. Every value is compared exactly; a float by its bits.
 from __future__ import annotations
 
 import itertools
+import multiprocessing
+import os
 import sqlite3
 import struct
 import unittest
@@ -25,6 +27,8 @@ from unittest import mock
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import sqlglot
+from sqlglot import TokenType
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from matview import Dialect, MaterializedViewManager, generate_materialized_view
@@ -1544,6 +1548,177 @@ class ResultStorageTests(unittest.TestCase):
                 self.assertEqual(self.storage("SELECT gt FROM t UNION ALL SELECT 'a'", "TEXT", reports_blob), Stored.DECLARED)
         # (from 3.44 the pairs of arms that agree are known: before it only arms of the same affinity are kept)
         self.assertEqual(self.storage("SELECT gn FROM t UNION ALL SELECT gi FROM t", "NUMERIC", True), Stored.DECLARED)
+
+
+# Columns named like a keyword. The stored column of a view is declared by reading the name of its definition line, so
+# a name that sqlglot's SQLite tokenizer does not read as a plain name (``comment`` is a COMMENT token, ``format`` a
+# FORMAT token, ``first`` a FIRST token) must be read the same: the materialized view is registered, with the
+# affinity, the collation and the rows of the live view, exactly as for a column named ``name``.
+KEYWORD_SHAPES = {
+    "plain": "SELECT id, {w} FROM ta",
+    "group": "SELECT {w}, COUNT(*) AS n FROM ta GROUP BY {w}",
+    "union": "SELECT {w} FROM ta UNION ALL SELECT {w} FROM ta",
+    "alias": "SELECT id, src AS {w} FROM ta",
+    "qualified": "SELECT ta.{w}, COUNT(*) AS n FROM ta GROUP BY ta.{w}",
+}
+KEYWORD_AFFINITIES = ("INTEGER", "REAL", "TEXT", "TEXT COLLATE NOCASE", "BLOB", "")
+KEYWORD_DML = (
+    "INSERT INTO ta VALUES (3, 'a', 5, 3)",
+    "INSERT INTO ta VALUES (4, 5.0, '5', 4)",
+    "UPDATE ta SET {w} = 'b', src = '5' WHERE id = 2",
+    "DELETE FROM ta WHERE id = 1",
+    "INSERT INTO ta VALUES (5, NULL, NULL, 5)",
+    "UPDATE ta SET v = v + 1",
+)
+# Words that matview does not support as a column name whatever their token type (TODO.md, "B12b round 8b"): sqlglot
+# reads ``current_user`` as a function, so the store names the column ``col_1`` and the maintenance triggers cannot
+# read it. Nothing to do with how a definition line is read; ``test_an_excluded_word_is_still_unsupported`` fails
+# when one is fixed, to take it off this list.
+UNSUPPORTED_KEYWORD_COLUMNS = frozenset({"current_user"})
+# The refusal that the bug raised for a column the store declared under its tokenizer-dependent name.
+STORED_ELSEWHERE_REFUSAL = "under another affinity or collation"
+KeywordJob = Tuple[str, str, str, Tuple[str, ...]]  # word, spelling in a view, affinity of its column, shapes
+
+
+def keyword_words() -> List[Tuple[str, str]]:
+    """``(word, spelling)`` of every word that sqlglot's SQLite tokenizer reads as something other than a name and
+    that this SQLite takes as a column name (a view over it names its output column the word and reads its value):
+    written as it is when SQLite accepts it so in every shape of ``KEYWORD_SHAPES``, else quoted. Nothing is
+    written: the tokenizer's keywords and the engine's acceptance are measured."""
+    keywords = sqlglot.Dialect.get_or_raise("sqlite").tokenizer_class.KEYWORDS
+    words = sorted({w.lower() for w, kind in keywords.items() if w.isidentifier() and kind not in (TokenType.IDENTIFIER, TokenType.VAR)})
+    found = []
+    for word in words:
+        for spelling in (word, _q(word)):
+            conn = sqlite3.connect(":memory:")
+            try:
+                conn.execute(f"CREATE TABLE ta (id INTEGER PRIMARY KEY, {spelling} TEXT, src TEXT, v INTEGER)")
+                conn.execute("INSERT INTO ta VALUES (1, 'x', 'y', 1)")
+                reads = []
+                for shape, select in KEYWORD_SHAPES.items():
+                    conn.execute(f"CREATE TEMP VIEW probe_{shape} AS {select.format(w=spelling)}")
+                    cursor = conn.execute(f"SELECT * FROM probe_{shape}")
+                    reads.append((cursor.description, cursor.fetchall()))
+            except sqlite3.Error:
+                continue
+            finally:
+                conn.close()
+            # the column is read as the column: its value, and the view names its output column as the word
+            if [d[0] for d in reads[0][0]] == ["id", word] and reads[0][1] == [(1, "x")] and reads[2][1] == [("x",), ("x",)]:
+                found.append((word, spelling))
+                break
+    return found
+
+
+def keyword_jobs(words: Sequence[Tuple[str, str]]) -> List[KeywordJob]:
+    """Every word in every shape; the affinity of the column rotates with the word and the shape, so that each of
+    the shape x affinity pairs is met by many words."""
+    jobs = []
+    for i, (word, spelling) in enumerate(words):
+        by_affinity: Dict[str, List[str]] = {}
+        for j, shape in enumerate(KEYWORD_SHAPES):
+            by_affinity.setdefault(KEYWORD_AFFINITIES[(i + j) % len(KEYWORD_AFFINITIES)], []).append(shape)
+        jobs.extend((word, spelling, affinity, tuple(shapes)) for affinity, shapes in by_affinity.items())
+    return jobs
+
+
+def keyword_problems(job: KeywordJob) -> Tuple[int, List[str], List[str]]:
+    """``(views registered, problems, words whose own write failed)`` of the views of ``job``'s shapes over ``ta (id,
+    <word> <affinity>, src <affinity>, v)``: a refusal for the stored affinity or collation, and every difference
+    from the live view (the rows with their storage classes, their affinities and equality predicates on each
+    column) after population and after each statement of ``KEYWORD_DML``. A view that fails to register for another
+    reason is not counted; a write that fails on the base table (a trigger that cannot read the column) ends the job."""
+    word, spelling, affinity, shapes = job
+    conn = sqlite3.connect(":memory:")
+    problems: List[str] = []
+    unwritable: List[str] = []
+    registered = 0
+    try:
+        conn.execute(f"CREATE TABLE ta (id INTEGER PRIMARY KEY, {spelling} {affinity}, src {affinity}, v INTEGER)")
+        conn.executemany("INSERT INTO ta VALUES (?, ?, ?, ?)", [(1, "5", 5, 1), (2, 5, "b", 2)])
+        conn.commit()
+        manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+        views = []
+        for shape in shapes:
+            select = KEYWORD_SHAPES[shape].format(w=spelling)
+            label = f"{select} [{affinity or 'no type'}]"
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    manager.register_view(view_sql=f"CREATE VIEW mv_{shape} AS {select}")
+            except Exception as exc:  # noqa: BLE001 - every kind of failure is classified below
+                if STORED_ELSEWHERE_REFUSAL in str(exc):
+                    problems.append(f"{label}: refused: {exc}")
+                continue
+            conn.execute(f"CREATE TEMP VIEW lv_{shape} AS {select}")
+            views.append((shape, label))
+            registered += 1
+        cur = conn.cursor()
+        for stage in ("population", *KEYWORD_DML):
+            if stage != "population":
+                try:
+                    conn.execute(stage.format(w=_q(word)))  # an assignment names its column quoted
+                    conn.commit()
+                except sqlite3.OperationalError:
+                    conn.rollback()
+                    unwritable.append(word)
+                    break
+            for shape, label in views:
+                problems.extend(f"{label}: after {stage}: {found}" for found in _live_differences(cur, f"mv_{shape}", f"lv_{shape}"))
+    finally:
+        conn.close()
+    return registered, problems, unwritable
+
+
+def _live_differences(cur: sqlite3.Cursor, mv: str, live: str) -> List[str]:
+    """What a read of ``mv`` shows that the same read of ``live`` does not (every column, ``= <constant>`` of each
+    storage class, and the affinity SQLite derives for each)."""
+    found = []
+    names = [d[0] for d in cur.execute(f"SELECT * FROM {_q(live)}").description]
+    if [d[0] for d in cur.execute(f"SELECT * FROM {_q(mv)}").description] != names:
+        return [f"columns {names} expected"]
+    reads: List[Tuple[str, Sequence[Any]]] = [("SELECT * FROM {R}", ())]
+    reads += [(f"SELECT * FROM {{R}} WHERE {_q(name)} = ?", (constant,)) for name in names for constant in (5, "5", "a", 5.0)]
+    for sql, params in reads:
+        if _rows(cur, sql.format(R=_q(mv)), params) != _rows(cur, sql.format(R=_q(live)), params):
+            found.append(f"{sql} {params}")
+    if not BEFORE_3_44 and column_affinities(cur, mv) != column_affinities(cur, live):
+        found.append(f"affinities {column_affinities(cur, mv)} instead of {column_affinities(cur, live)}")
+    return found
+
+
+@unittest.skipIf(BEFORE_3_44, "before 3.44 SQLite reports no declared type for a BLOB column: the store cannot tell")
+class KeywordColumnNamesTest(unittest.TestCase):
+    def test_the_words_are_measured_not_written(self) -> None:
+        words = keyword_words()
+        names = {w for w, _ in words}
+        # the words the reports named, and a word that stays quoted in SQLite (a reserved one)
+        self.assertTrue({"comment", "format", "first", "next"} <= names, sorted(names)[:20])
+        self.assertGreater(len(words), 100)
+
+    def test_an_excluded_word_is_still_unsupported(self) -> None:
+        for word, spelling in keyword_words():
+            if word in UNSUPPORTED_KEYWORD_COLUMNS:
+                _, problems, unwritable = keyword_problems((word, spelling, "INTEGER", ("plain",)))
+                self.assertTrue(problems or unwritable, f"{word} works now: take it off UNSUPPORTED_KEYWORD_COLUMNS")
+
+    def test_a_column_named_like_a_keyword_registers_and_equals_the_live_view(self) -> None:
+        """Every word x every shape, the affinity rotating (INTEGER, REAL, TEXT, TEXT COLLATE NOCASE, BLOB, untyped):
+        no registration is refused for the stored affinity and every registered view equals the live view after the
+        population and each of ``KEYWORD_DML``."""
+        jobs = keyword_jobs([w for w in keyword_words() if w[0] not in UNSUPPORTED_KEYWORD_COLUMNS])
+        if "fork" in multiprocessing.get_all_start_methods():
+            with multiprocessing.get_context("fork").Pool(min(4, os.cpu_count() or 1)) as pool:
+                results = pool.map(keyword_problems, jobs, chunksize=16)
+        else:
+            results = [keyword_problems(job) for job in jobs]
+        problems = [p for _, found, _ in results for p in found]
+        self.assertEqual(problems[:5], [], f"{len(problems)} problems")
+        self.assertEqual(sorted({w for _, _, words in results for w in words}), [], "a write to a base table failed")
+        # not vacuous: most of the views register (the others are parsed by sqlglot as something else, not refused here)
+        registered = sum(count for count, _, _ in results)
+        total = sum(len(shapes) for _, _, _, shapes in jobs)
+        self.assertGreater(registered, total * 0.7, f"{registered} of {total} registered")
 
 
 if __name__ == "__main__":

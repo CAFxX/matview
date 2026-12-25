@@ -5298,6 +5298,13 @@ MUTANTS = (
         target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_custom_collation_is_declared_on_the_stored_column',
     ),
     Mutant(
+        name='sqlite-result-column-name-read-from-the-first-token',
+        source_path='matview/dialects/sqlite.py',
+        original='if tokens and not _starts_table_constraint(tokens[0]) else None',
+        replacement='if tokens and tokens[0].token_type in (SQLGlotTokenType.IDENTIFIER, SQLGlotTokenType.VAR) else None',
+        target_test='test_sqlite_result_affinity.KeywordColumnNamesTest.test_a_column_named_like_a_keyword_registers_and_equals_the_live_view',
+    ),
+    Mutant(
         name='sqlite-reader-keeps-the-affinity-of-expressions',
         source_path='matview/dialects/sqlite.py',
         original='        if how == Stored.STRIPPED:\n',

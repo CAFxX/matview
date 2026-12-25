@@ -203,6 +203,26 @@ def _command_free_tokenize(sql: str, sg_read: str) -> List[Any]:
     return tokenizer_cls(dialect=sg_read).tokenize(sql)
 
 
+# A table constraint of a CREATE TABLE starts with one of these keywords; any other first token of a column
+# definition is the column's name, whatever sqlglot's tokenizer calls the word (``comment``, ``format`` and
+# ``first`` are keyword tokens, not identifiers, yet SQLite accepts them as bare column names).
+_TABLE_CONSTRAINT_TOKENS = frozenset({
+    SQLGlotTokenType.PRIMARY_KEY,
+    SQLGlotTokenType.CONSTRAINT,
+    SQLGlotTokenType.UNIQUE,
+    SQLGlotTokenType.FOREIGN_KEY,
+})
+_TABLE_CONSTRAINT_WORDS = frozenset({"PRIMARY", "CONSTRAINT", "UNIQUE", "CHECK", "FOREIGN"})
+
+
+def _starts_table_constraint(first_token: Any) -> bool:
+    """Whether the first token of a CREATE TABLE element starts a table constraint (``PRIMARY KEY (...)``) rather
+    than a column definition. A quoted identifier is always a name."""
+    return first_token.token_type in _TABLE_CONSTRAINT_TOKENS or (
+        first_token.token_type != SQLGlotTokenType.IDENTIFIER and first_token.text.upper() in _TABLE_CONSTRAINT_WORDS
+    )
+
+
 def _tokenize_sql(
     sql: str,
     read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite",

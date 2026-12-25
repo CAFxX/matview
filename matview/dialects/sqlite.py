@@ -27,6 +27,7 @@ from ..sql_frontend import (
     _fresh_internal_prefix,
     _sqlite_column_affinity,
     _sqlite_type_affinity,
+    _starts_table_constraint,
     _tokenize_sql,
     parse_sql_ast,
 )
@@ -56,8 +57,6 @@ def _scratch_table_ddl(table: Any) -> str:
 _AFFINITY_DECLARED_TYPE = {"INTEGER": "INT", "TEXT": "TEXT", "REAL": "REAL", "NUMERIC": "NUMERIC", "BLOB": "BLOB"}
 # The STRICT type of a stored column whose affinity is the key (see _sqlite_sources_are_strict).
 _STRICT_RESULT_TYPES = {"INTEGER": "INTEGER", "TEXT": "TEXT", "REAL": "REAL"}
-# The first word of a column definition is its name; a table constraint starts with a keyword.
-_NAME_TOKENS = frozenset({SQLGlotTokenType.IDENTIFIER, SQLGlotTokenType.VAR})
 # Tokens that end the declared type in a column definition.
 _TYPE_ENDING_TOKENS = frozenset({
     SQLGlotTokenType.NOT, SQLGlotTokenType.NULL, SQLGlotTokenType.DEFAULT, SQLGlotTokenType.PRIMARY_KEY,
@@ -242,7 +241,8 @@ class SQLiteDialectMixin(MixinHost):
         out: List[str] = []
         for line in col_defs_sql:
             tokens = _tokenize_sql(line, read="sqlite", commands=False)
-            name = tokens[0].text.lower() if tokens and tokens[0].token_type in _NAME_TOKENS else None
+            # the first token of a column definition is its name, of any token type (``comment`` is a keyword token)
+            name = tokens[0].text.lower() if tokens and not _starts_table_constraint(tokens[0]) else None
             if name not in wanted:
                 out.append(line)
                 continue

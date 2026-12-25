@@ -45,6 +45,7 @@ from ..sql_frontend import (
     _split_top_level,
     _sqlite_column_affinity,
     _sqlite_type_affinity,
+    _starts_table_constraint,
     _strip_outer_ident_quotes,
     _tokenize_sql,
     _unquote_ident,
@@ -367,15 +368,6 @@ class DialectBaseMixin(MixinHost):
         "__mv_global_id", "__mv_branch_id", "__ref_cnt",
     })
     _SQLITE_STRICT_COUNTER_PREFIXES = ("__mv_cnt_", "__mv_acnt_", "__mv_tcnt_")
-    _SQLITE_TABLE_CONSTRAINT_TOKENS = frozenset({
-        SQLGlotTokenType.PRIMARY_KEY,
-        SQLGlotTokenType.CONSTRAINT,
-        SQLGlotTokenType.UNIQUE,
-        SQLGlotTokenType.FOREIGN_KEY,
-    })
-    _SQLITE_TABLE_CONSTRAINT_WORDS = frozenset({
-        "PRIMARY", "CONSTRAINT", "UNIQUE", "CHECK", "FOREIGN",
-    })
 
     @classmethod
     def _is_sqlite_strict_counter_col(cls, name: str) -> bool:
@@ -394,10 +386,7 @@ class DialectBaseMixin(MixinHost):
         if len(toks) < 2:
             return None
         first = toks[0]
-        if first.token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
-            first.token_type != SQLGlotTokenType.IDENTIFIER
-            and first.text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
-        ):
+        if _starts_table_constraint(first):
             return None
         type_tok = toks[1]
         type_words = type_tok.text.split()
@@ -494,10 +483,7 @@ class DialectBaseMixin(MixinHost):
             toks = _tokenize_sql(line_s, read="sqlite")
             if not toks:
                 continue
-            if toks[0].token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
-                toks[0].token_type != SQLGlotTokenType.IDENTIFIER
-                and toks[0].text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
-            ):
+            if _starts_table_constraint(toks[0]):
                 continue
             if any(
                 t.token_type == SQLGlotTokenType.AUTO_INCREMENT
@@ -589,13 +575,7 @@ class DialectBaseMixin(MixinHost):
             parsed = self._sqlite_parse_col_def_line(line_s)
             if parsed is None:
                 toks = _tokenize_sql(line_s, read="sqlite")
-                is_table_constraint = bool(toks) and (
-                    toks[0].token_type in self._SQLITE_TABLE_CONSTRAINT_TOKENS
-                    or (
-                        toks[0].token_type != SQLGlotTokenType.IDENTIFIER
-                        and toks[0].text.upper() in self._SQLITE_TABLE_CONSTRAINT_WORDS
-                    )
-                )
+                is_table_constraint = bool(toks) and _starts_table_constraint(toks[0])
                 if not is_table_constraint:
                     # Fail closed: a column line whose type is not understood is never declared STRICT.
                     reasons.append(line_s)
@@ -700,11 +680,7 @@ class DialectBaseMixin(MixinHost):
                 toks = _tokenize_sql(line, read="mysql")
                 if (
                     len(toks) >= 2
-                    and toks[0].token_type not in self._SQLITE_TABLE_CONSTRAINT_TOKENS
-                    and (
-                        toks[0].token_type == SQLGlotTokenType.IDENTIFIER
-                        or toks[0].text.upper() not in self._SQLITE_TABLE_CONSTRAINT_WORDS
-                    )
+                    and not _starts_table_constraint(toks[0])
                     and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
                     and toks[1].text.upper() == "TIMESTAMP"
                 ):

@@ -553,6 +553,26 @@ Generated against hand-written triggers (focus 9) on `master` 1fc6458: showcase 
   - Exactness constraint: on SQLite and MySQL/MariaDB the representative refresh that follows must still run when the group survives.
   - Test: per-shape write-count assertions (row changes, `pg_stat_xact_user_tables`, `Handler_*`) for emptying a group, together with the existing differentials.
 
+## B12b round 8b findings (2026-12-25)
+
+Found by `KeywordColumnNamesTest` (`test_sqlite_result_affinity.py`) while fixing the over-refusal of a column named like a sqlglot keyword. Both predate that fix.
+
+### P2
+
+- [ ] **B12b-8b-01 SQLite 3.46.1 (master and `fix/b12b`): a column named `current_user` registers and breaks writes to its table; the stored column is named `col_1` instead.**
+  - Repro: `CREATE TABLE ta (id INTEGER PRIMARY KEY, current_user INTEGER, src INTEGER, v INTEGER)`, register `SELECT id, current_user FROM ta`, then `INSERT INTO ta VALUES (3, 5, 5, 3)`.
+  - Observed: registration succeeds, the view's columns are `id, col_1` (the live view's are `id, current_user`) and the INSERT fails with `no such column: current_user`.
+  - Expected: the view's columns are the live view's, and a write to `ta` succeeds; or the registration is refused naming the column.
+  - Cause to confirm: sqlglot parses the bare word as the function `CURRENT_USER`, an expression with no name, so the planner treats the column as one.
+  - Test: `UNSUPPORTED_KEYWORD_COLUMNS` in `test_sqlite_result_affinity.py` fails when it is fixed.
+
+### P3
+
+- [ ] **B12b-8b-02 SQLite (`fix/b12b` only): a view over a column named `tablesample` (aliased or qualified) fails with an `IndexError` from `sqlite_expression.parse_expression`; master raises sqlglot's `ParseError`.**
+  - Repro: `CREATE TABLE ta (id INTEGER PRIMARY KEY, tablesample INTEGER, src INTEGER, v INTEGER)`, register `SELECT id, src AS tablesample FROM ta`.
+  - Expected: a registration or an explicit refusal, never an internal error (`SELECT tablesample` does not parse as an expression in sqlglot, so `.expressions[0]` is empty).
+  - Test: the same view in `KeywordColumnNamesTest` once the word is handled.
+
 ## Merge train 4 residuals (2026-12-18)
 
 Found by the independent reviews of `fix/b2` (PostgreSQL identifier case, primary-key grouping), `fix/b3` (MySQL/MariaDB HAVING on a collation-merged key, registration raw errors), `fix/b10` (SQLite over-refusals and plain-view inlining) and by the CI-cost round (`ci/cost-r2`). Repros as reported by the reviewers (not re-run by the assembler); each is pre-existing on `master` unless it says otherwise. Not natively exercised by this train: MySQL/MariaDB for the `fix/b2` changes, the PostgreSQL fuzz suite 12, and the `union_all_agg.py` / `tier2.py` helper sites (covered only by the reviewer's 25-shape probe: 21 exact on PG 18).
