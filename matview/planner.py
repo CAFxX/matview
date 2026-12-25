@@ -26,6 +26,7 @@ from .diagnostics import (
     MYSQL_GENERATED_INDEX_KEY_TYPE_PLAN_DEPENDENT,
     NOTE_LEAD,
     SQLITE_APPLICATION_FUNCTION,
+    SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT,
     SQLITE_STRICT_RECOMMENDED,
     Diagnostic,
     DiagnosticSeverity,
@@ -103,6 +104,7 @@ from .sql_frontend import (
     parse_sql_ast,
     quote_sql_identifier,
 )
+from .sqlite_dialect import fold_written_types
 
 
 
@@ -2527,6 +2529,7 @@ class PlannerMixin(MixinHost):
             native_aggregates=v.native_aggregates,
             native_scalar_types=v.native_scalar_types,
             native_result_types=v.native_result_types,
+            sqlite_result_columns=v.sqlite_result_columns,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
             sqlite_builtin_functions=v.sqlite_builtin_functions,
@@ -2873,6 +2876,7 @@ class PlannerMixin(MixinHost):
             native_aggregates=v.native_aggregates,
             native_scalar_types=v.native_scalar_types,
             native_result_types=v.native_result_types,
+            sqlite_result_columns=v.sqlite_result_columns,
             unclassified_functions=v.unclassified_functions,
             functions_classified=v.functions_classified,
             sqlite_builtin_functions=v.sqlite_builtin_functions,
@@ -3131,6 +3135,7 @@ class PlannerMixin(MixinHost):
 
         def key_of(node: sqlglot_exp.Expr) -> str:
             node = node.copy()
+            fold_written_types(node)
             for col in [node, *node.find_all(sqlglot_exp.Column)]:
                 if isinstance(col, sqlglot_exp.Column):
                     if single_source:
@@ -4502,6 +4507,15 @@ class PlannerMixin(MixinHost):
                             _add_candidate(part_e.sql())
         return candidates
 
+    def _index_key(self, column: str, quoted: str) -> str:
+        """The key part of an index on the stored column ``column`` (``quoted`` is its quoted name). On SQLite a column
+        the reader reads other than as stored (``_sqlite_read_as``) is indexed as that expression: a filter or an
+        ordering on the reader view is one on ``+c`` or ``CAST(c AS REAL)``, which the index of the bare column cannot
+        serve and an index on the expression serves for ``=``, ranges, ``ORDER BY`` and ``MIN``/``MAX`` (measured,
+        SQLite 3.46 and 3.54)."""
+        read_as = self._sqlite_read_as(column, quoted) if self.dialect == Dialect.SQLITE else None
+        return quoted if read_as is None else f"({read_as})"
+
     def _build_all_index_ddls(
         self,
         mv_table: str,
@@ -4528,7 +4542,8 @@ class PlannerMixin(MixinHost):
                     self._extract_index_col_base_ident(idx_spec.columns[0]).lower()
                 )
 
-        q_auto_group_cols = [self._q(c) for c in auto_group_cols]
+        index_key = self._index_key
+        q_auto_group_cols = [index_key(c, self._q(c)) for c in auto_group_cols]
         if q_auto_group_cols and not has_pk_on_group_cols:
             idx_name = self._bounded_ident(f"{p}idx_", log_vname, "__grp")
             use_nnd = bool(unique_group_nulls_not_distinct and self.engine_version.supports_pg_nulls_not_distinct)
@@ -4560,7 +4575,7 @@ class PlannerMixin(MixinHost):
                         build_create_index_sql(
                             sub_idx_name,
                             mv_table,
-                            [self._q(g_col)],
+                            [index_key(g_col, self._q(g_col))],
                             dialect=self.dialect,
                             allow_qualified=False,
                         )
@@ -4582,7 +4597,7 @@ class PlannerMixin(MixinHost):
                     build_create_index_sql(
                         extra_idx_name,
                         mv_table,
-                        [self._q(extra_col)],
+                        [index_key(extra_col, self._q(extra_col))],
                         dialect=self.dialect,
                         allow_qualified=False,
                     )
@@ -4674,7 +4689,7 @@ class PlannerMixin(MixinHost):
                         elif desc_val is False:
                             dir_s = " ASC"
                         nulls_s = explicit_nulls
-                    q_col = quote_sql_identifier(simple_col, self.dialect, allow_qualified=False)
+                    q_col = index_key(simple_col, quote_sql_identifier(simple_col, self.dialect, allow_qualified=False))
                     c_mod = f"{q_col}{collate_s}{dir_s}{nulls_s}"
                 elif self.dialect == Dialect.MYSQL:
                     ord_node = parsed_col if isinstance(parsed_col, sqlglot_exp.Ordered) else None
@@ -5379,6 +5394,41 @@ class PlannerMixin(MixinHost):
             ),
         )
 
+    def _sqlite_compound_affinity_notes(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
+        """The note for a compound ``SELECT`` column whose arms compare by different affinities (columns of different
+        affinities, or a column next to a literal or an expression). SQLite answers a filter on it by the plan: pushed into
+        the arms it compares by the affinity of each arm (a literal or an expression has none), not pushed it compares by
+        the one of the column (none, or the first arm's). The view's own result is one of the two, and the materialized
+        view stores the column under the affinity of the column, which is the second: any result the live view's plan
+        admits is what the materialized view returns (the plan-admissible guarantee)."""
+        if self.dialect != Dialect.SQLITE:
+            return ()
+        columns = self._sqlite_disagreeing_columns()
+        if not columns:
+            return ()
+        names = ", ".join(columns)
+        return (
+            Diagnostic(
+                code=SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT,
+                severity=DiagnosticSeverity.NOTE,
+                view=self.logical_view_name,
+                strategy=self._DIAGNOSTIC_STRATEGY[strategy],
+                columns=tuple(columns),
+                expressions=(),
+                message=(
+                    f"{NOTE_LEAD} CAST the arms of the compound SELECT to one type in column(s) {names}. Why: its arms "
+                    f"compare by different affinities (columns of different affinities, or a column next to a literal "
+                    f"or an expression, which has none), so SQLite answers a filter on the column by the plan (a "
+                    f"filter pushed into the arms compares by each arm's affinity, one that is not by the column's); "
+                    f"the materialized view stores the column under the column's affinity, which is the result of the "
+                    f"second plan: plan-admissible, not always the one the live view's plan returns. "
+                    f"To change it: CAST the arms to one type (the column then has that affinity and every plan "
+                    f"agrees)."
+                ),
+                details={"columns": list(columns)},
+            ),
+        )
+
     def _mysql_generated_index_key_diagnostics(self, strategy: MaintenanceStrategy) -> Tuple[Diagnostic, ...]:
         """Warn when a MySQL source table has an index on a generated column
         whose expression matches a grouped integer key narrowed to INT.
@@ -5915,6 +5965,7 @@ class PlannerMixin(MixinHost):
         strict_notes = (
             *self._sqlite_strict_notes(raw_plan.strategy),
             *self._sqlite_application_function_notes(raw_plan.strategy),
+            *self._sqlite_compound_affinity_notes(raw_plan.strategy),
         )
         strategy_diagnostics.extend(strict_notes)
         if strict_notes and diagnostics is not None:

@@ -617,5 +617,129 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
                 self.assert_view_matches(conn, "mv", view, "after the writes")
 
 
+class PassedOnOperandCostTests(SqliteCostTestCase):
+    """A join on ``COALESCE(t.i, 0) = u.k`` or ``CASE WHEN t.i > 5 THEN t.g ELSE '0' END = u.w`` scans ``t`` for every
+    write to ``u`` (no index serves an expression). The operand holds the values of its columns and literals, which the
+    conversion of the original (to the affinity of ``u.k``, ``u.w``) does not change, so the scan evaluates it as it is:
+    the sixth review measured 114k and 185k steps for an insert into ``u`` at 10,000 rows where master takes 56k and 79k here,
+    because the rewrite converted a value that no conversion changes."""
+
+    SCHEMA = (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, g TEXT, nc TEXT COLLATE NOCASE);"
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER, w TEXT);"
+    )
+    VIEWS = (
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON COALESCE(t.i, 0) = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 70000),
+        ("SELECT t.nc AS a, COUNT(*) AS c FROM t JOIN u ON CASE WHEN t.i > 5 THEN t.g ELSE '0' END = u.w GROUP BY t.nc",
+         "INSERT INTO u VALUES (1, 7, '12')", 100000),
+        ("SELECT t.nc AS a, COUNT(*) AS c FROM t JOIN u ON IIF(t.i > 5, t.g, '0') = u.w GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, '12')", 100000),
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON IFNULL(t.i, 0) = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 70000),
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON CASE WHEN t.i > 5 THEN t.i END = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 100000),
+    )
+
+    def test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is(self) -> None:
+        for view, statement, bound in self.VIEWS:
+            with self.subTest(view=view):
+                conn = new_db(self.SCHEMA + "CREATE INDEX t_i ON t(i); CREATE INDEX u_k ON u(k);")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, i % 20, str(i % 50), f"a{i % 9}") for i in range(1, 10001)])
+                conn.commit()
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+                self.assertLessEqual(vm_steps(conn, statement), bound, statement)
+                self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
+
+class TextKeyProbeCostTests(SqliteCostTestCase):
+    """A write to the table of an untyped column ``u.x`` that a view joins to a TEXT column ``t.g`` probes ``t`` by that
+    key. The original compares them without a conversion (two columns, neither numeric), the trigger row converts its
+    value to TEXT, so the probe is the comparison without the conversion: reading ``t.g`` behind a unary plus (an index
+    is not used for it, a scan per write: 30,013 steps at 10,000 rows) or comparing it as it is where the value is not
+    a number (``typeof(NEW.x) NOT IN ('integer', 'real')``: 28 steps), measured by the fifth review."""
+
+    SCHEMA = "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, v INTEGER, c TEXT COLLATE NOCASE); CREATE TABLE u(id INTEGER PRIMARY KEY, x, w INTEGER);"
+    VIEW = "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t JOIN u ON t.g = u.x GROUP BY t.g"
+    KEYS = ("'5'", "5", "5.0", "'abc'", "NULL", "x'35'", "'05'", "-3", "'-3'", "'a3'", "'A3'")
+
+    def test_the_probe_of_an_untyped_key_into_a_text_column_uses_the_index_and_is_exact(self) -> None:
+        rows = 10000
+        conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+        conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 2500), i, f"a{i % 2500}") for i in range(rows)])
+        conn.commit()
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {self.VIEW};")
+        for key in self.KEYS:
+            statement = f"INSERT INTO u VALUES (NULL, {key}, 1)"
+            with self.subTest(statement=statement):
+                self.assertLessEqual(vm_steps(conn, statement), 600, statement)
+                self.assert_view_matches(conn, "mv", self.VIEW, f"after {statement}")
+        self.assertLessEqual(vm_steps(conn, "INSERT INTO u VALUES (NULL, 'A3', 1)"), 600)
+        for statement in ("UPDATE u SET x = '7' WHERE id = 1", "UPDATE u SET x = 7 WHERE id = 2", "DELETE FROM u WHERE id = 3"):
+            with self.subTest(statement=statement):
+                self.assertLessEqual(vm_steps(conn, statement), 600, statement)
+                self.assert_view_matches(conn, "mv", self.VIEW, f"after {statement}")
+
+    def test_the_probe_of_the_table_that_a_left_join_keeps_uses_the_index_too(self) -> None:
+        """A LEFT JOIN is maintained by the path that probes the preserved table with the join's ON condition: the key is
+        probed as in an inner join (the sixth review: 253 steps for an insert into ``u``, 24,255 when that path did not
+        know that only the truth of the ON condition counts)."""
+        rows = 10000
+        for view in (
+            "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t LEFT JOIN u ON t.g = u.x GROUP BY t.g",
+            "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t LEFT JOIN u ON t.g = u.x AND u.w > 0 GROUP BY t.g",
+        ):
+            conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+            conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 2500), i, f"a{i % 2500}") for i in range(rows)])
+            conn.commit()
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+            for key in ("'5'", "5", "'abc'", "NULL"):
+                statement = f"INSERT INTO u VALUES (NULL, {key}, 1)"
+                with self.subTest(view=view, statement=statement):
+                    self.assertLessEqual(vm_steps(conn, statement), 2000, statement)
+                    self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
+    CONDITIONS = (
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.x = t.g GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON (t.g = u.x) AND t.v > 3 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t LEFT JOIN u ON t.g = u.x GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g = u.x OR t.v = 2 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON NOT (t.g = u.x) GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g = u.x AND u.w > 0 WHERE t.v < 9 GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.g IS u.x GROUP BY t.g",
+        "SELECT t.g, SUM(t.g = u.x) AS n FROM t JOIN u ON t.v = u.w GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON t.c = u.x GROUP BY t.g",
+        "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.x = t.c AND u.x = 'A3' COLLATE BINARY GROUP BY t.g",
+    )
+
+    def test_a_comparison_that_does_not_decide_a_condition_keeps_its_three_valued_result(self) -> None:
+        """``NOT (t.g = u.x)`` is NULL for a NULL ``t.g`` and a number for the key: the guard is only for what decides."""
+        for view in self.CONDITIONS:
+            with self.subTest(view=view):
+                conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 5) if i % 7 else None, i % 10, f"A{i % 5}") for i in range(40)])
+                conn.commit()
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+                for key in self.KEYS + ("'3'", "3"):
+                    for statement in (f"INSERT INTO u VALUES (NULL, {key}, {len(key) % 3})", f"UPDATE u SET x = {key} WHERE id = 1", "DELETE FROM u WHERE id = 2"):
+                        conn.execute(statement)
+                        conn.commit()
+                        self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
+
+class ReaderJoinReadCostTests(SqliteCostTestCase):
+    """A join from the base table to the reader view reads the store by its primary key: the store's key column has the
+    affinity of the view's column (a BLOB column would not be searched by ``v.k = o.k``, which applies INTEGER affinity
+    to it: 114,831 steps at 20,000 rows on master, hunt 2026-12-24, showcase 03-customer_order_stats)."""
+
+    def test_a_join_from_the_base_table_searches_the_store_by_its_key(self) -> None:
+        view = "SELECT customer_id, COUNT(*) AS order_count FROM orders GROUP BY customer_id HAVING COUNT(*) >= 2"
+        conn = new_db("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL) STRICT;")
+        conn.executemany("INSERT INTO orders VALUES (?, ?)", [(i, i % 5000) for i in range(1, 20001)])
+        conn.commit()
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW stats AS {view};")
+        read = "SELECT o.id, v.order_count FROM orders AS o JOIN stats AS v ON v.customer_id = o.customer_id WHERE o.id BETWEEN 500 AND 520"
+        plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + read)]
+        self.assertTrue(any("USING PRIMARY KEY (customer_id=?)" in step for step in plan), plan)
+        self.assertLessEqual(vm_steps(conn, read), 2000)
+        self.assertEqual(typed_rows(conn, read), typed_rows(conn, read.replace("stats AS v", f"({view}) AS v")))
+
+
 if __name__ == "__main__":
     unittest.main()

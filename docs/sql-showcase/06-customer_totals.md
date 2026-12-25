@@ -87,7 +87,7 @@ CREATE TABLE __matview_wp_customer_totals (
 
 ```sql
 CREATE TABLE __matview_store_customer_totals (
-    customer_id BLOB,
+    customer_id INT,
     order_count BIGINT,
     total BLOB
 );
@@ -111,7 +111,7 @@ CREATE INDEX __matview_idx_customer_totals__grp ON __matview_store_customer_tota
 
 ```sql
 CREATE VIEW customer_totals AS
-SELECT customer_id, order_count, total
+SELECT customer_id, +order_count AS order_count, +total AS total
 FROM __matview_store_customer_totals;
 ```
 
@@ -184,11 +184,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_bu</code> BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_bu</code> BEFORE UPDATE OF id, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__customers_bu
-BEFORE UPDATE OF id, name, rowid, _rowid_, oid ON customers
+BEFORE UPDATE OF id, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_customer_totals (probe_key)
@@ -241,11 +241,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_au</code> AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_totals__customers_au</code> AFTER UPDATE OF id, rowid, _rowid_, oid ON customers FOR EACH ROW (maintains <code>customer_totals</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_totals__customers_au
-AFTER UPDATE OF id, name, rowid, _rowid_, oid ON customers
+AFTER UPDATE OF id, rowid, _rowid_, oid ON customers
 FOR EACH ROW
 WHEN
     NOT (
@@ -253,11 +253,6 @@ WHEN
             OLD.id = NEW.id COLLATE BINARY
             AND typeof(OLD.id) = typeof(NEW.id)
             AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
-            OLD.name = NEW.name COLLATE BINARY
-            AND typeof(OLD.name) = typeof(NEW.name)
-            AND NOT (typeof(OLD.name) = 'real' AND OLD.name = 0.0)
         )
     )
 BEGIN
@@ -317,17 +312,13 @@ BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
         __matview_store_customer_totals.customer_id IN (
-            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            SELECT (__mv_j_0.id) AS __mv_k
             FROM customers AS __mv_j_0
             INNER JOIN (
                 SELECT
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -342,10 +333,6 @@ BEGIN
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NULL
         );
@@ -363,10 +350,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -387,10 +370,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -412,17 +391,13 @@ BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
         __matview_store_customer_totals.customer_id IN (
-            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            SELECT (__mv_j_0.id) AS __mv_k
             FROM customers AS __mv_j_0
             INNER JOIN (
                 SELECT
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -437,10 +412,6 @@ BEGIN
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NULL
         );
@@ -458,10 +429,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -482,10 +449,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -525,31 +488,23 @@ BEGIN
     DELETE FROM __matview_store_customer_totals
     WHERE
         __matview_store_customer_totals.customer_id IN (
-            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            SELECT (__mv_j_0.id) AS __mv_k
             FROM customers AS __mv_j_0
             INNER JOIN (
                 SELECT
                     OLD.id AS id,
                     OLD.customer_id AS customer_id,
                     OLD.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
             UNION
-            SELECT COALESCE((__mv_j_0.id), NULL) AS __mv_k
+            SELECT (__mv_j_0.id) AS __mv_k
             FROM customers AS __mv_j_0
             INNER JOIN (
                 SELECT
                     NEW.id AS id,
                     NEW.customer_id AS customer_id,
                     NEW.amount AS amount
-                UNION ALL
-                SELECT id, customer_id, amount
-                FROM orders AS __mv_never
-                WHERE __mv_never.rowid = NULL
             ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
             WHERE (__mv_j_0.id) IS NOT NULL
         );
@@ -565,10 +520,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -580,10 +531,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NULL
             )
@@ -602,10 +549,6 @@ BEGIN
                         OLD.id AS id,
                         OLD.customer_id AS customer_id,
                         OLD.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
                 UNION
@@ -616,10 +559,6 @@ BEGIN
                         NEW.id AS id,
                         NEW.customer_id AS customer_id,
                         NEW.amount AS amount
-                    UNION ALL
-                    SELECT id, customer_id, amount
-                    FROM orders AS __mv_never
-                    WHERE __mv_never.rowid = NULL
                 ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                 WHERE (__mv_j_0.id) IS NOT NULL
             )
@@ -641,10 +580,6 @@ BEGIN
                             OLD.id AS id,
                             OLD.customer_id AS customer_id,
                             OLD.amount AS amount
-                        UNION ALL
-                        SELECT id, customer_id, amount
-                        FROM orders AS __mv_never
-                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                     WHERE (__mv_j_0.id) IS NULL
                 )
@@ -656,10 +591,6 @@ BEGIN
                             NEW.id AS id,
                             NEW.customer_id AS customer_id,
                             NEW.amount AS amount
-                        UNION ALL
-                        SELECT id, customer_id, amount
-                        FROM orders AS __mv_never
-                        WHERE __mv_never.rowid = NULL
                     ) AS __mv_j_1 ON __mv_j_1.customer_id = __mv_j_0.id
                     WHERE (__mv_j_0.id) IS NULL
                 )

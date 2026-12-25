@@ -82,7 +82,7 @@ CREATE TABLE __matview_wp_team_scores (
 ```sql
 CREATE TABLE __matview_store_team_scores (
     id INT,
-    team BLOB,
+    team TEXT,
     score INT,
     position BLOB,
     running_total BLOB
@@ -105,7 +105,7 @@ CREATE INDEX __matview_idx_team_scores__grp ON __matview_store_team_scores (team
 
 ```sql
 CREATE VIEW team_scores AS
-SELECT id, team, score, position, running_total
+SELECT id, team, score, +position AS position, +running_total AS running_total
 FROM __matview_store_team_scores;
 ```
 

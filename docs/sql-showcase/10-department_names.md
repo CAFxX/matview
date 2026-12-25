@@ -88,7 +88,7 @@ CREATE TABLE __matview_wp_department_names (
 
 ```sql
 CREATE TABLE __matview_store_department_names (
-    department_id BLOB,
+    department_id INT,
     names TEXT
 );
 ```
@@ -111,7 +111,7 @@ CREATE INDEX __matview_idx_department_names__grp ON __matview_store_department_n
 
 ```sql
 CREATE VIEW department_names AS
-SELECT department_id, names
+SELECT department_id, +names AS names
 FROM __matview_store_department_names;
 ```
 

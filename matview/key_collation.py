@@ -117,7 +117,9 @@ def _sqlite_derive(node: E.Expr, resolve: ColumnResolver) -> KeyClass:
         if not name:
             return _unknown("an unparseable COLLATE clause")
         return KeyClass(KeyKind.TEXT, name)
-    if isinstance(node, (E.Paren, E.Cast, E.Pos, E.Neg, E.TryCast)):
+    # the implicit collation of a column passes up through CAST, a unary plus and parentheses, and through no operator
+    # (sqlite3ExprCollSeq): ``-c`` compares BINARY; an explicit COLLATE is found below, as under any operator
+    if isinstance(node, (E.Paren, E.Cast, E.Pos, E.TryCast)):
         inner = node.this
         return _sqlite_derive(inner, resolve) if inner is not None else KeyClass(KeyKind.TEXT, "BINARY")
     if isinstance(node, E.Column):

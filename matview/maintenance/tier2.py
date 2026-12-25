@@ -527,6 +527,20 @@ class Tier2Mixin(MixinHost):
             return None
         return out_ast.sql(dialect=sg_d)
 
+    def _tier2_probe_sql(
+        self, sql: str, alias_by_idx: Dict[int, str], row_indexes: Sequence[int], condition: bool = False
+    ) -> Optional[str]:
+        """``sql``, an expression of a group probe (an ON condition or a group key) over the aliases ``alias_by_idx``,
+        where ``row_indexes`` are the joins that are the trigger row as a derived table, which has not the affinity of
+        the table's columns: on SQLite its comparisons are rewritten to compare as the original's do. None where they
+        cannot be: the groups are then not scoped, all are recomputed, as the live view is."""
+        if not row_indexes or self.dialect != Dialect.SQLITE:
+            return sql
+        try:
+            return self._sqlite_exact_probe_comparisons(sql, alias_by_idx, set(row_indexes), condition)
+        except UnsupportedMaterializedViewError:
+            return None
+
     def _tier2_build_inner_from_sql(
         self,
         target_idx: int,
@@ -537,10 +551,14 @@ class Tier2Mixin(MixinHost):
         unqual_col_to_join: Dict[str, int],
         schemas_by_idx: List[Optional[TableSchema]],
         also_inline: Optional[Dict[int, str]] = None,
+        row_indexes: Sequence[int] = (),
     ) -> Optional[str]:
         """Build the join graph with ``self.view.joins[target_idx]`` replaced by
         ``inline_row_table`` and all ON clauses remapped to ``alias_by_idx``;
-        ``also_inline`` replaces further occurrences (of the same table) too."""
+        ``also_inline`` replaces further occurrences (of the same table) too.
+        ``row_indexes`` are the joins that are the trigger row as a derived table, which has not the affinity of the
+        table's columns: on SQLite the comparisons of the ON clauses are rewritten to compare as the original's do,
+        or the graph is not built (None) where they cannot be."""
         is_two_table_full = (
             len(self.view.joins) == 2
             and "FULL" in self.view.joins[1].join_type.upper()
@@ -566,6 +584,9 @@ class Tier2Mixin(MixinHost):
                         unqual_col_to_join,
                         schemas_by_idx,
                     )
+                    if remapped_on is None:
+                        return None
+                    remapped_on = self._tier2_probe_sql(remapped_on, alias_by_idx, row_indexes, condition=True)
                     if remapped_on is None:
                         return None
                     on_sql = f" ON {remapped_on}"
@@ -671,6 +692,13 @@ class Tier2Mixin(MixinHost):
                 rewritten = self._tier2_ast_rewrite_single_join(
                     g_expr, target_idx, record_prefix, join_quals, unqual_col_to_join, schemas_by_idx
                 )
+                if rewritten is not None and self.dialect == Dialect.SQLITE and record_prefix.upper() in ("OLD", "NEW"):
+                    # a trigger row has no column affinity: the key's comparisons are rewritten to compare as the
+                    # table's columns do; one that cannot be leaves the key to the probe below, which is unscoped
+                    try:
+                        rewritten = self._sqlite_exact_row_comparisons(rewritten, record_prefix, schemas_by_idx[target_idx])
+                    except UnsupportedMaterializedViewError:
+                        rewritten = None
                 if rewritten is None:
                     all_owned = False
                     break
@@ -728,6 +756,7 @@ class Tier2Mixin(MixinHost):
             else:
                 inline_row_table = self._trigger_row_derived_table(ts_target, record_prefix, alias_by_idx[target_idx])
 
+            row_indexes = () if record_prefix in ("__mv_new_rows", "__mv_old_rows") else (target_idx,)
             from_join_sql = self._tier2_build_inner_from_sql(
                 target_idx,
                 inline_row_table,
@@ -736,6 +765,7 @@ class Tier2Mixin(MixinHost):
                 join_quals,
                 unqual_col_to_join,
                 schemas_by_idx,
+                row_indexes=row_indexes,
             )
             if from_join_sql is None:
                 return None
@@ -745,6 +775,8 @@ class Tier2Mixin(MixinHost):
                 remapped_g = self._tier2_ast_remap_and_nullify(
                     g_expr, alias_by_idx, set(), join_quals, unqual_col_to_join, schemas_by_idx
                 )
+                if remapped_g is not None:
+                    remapped_g = self._tier2_probe_sql(remapped_g, alias_by_idx, row_indexes)
                 if remapped_g is None:
                     return None
                 eq_cond = self._null_safe_eq(lhs_e, f"({remapped_g})", is_nullable=True)
@@ -752,6 +784,8 @@ class Tier2Mixin(MixinHost):
                     unmatched_g = self._tier2_ast_remap_and_nullify(
                         g_expr, alias_by_idx, nullified_indices, join_quals, unqual_col_to_join, schemas_by_idx
                     )
+                    if unmatched_g is not None:
+                        unmatched_g = self._tier2_probe_sql(unmatched_g, alias_by_idx, row_indexes)
                     if unmatched_g is None:
                         return None
                     if unmatched_g != remapped_g:
@@ -866,6 +900,7 @@ class Tier2Mixin(MixinHost):
                 unqual_col_to_join,
                 schemas_by_idx,
                 also_inline=inline,
+                row_indexes=tuple(subset),
             )
             if from_join_sql is None:
                 return None
@@ -990,6 +1025,8 @@ class Tier2Mixin(MixinHost):
         remapped_g = self._tier2_ast_remap_and_nullify(
             g_expr, alias_by_idx, set(), join_quals, unqual_col_to_join, schemas_by_idx
         )
+        if remapped_g is not None:
+            remapped_g = self._tier2_probe_sql(remapped_g, alias_by_idx, (target_idx,))
         if remapped_g is None:
             return None
         unmatched_g: Optional[str] = None
@@ -997,6 +1034,8 @@ class Tier2Mixin(MixinHost):
             unmatched_g = self._tier2_ast_remap_and_nullify(
                 g_expr, alias_by_idx, nullified_indices, join_quals, unqual_col_to_join, schemas_by_idx
             )
+            if unmatched_g is not None:
+                unmatched_g = self._tier2_probe_sql(unmatched_g, alias_by_idx, (target_idx,))
             if unmatched_g is None:
                 return None
 
@@ -1012,18 +1051,11 @@ class Tier2Mixin(MixinHost):
                 join_quals,
                 unqual_col_to_join,
                 schemas_by_idx,
+                row_indexes=(target_idx,),
             )
             if from_join_sql is None:
                 return None
-            # On SQLite, backing-table key columns have BLOB (no) affinity;
-            # wrapping the subquery projection in COALESCE(expr, NULL) strips
-            # source-column affinity so SQLite uses the backing table's index
-            # on `store.k IN (SELECT ...)` instead of falling back to SCAN store.
-            proj_g = (
-                f"COALESCE(({remapped_g}), NULL)"
-                if self.dialect == Dialect.SQLITE and lhs_table_alias is not None
-                else f"({remapped_g})"
-            )
+            proj_g = f"({remapped_g})"
             # On MySQL/MariaDB, DISTINCT in the single-arm derived table prevents
             # derived_merge from collapsing the key set back into an outer table scan.
             dist_kw = "DISTINCT " if self.dialect == Dialect.MYSQL and len(record_prefixes) == 1 else ""

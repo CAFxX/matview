@@ -50,7 +50,7 @@ _JOIN_INTEGER_COL_TYPE_RE = re.compile(
 
 class Tier1JoinMixin(MixinHost):
     def _substitute_join_alias_with_record(
-        self, expr: str, target_alias: str, rec_prefix: str
+        self, expr: str, target_alias: str, rec_prefix: str, condition: bool = False
     ) -> Optional[str]:
         """Replace qualified `<target_alias>.<col>` references with `<rec_prefix>.<col>`.
 
@@ -89,7 +89,10 @@ class Tier1JoinMixin(MixinHost):
             i += 1
         if cursor < len(expr):
             out.append(expr[cursor:])
-        return "".join(out)
+        substituted = "".join(out)
+        if self.dialect == Dialect.SQLITE and rec_prefix.upper() in ("OLD", "NEW"):
+            return self._sqlite_exact_alias_comparisons(substituted, target_alias, rec_prefix, condition)
+        return substituted
 
     def _join_expr_referenced_aliases(self, qual_expr: str) -> Optional[Set[str]]:
         """Return lowercase join aliases referenced via `<alias>.<col>` in `qual_expr`."""
@@ -1459,11 +1462,11 @@ class Tier1JoinMixin(MixinHost):
 
                 if inline_ok:
                     sub_w_new = [
-                        self._substitute_join_alias_with_record(c, j_alias, "NEW")
+                        self._substitute_join_alias_with_record(c, j_alias, "NEW", condition=True)
                         for c in raw_extra_conds
                     ]
                     sub_w_old = [
-                        self._substitute_join_alias_with_record(c, j_alias, "OLD")
+                        self._substitute_join_alias_with_record(c, j_alias, "OLD", condition=True)
                         for c in raw_extra_conds
                     ]
                     sub_s_new = [

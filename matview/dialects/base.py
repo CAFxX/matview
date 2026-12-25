@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
 import sqlglot.errors
@@ -23,6 +23,15 @@ from ..engines import (
     _sqlglot_dialect,
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
+from ..sqlite_expression import UnfaithfulReading
+from ..sqlite_trigger_affinity import (
+    AffinityUnresolved,
+    Carried,
+    CarriedColumn,
+    EmptyListTest,
+    ExpressionTooLarge,
+    exact_comparisons,
+)
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -34,7 +43,9 @@ from ..sql_frontend import (
     _sanitize_ident,
     _set_operation_arm_tree,
     _split_top_level,
+    _sqlite_column_affinity,
     _sqlite_type_affinity,
+    _starts_table_constraint,
     _strip_outer_ident_quotes,
     _tokenize_sql,
     _unquote_ident,
@@ -357,15 +368,6 @@ class DialectBaseMixin(MixinHost):
         "__mv_global_id", "__mv_branch_id", "__ref_cnt",
     })
     _SQLITE_STRICT_COUNTER_PREFIXES = ("__mv_cnt_", "__mv_acnt_", "__mv_tcnt_")
-    _SQLITE_TABLE_CONSTRAINT_TOKENS = frozenset({
-        SQLGlotTokenType.PRIMARY_KEY,
-        SQLGlotTokenType.CONSTRAINT,
-        SQLGlotTokenType.UNIQUE,
-        SQLGlotTokenType.FOREIGN_KEY,
-    })
-    _SQLITE_TABLE_CONSTRAINT_WORDS = frozenset({
-        "PRIMARY", "CONSTRAINT", "UNIQUE", "CHECK", "FOREIGN",
-    })
 
     @classmethod
     def _is_sqlite_strict_counter_col(cls, name: str) -> bool:
@@ -384,10 +386,7 @@ class DialectBaseMixin(MixinHost):
         if len(toks) < 2:
             return None
         first = toks[0]
-        if first.token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
-            first.token_type != SQLGlotTokenType.IDENTIFIER
-            and first.text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
-        ):
+        if _starts_table_constraint(first):
             return None
         type_tok = toks[1]
         type_words = type_tok.text.split()
@@ -484,10 +483,7 @@ class DialectBaseMixin(MixinHost):
             toks = _tokenize_sql(line_s, read="sqlite")
             if not toks:
                 continue
-            if toks[0].token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
-                toks[0].token_type != SQLGlotTokenType.IDENTIFIER
-                and toks[0].text.upper() in cls._SQLITE_TABLE_CONSTRAINT_WORDS
-            ):
+            if _starts_table_constraint(toks[0]):
                 continue
             if any(
                 t.token_type == SQLGlotTokenType.AUTO_INCREMENT
@@ -565,10 +561,12 @@ class DialectBaseMixin(MixinHost):
         semantics); maintained counters and COUNT outputs -> INTEGER; `__mv_pk` -> TEXT. Accumulators
         (`__mv_sum_*`, `__mv_m2_*`, ...) are NOT provable: SQLite lets a REAL or INTEGER source column
         hold TEXT, which a SUM/AVG then folds into the accumulator, so a STRICT REAL/INTEGER accumulator
-        would reject the user's legal write. Such a table stays non-STRICT (announced). A column copied from a base table keeps its
-        declared affinity type (a plain base column may hold any storage class), so a table with
-        one is not STRICT."""
+        would reject the user's legal write. Such a table stays non-STRICT (announced). A column that has the
+        affinity of a column of the view (declared by ``_sqlite_declare_result_columns``) is STRICT only over STRICT sources
+        (``_sqlite_strict_result_types``: the base column holds nothing but that type); over any other table a STRICT ANY would
+        lose the affinity a filter on the view needs and a STRICT TEXT would reject a legal write, so that table is not STRICT."""
         provable_ints = {n.lower() for n in getattr(self, "_sqlite_provable_int_cols", ())}
+        strict_results = self._sqlite_strict_result_types
         by_name = {c[0]: c for c in cols}
         out: List[str] = []
         reasons: List[str] = []
@@ -577,13 +575,7 @@ class DialectBaseMixin(MixinHost):
             parsed = self._sqlite_parse_col_def_line(line_s)
             if parsed is None:
                 toks = _tokenize_sql(line_s, read="sqlite")
-                is_table_constraint = bool(toks) and (
-                    toks[0].token_type in self._SQLITE_TABLE_CONSTRAINT_TOKENS
-                    or (
-                        toks[0].token_type != SQLGlotTokenType.IDENTIFIER
-                        and toks[0].text.upper() in self._SQLITE_TABLE_CONSTRAINT_WORDS
-                    )
-                )
+                is_table_constraint = bool(toks) and _starts_table_constraint(toks[0])
                 if not is_table_constraint:
                     # Fail closed: a column line whose type is not understood is never declared STRICT.
                     reasons.append(line_s)
@@ -603,6 +595,8 @@ class DialectBaseMixin(MixinHost):
                 new_t = "INTEGER"
             elif base == "TEXT" and low == "__mv_pk":
                 new_t = "TEXT"
+            elif low in strict_results and base in ("INT", "INTEGER", "TEXT", "REAL"):
+                new_t = strict_results[low]
             if new_t is None:
                 reasons.append(f"{name} {base}")
                 out.append(line)
@@ -628,6 +622,8 @@ class DialectBaseMixin(MixinHost):
             # writer's triggers wrote.
             table_options.append("ENGINE=InnoDB")
         elif self.dialect == Dialect.SQLITE:
+            if is_backing_store:
+                col_defs_sql = self._sqlite_declare_result_columns(col_defs_sql)
             cols, pks, autoinc = self._sqlite_parse_col_defs(col_defs_sql)
             rowid_reason = self._sqlite_rowid_reason(cols, pks, autoinc, pk_cols)
             if not self.sqlite_without_rowid and not rowid_reason:
@@ -657,8 +653,9 @@ class DialectBaseMixin(MixinHost):
                     if strict_cols is None:
                         notes[table_name + "#strict"] = (
                             f"{table_name} is not STRICT although strict backing tables were requested: the value "
-                            f"type of column(s) {', '.join(reasons)} is not fixed by the plan (a column copied from a "
-                            f"base table keeps that table's affinity, which can hold any storage class; an accumulator "
+                            f"type of column(s) {', '.join(reasons)} is not fixed by the plan (a column with the affinity of a "
+                            f"column of a base table that is not STRICT can hold any storage class, and STRICT ANY "
+                            f"would drop that affinity from every filter on the view; an accumulator "
                             f"can fold TEXT stored in a numeric source column)."
                         )
                 if strict_cols is not None:
@@ -666,6 +663,7 @@ class DialectBaseMixin(MixinHost):
                     table_options.append("STRICT")
             self._sqlite_table_shape_notes = notes
             self._sqlite_provable_int_cols = frozenset()
+            self._sqlite_strict_result_types = {}
 
         if self.dialect == Dialect.MYSQL:
             pk_cols_lower = {
@@ -682,11 +680,7 @@ class DialectBaseMixin(MixinHost):
                 toks = _tokenize_sql(line, read="mysql")
                 if (
                     len(toks) >= 2
-                    and toks[0].token_type not in self._SQLITE_TABLE_CONSTRAINT_TOKENS
-                    and (
-                        toks[0].token_type == SQLGlotTokenType.IDENTIFIER
-                        or toks[0].text.upper() not in self._SQLITE_TABLE_CONSTRAINT_WORDS
-                    )
+                    and not _starts_table_constraint(toks[0])
                     and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
                     and toks[1].text.upper() == "TIMESTAMP"
                 ):
@@ -807,29 +801,13 @@ class DialectBaseMixin(MixinHost):
         tt = parse_type_text(data_type, self.dialect)
         return tt is None or tt.head_words[0] in self._MARIADB_TRIGGER_ROW_CRASH_TYPES
 
-    def _sqlite_never_matches(self, ts: TableSchema, alias: str) -> str:
-        """A ``WHERE`` condition on ``ts`` (read as ``alias``) that no row satisfies: an equality
-        with NULL on a unique key, so that SQLite plans one key probe and estimates one row, not
-        a table scan. Qualified by ``alias``: an unqualified ``rowid`` could bind to a table of
-        an enclosing statement."""
-        if ts.without_rowid:
-            keys = [self._q(c) for c in ts.effective_pk_columns()]
-        else:
-            taken = {c.lower() for c in ts.columns}
-            keys = [next((a for a in ("rowid", "_rowid_", "oid") if a not in taken), "")]
-        return " AND ".join(f"{alias}.{k} = NULL" for k in keys if k) or "0"
-
     def _trigger_row_derived_table(self, ts: TableSchema, record_prefix: str, alias: str) -> str:
         """The single-row derived table ``(SELECT <prefix>.<col> AS <col>, ...) AS <alias>``
         that presents the trigger row (``OLD``/``NEW``) of ``ts`` as a table.
 
-        On SQLite the row is the first arm of a ``UNION ALL`` whose second arm reads no row of
-        ``ts``. A trigger row reference has no column affinity, so a join on the bare row
-        compares differently from the table (an INTEGER column against an ``ANY`` column
-        misses its match); the arm gives every column its declared affinity. The compound is
-        also never flattened into the joining query, whose constant propagation otherwise
-        drops a column collation. The arm's one-key probe keeps the planner's one-row
-        estimate for the row, so the row stays the outer loop (O(1) per write).
+        On SQLite the columns of the row have no affinity (a trigger row reference has none), so
+        a join condition over the row is compared as the original compares it by rewriting
+        the condition (``sqlite_trigger_affinity``), not by what the derived table is made of.
 
         On MariaDB a column of a type in `_MARIADB_TRIGGER_ROW_CRASH_TYPES` is projected as
         ``COALESCE(<prefix>.<col>, NULL)``, which returns the value, its type, charset,
@@ -844,14 +822,7 @@ class DialectBaseMixin(MixinHost):
                 ref = f"COALESCE({ref}, NULL)"
             items.append(f"{ref} AS {self._q(name)}")
         from_dual = " FROM DUAL" if self.dialect == Dialect.MYSQL else ""
-        row = f"SELECT {', '.join(items)}{from_dual}"
-        if self.dialect == Dialect.SQLITE:
-            cols = ", ".join(self._q(name) for name in ts.columns)
-            row = (
-                f"{row} UNION ALL SELECT {cols} FROM {self._q_source(ts.name)} AS __mv_never "
-                f"WHERE {self._sqlite_never_matches(ts, '__mv_never')}"
-            )
-        return f"({row}) AS {alias}"
+        return f"(SELECT {', '.join(items)}{from_dual}) AS {alias}"
 
     def _engine_trigger_sources(self) -> Dict[str, str]:
         """Key -> relation SQL of each table the engine reports the view names
@@ -919,6 +890,12 @@ class DialectBaseMixin(MixinHost):
         return quote_sql_identifier(s, self.dialect)
 
     def _lookup_col_def(self, expr: Optional[str]) -> Optional[ColumnDef]:
+        found = self._lookup_column(expr)
+        return None if found is None else found[1]
+
+    def _lookup_column(self, expr: Optional[str]) -> Optional[Tuple[TableSchema, ColumnDef]]:
+        """The column a simple column expression names, with the schema of the table that has it (equal definitions in
+        two tables are two columns: a property of the table, such as STRICT, belongs to the table)."""
         if not expr:
             return None
         s = expr.strip()
@@ -937,7 +914,7 @@ class DialectBaseMixin(MixinHost):
                     if ts:
                         for c_def in ts.columns.values():
                             if c_def.name.lower() == col_clean:
-                                return c_def
+                                return ts, c_def
             if not known_qual:
                 for j in self.view.joins:
                     if j.table_name.lower() == prefix_clean:
@@ -946,14 +923,14 @@ class DialectBaseMixin(MixinHost):
                         if ts:
                             for c_def in ts.columns.values():
                                 if c_def.name.lower() == col_clean:
-                                    return c_def
+                                    return ts, c_def
             if not known_qual:
                 ts = self._schemas_lower.get(prefix_clean)
                 if ts:
                     known_qual = True
                     for c_def in ts.columns.values():
                         if c_def.name.lower() == col_clean:
-                            return c_def
+                            return ts, c_def
             return None
 
         col_clean = (
@@ -964,13 +941,13 @@ class DialectBaseMixin(MixinHost):
         if self.primary_schema:
             for c_def in self.primary_schema.columns.values():
                 if c_def.name.lower() == col_clean:
-                    return c_def
+                    return self.primary_schema, c_def
         for t_name in self.view.referenced_tables:
             ts = self._schemas_lower.get(t_name.lower())
             if ts:
                 for c_def in ts.columns.values():
                     if c_def.name.lower() == col_clean:
-                        return c_def
+                        return ts, c_def
         return None
 
     def _is_simple_col_ref(self, expr: str) -> bool:
@@ -7829,7 +7806,71 @@ class DialectBaseMixin(MixinHost):
             i += 1
         if cursor < len(expr):
             out.append(expr[cursor:])
-        return "".join(out)
+        rewritten = "".join(out)
+        if self.dialect == Dialect.SQLITE and record_prefix and record_prefix.upper() in ("OLD", "NEW"):
+            return self._sqlite_exact_row_comparisons(rewritten, record_prefix)
+        return rewritten
+
+    def _sqlite_exact_row_comparisons(self, expr: str, record_prefix: str, schema: Optional[TableSchema] = None) -> str:
+        """``expr`` (over the trigger row) with its comparisons rewritten to compare as the table's columns do: a trigger
+        row has no column affinity, so ``NEW.g = 5`` would be false for a TEXT column holding '5' where ``g = 5`` is
+        true (``sqlite_trigger_affinity``). ``schema`` is the table the row is of (default: the view's base table)."""
+        schema = schema or self.primary_schema
+        columns = {
+            name.lower(): (_sqlite_column_affinity(col.data_type, schema is not None and schema.strict), (col.effective_collation or "BINARY").upper())
+            for name, col in (schema.columns.items() if schema else ())
+        }
+        prefix = record_prefix.lower()
+
+        def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
+            if column.table.lower() != prefix:
+                return None
+            name = column.name.lower()
+            found = columns.get(name) or (("INTEGER", "BINARY") if self._is_implicit_sqlite_rowid(name) else None)
+            return None if found is None else CarriedColumn(found[0], "NONE", found[1])
+
+        return self._exact_comparisons_or_refusal(expr, carried, f"a column of {self.view.base_table!r}")
+
+    def _exact_comparisons_or_refusal(
+        self, expr: str, carried: Carried, what: str, condition: bool = False, row_name: Optional[str] = None
+    ) -> str:
+        try:
+            return exact_comparisons(expr, carried, condition, row_name)
+        except ExpressionTooLarge as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: an operand of a comparison of {what} is too large to be converted: "
+                f"{str(exc)[:120]!r}. Converting an operand as the original view's column does repeats it, and a "
+                f"comparison inside an operand is repeated with it (five times per level of nesting), so the "
+                f"maintenance SQL would grow without bound. "
+                f"Remedy: move the inner expression into a generated column of the table, so that the comparison "
+                f"compares a column."
+            ) from exc
+        except UnfaithfulReading as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: the maintenance must edit a comparison of {what}, and sqlglot, which "
+                f"reads the view, does not read its expression as SQLite does: {exc}. Editing its tree would not edit the "
+                f"expression the engine evaluates. Remedy: write the grouping of the operators with parentheses, as in "
+                f"``(a = x) BETWEEN 0 AND 9`` (they change nothing for SQLite), or move the expression into a generated "
+                f"column, so that the comparison compares a column."
+            ) from exc
+        except EmptyListTest as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: the test {exc} of {what} is read as a test of truth by SQLite 3.46 and as "
+                f"a comparison with the value of the list's operand by SQLite 3.54 when that holds a function call (an "
+                f"aggregate is one), and the maintenance cannot tell which operand it reads. "
+                f"Remedy: write the test of truth, {exc.remedy}."
+            ) from exc
+        except AffinityUnresolved as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: a comparison of {what} with {exc} needs the affinity of that "
+                f"operand, which is not known without running the query, and what the maintenance compares has none "
+                f"of its own. Remedy: "
+                + (
+                    f"write the comparisons out, {exc.remedy} (each value is then compared as ``=`` compares it)."
+                    if exc.remedy
+                    else "compare with a literal, a column of the same table or CAST(... AS <type>)."
+                )
+            ) from exc
 
     _STRICT_INT_BASE_TYPES: frozenset[str] = frozenset(
         {

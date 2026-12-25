@@ -15,6 +15,9 @@ from packaging.version import InvalidVersion, Version
 
 DEFAULT_OBJECT_PREFIX = "__matview_"
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+#: ``str.translate`` table that capitalizes the ASCII letters only. SQLite reads a type name without regard to the case of
+#: its ASCII letters: ``str.upper`` would read the dotless ``ı`` of ``ınt`` as the ``I`` of ``INT`` (NUMERIC, not INTEGER).
+ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
 def ascii_fold(name: str) -> str:
