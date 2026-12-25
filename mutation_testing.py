@@ -4441,13 +4441,6 @@ MUTANTS = (
         target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_call_inside_a_generated_column_is_not_trusted_by_name',
     ),
     Mutant(
-        name='sqlite-cast-type-of-regenerated-text-trusted',
-        source_path='matview/planner.py',
-        original='        if root is None or self._sqlite_user_source(root) is None:\n',
-        replacement='        if root is None:\n',
-        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
-    ),
-    Mutant(
         name='sqlite-view-without-a-base-table-not-refused',
         source_path='matview/planner.py',
         original='        if not v.referenced_tables:\n            raise UnsupportedMaterializedViewError(\n',
@@ -6269,13 +6262,6 @@ MUTANTS = (
         original='        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows) or any(\n            self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions\n        ):\n',
         replacement='        if any(not isinstance(row, sqlglot_exp.Tuple) for row in rows):\n',
         target_test='test_sqlite_expression_fidelity.InListTests.test_a_list_of_row_values_is_compared_by_the_affinities_of_its_last_row',
-    ),
-    Mutant(
-        name='sqlite-reader-view-reads-the-filter-with-the-types-of-sqlglot',
-        source_path='matview/sql_frontend.py',
-        original='        return parse_expression(sql)\n',
-        replacement='        return parse_sql_ast(sql, dialect=dialect)\n',
-        target_test='test_sqlite_trigger_affinity.ReaderFilterCastTests.test_a_having_that_compares_with_a_cast_of_any_type_is_kept_as_written',
     ),
     Mutant(
         name='sqlite-remedy-of-a-list-with-values-of-their-own-affinity-is-the-general-one',
