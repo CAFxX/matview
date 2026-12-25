@@ -6529,6 +6529,62 @@ MUTANTS = (
         replacement='sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Collate,',
         target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_is_no_call_is_kept_and_exact',
     ),
+    Mutant(
+        name='sqlite-dialect-json-arrows-in-the-column-operator-table',
+        source_path='matview/sqlite_dialect.py',
+        original='    CONCAT_OPERATORS = {\n        **SQLiteParser.CONCAT_OPERATORS,',
+        replacement='    COLUMN_OPERATORS = {\n        **SQLiteParser.COLUMN_OPERATORS,',
+        target_test='test_sqlite_trigger_affinity.JsonOperandViewTests.test_an_operand_next_to_an_arrow_is_parsed_and_printed_as_the_engine_reads_it',
+    ),
+    Mutant(
+        name='sqlite-text-of-an-inlined-plain-view-trusted',
+        source_path='matview/planner.py',
+        original='        if self.raw_view.referenced_plain_views:\n            return False\n',
+        replacement='        if False:\n            return False\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_call_in_the_text_of_an_inlined_plain_view_is_not_trusted_by_the_name_that_sqlglot_renders',
+    ),
+    Mutant(
+        name='sqlite-cast-type-of-regenerated-text-trusted',
+        source_path='matview/planner.py',
+        original='        if root is None or self._sqlite_user_source(root) is None:\n',
+        replacement='        if root is None:\n',
+        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_call_in_the_text_of_an_inlined_plain_view_is_not_trusted_by_the_name_that_sqlglot_renders',
+    ),
+    Mutant(
+        name='sqlite-natural-join-merges-only-with-the-source-before',
+        source_path='matview/sqlite_affinity.py',
+        original='for earlier in provided_by[:index] for name, _ in earlier}',
+        replacement='for earlier in provided_by[index - 1 : index] for name, _ in earlier}',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_natural_join_merges_a_column_with_every_source_before_it_not_only_the_one_before',
+    ),
+    Mutant(
+        name='sqlite-dialect-not-in-query-is-printed-as-the-empty-list',
+        source_path='matview/sqlite_dialect.py',
+        original='            and not inner.args.get("expressions")\n            and all(inner.args.get(key) is None for key in ("query", "unnest", "field"))\n',
+        replacement='            and not inner.args.get("expressions")\n',
+        target_test='test_sqlite_trigger_affinity.OperatorTableTests.test_not_in_is_printed_as_written_whatever_follows_it',
+    ),
+    Mutant(
+        name='sqlite-having-key-matched-by-the-spelling-of-a-cast-type',
+        source_path='matview/planner.py',
+        original='            fold_written_types(node)\n',
+        replacement='',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_type_respelled_in_a_having_is_the_group_key_it_names',
+    ),
+    Mutant(
+        name='sqlite-dialect-written-types-not-folded',
+        source_path='matview/sqlite_dialect.py',
+        original='            cast.meta[WRITTEN_TYPE] = written.upper()\n',
+        replacement='            cast.meta[WRITTEN_TYPE] = written\n',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_type_respelled_in_a_having_is_the_group_key_it_names',
+    ),
+    Mutant(
+        name='sqlite-dialect-arrows-tier-not-checked-at-import',
+        source_path='matview/sqlite_dialect.py',
+        original='    if not all(arrow in concat and arrow not in column for arrow in arrows):\n',
+        replacement='    if False:\n',
+        target_test='test_sqlite_trigger_affinity.OperatorTableTests.test_a_parser_that_reads_the_arrows_in_another_table_is_refused_at_import',
+    ),
 )
 
 

@@ -104,6 +104,7 @@ from .sql_frontend import (
     parse_sql_ast,
     quote_sql_identifier,
 )
+from .sqlite_dialect import fold_written_types
 
 
 
@@ -3134,6 +3135,7 @@ class PlannerMixin(MixinHost):
 
         def key_of(node: sqlglot_exp.Expr) -> str:
             node = node.copy()
+            fold_written_types(node)
             for col in [node, *node.find_all(sqlglot_exp.Column)]:
                 if isinstance(col, sqlglot_exp.Column):
                     if single_source:

@@ -1104,6 +1104,47 @@ class ResultColumnTests(unittest.TestCase):
         self.assertGreater(compared["registered"], 25, "the shapes must register, not only be refused")
         self.assertGreater(compared["refused"], 5, "the shapes must include the merged columns of two affinities")
 
+    def test_a_natural_join_merges_a_column_with_every_source_before_it_not_only_the_one_before(self) -> None:
+        """``a NATURAL JOIN b NATURAL JOIN c`` joins ``c`` on every name that ``a NATURAL JOIN b`` has, ``a``'s too: a column
+        that only ``a`` and ``c`` share is merged and listed once by ``*`` (seventh review: expanding it against the source
+        before ``c`` alone listed it twice, and the star was refused where its list registers)."""
+        joins = ("NATURAL JOIN", "NATURAL LEFT JOIN") + (("NATURAL RIGHT JOIN", "NATURAL FULL JOIN") if sqlite3.sqlite_version_info >= (3, 39, 0) else ())
+        decided = {"registered": 0, "refused": 0}
+        for first, second in (("INTEGER", "INTEGER"), ("INTEGER", "TEXT"), ("TEXT", "INTEGER"), ("", "REAL")):
+            schema = (
+                f"CREATE TABLE a (aid INTEGER PRIMARY KEY, k INTEGER, p {first}); CREATE TABLE b (k INTEGER, q TEXT, bid INTEGER PRIMARY KEY);"
+                f"CREATE TABLE c (p {second}, r TEXT, cid INTEGER PRIMARY KEY);"
+            )
+            for join in joins:
+                star = f"SELECT * FROM a {join} b {join} c"
+                listed = f"SELECT aid, k, p, q, bid, r, cid FROM a {join} b {join} c"
+                with self.subTest(select=star):
+                    fixtures: List[Optional[Fixture]] = []
+                    for select in (star, listed):
+                        try:
+                            fixtures.append(Fixture(select, schema=schema, rows=[], refusal_ok=True))
+                        except UnsupportedMaterializedViewError:
+                            fixtures.append(None)
+                    try:
+                        self.assertEqual(fixtures[0] is None, fixtures[1] is None, f"{star} is not decided as {listed} is")
+                        if fixtures[0] is None:
+                            decided["refused"] += 1
+                            continue
+                        decided["registered"] += 1
+                        conn = fixtures[0].conn
+                        for statement in (
+                            "INSERT INTO a VALUES (1, 1, 5)", "INSERT INTO b VALUES (1, 'q', 1)", "INSERT INTO c VALUES ('5', 'r', 1)",
+                            "INSERT INTO c VALUES (7, 'r', 2)", "INSERT INTO a VALUES (2, 1, '7')", "INSERT INTO a VALUES (3, 2, NULL)",
+                            "UPDATE a SET p = 5.0 WHERE aid = 2", "DELETE FROM b WHERE bid = 1", "INSERT INTO b VALUES (2, 'x', 2)",
+                        ):
+                            conn.execute(statement)
+                            self.assertEqual(fixtures[0].differences(), [], f"{star}: after {statement}")
+                    finally:
+                        for opened in fixtures:
+                            if opened is not None:
+                                opened.close()
+        self.assertGreater(decided["registered"], 8, "the star must register where its list does")
+
     def test_a_recursive_cte_has_the_leaves_of_its_arms_with_its_own_reference_as_the_ones_found_so_far(self) -> None:
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, parent INTEGER, g TEXT, i INTEGER);"
         rows = [(1, {"parent": None, "g": "5", "i": 5}), (2, {"parent": 1, "g": "a", "i": 7}), (3, {"parent": 2, "g": "05", "i": 5})]

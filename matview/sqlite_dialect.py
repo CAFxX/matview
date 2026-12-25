@@ -43,11 +43,43 @@ def written_type_text(tokens: list) -> str:
     )
 
 
+def require_arrows_in_the_concat_tier(parser: type) -> None:
+    """Fail at import where ``sqlglot`` reads the JSON arrows in another table than this module replaces them in: a builder
+    put in the wrong table is read as another expression (``col ->> f(x)`` was, see ``WrittenSQLiteParser``)."""
+    arrows = (TokenType.ARROW, TokenType.DARROW)
+    concat, column = getattr(parser, "CONCAT_OPERATORS", {}), getattr(parser, "COLUMN_OPERATORS", {})
+    if not all(arrow in concat and arrow not in column for arrow in arrows):
+        raise RuntimeError(
+            f"the installed sqlglot does not read -> and ->> in the CONCAT_OPERATORS tier of {parser.__name__}: "
+            "matview/sqlite_dialect.py replaces their builders there and must follow it"
+        )
+
+
+require_arrows_in_the_concat_tier(SQLiteParser)
+
+
+def fold_written_types(node: sqlglot_exp.Expr) -> None:
+    """Spell the type of every ``CAST`` under ``node`` in capitals, in place: SQLite reads a type name without regard to the
+    case of its letters (``CAST(a AS text)`` is ``CAST(a AS TEXT)``), so two expressions that differ only in it are one, and
+    code that matches expressions by what they print compares them folded. (The written spelling of a ``Cast`` is in its
+    meta, which a copy keeps; only the node given is changed.)"""
+    for cast in node.find_all(sqlglot_exp.Cast):
+        written = cast.meta.get(WRITTEN_TYPE)
+        if written is not None:
+            cast.meta[WRITTEN_TYPE] = written.upper()
+
+
 class WrittenSQLiteParser(SQLiteParser):
     # ``j -> 'a.b'``: sqlglot turns the right operand of a JSON arrow into a JSON path (``'$.a.b'``), which SQLite reads as
-    # another key: the operand stays the expression that was written, whatever it is (a key, a path, a column, a number)
-    COLUMN_OPERATORS = {
-        **SQLiteParser.COLUMN_OPERATORS,
+    # another key: the operand stays the expression that was written, whatever it is (a key, a path, a column, a number).
+    # The arrows are binary operators of the tier of ``||`` (SQLite: left to right, tighter than ``*``): sqlglot's SQLite
+    # parser reads that tier in ``CONCAT_OPERATORS`` and removes the arrows from ``COLUMN_OPERATORS``, the table of the
+    # operators that follow a column inside the column itself (``col::type``, ``col.field``). In that table the left operand
+    # of ``t.j ->> lower(t.a)`` stays the accessor ``Dot(t, j)`` that no column resolves, and ``t.j ->> +0 || t.n`` groups as
+    # ``t.j ->> (+0 || t.n)`` (the seventh review's NEW-A: 'no such column: t.j' on every write, and wrong groups). Only the
+    # builders are replaced, in the table the arrows are in.
+    CONCAT_OPERATORS = {
+        **SQLiteParser.CONCAT_OPERATORS,
         TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=operand)),
         TokenType.DARROW: lambda self, this, operand: self.expression(
             sqlglot_exp.JSONExtractScalar(this=this, expression=operand)

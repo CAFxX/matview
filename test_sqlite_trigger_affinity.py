@@ -12,11 +12,14 @@ rolled-back transaction.
 from __future__ import annotations
 
 import itertools
+import random
 import sqlite3
 import unittest
 import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import sqlglot
+from sqlglot import TokenType
 from matview import Dialect, MaterializedViewManager
 from matview.engines import UnsupportedMaterializedViewError
 from matview.sqlite_trigger_affinity import AffinityUnresolved, CarriedColumn, ExpressionTooLarge, exact_comparisons
@@ -1164,6 +1167,23 @@ class WrittenSqlViewTests(unittest.TestCase):
             with self.subTest(select=select):
                 self.compare(self.SCHEMA, select, self.STATEMENTS)
 
+    def test_a_type_respelled_in_a_having_is_the_group_key_it_names(self) -> None:
+        """SQLite reads a type name without regard to the case of its letters (``CAST(a AS text)`` is ``CAST(a AS TEXT)``),
+        and the key the HAVING of a view names is matched to the group key by what it is, not by how it is spelled (seventh
+        review: ``GROUP BY CAST(a AS TEXT) HAVING CAST(a AS text) > '1'`` was refused as 'no such column: a')."""
+        for key, having in (
+            ("TEXT", "text"), ("text", "TEXT"), ("Text", "tExT"), ("VARCHAR(10)", "varchar(10)"), ("VARCHAR ( 10 )", "varchar(10)"),
+            ("INTEGER", "integer"), ("DATE", "date"), ('"my type"', '"MY TYPE"'),
+        ):
+            for shape in (
+                "SELECT CAST(a AS {k}) AS g, COUNT(*) AS n FROM t GROUP BY CAST(a AS {k}) HAVING CAST(a AS {h}) > '1'",
+                "SELECT CAST(a AS {k}) AS g, COUNT(*) AS n FROM t GROUP BY 1 HAVING CAST(a AS {h}) IS NOT NULL",
+                "SELECT COUNT(*) AS n FROM t GROUP BY CAST(a AS {k}) HAVING CAST(a AS {h}) = '5'",
+            ):
+                select = shape.format(k=key, h=having)
+                with self.subTest(select=select):
+                    self.compare(self.SCHEMA, select, self.STATEMENTS)
+
     def test_a_json_key_is_printed_as_written_in_every_path(self) -> None:
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, j TEXT, n INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY, k);"
         documents = ('{"a.b": 5}', '{"a": {"b": 5}}', '{"a[0]": 5}', '{"a": [5]}', '{"a:b": 5}')
@@ -1177,6 +1197,244 @@ class WrittenSqlViewTests(unittest.TestCase):
             ):
                 with self.subTest(select=select):
                     self.compare(schema, select, statements)
+
+
+class JsonOperandViewTests(unittest.TestCase):
+    """``->`` and ``->>`` are binary operators of the tier of ``||`` (left to right, tighter than ``*``), whatever their
+    operands are: a function, a CAST, a column, a signed number, ``||`` or an arithmetic operator next to them (seventh
+    review's NEW-A: the dialect parsed them as the postfix operators of a column, so a key that was not a literal
+    registered, failed on every write with 'no such column: t.j' or kept a stale group)."""
+
+    SCHEMA = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, j TEXT, a TEXT, n INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER);"
+    )
+    OPERANDS = (
+        "t.j ->> lower(t.a)", "t.j -> lower(t.a)", "t.j ->> CAST(t.a AS TEXT)", "t.j -> t.a ->> 'b'", "t.j ->> +0 || t.n",
+        "'[' || t.n || ']' ->> 0", "lower(t.j) ->> t.a", "CAST(t.j AS TEXT) ->> 0", "t.j ->> CASE WHEN t.n > 1 THEN 'a' ELSE 0 END",
+        "t.j ->> t.a || t.n", "t.j -> 'a' -> 0 || '!'", "(t.j ->> 0) * 2", "t.j ->> 0 * 2", "t.j ->> 0 + 1", "t.n + t.j ->> 0",
+        "t.j ->> t.n", "t.j -> t.a -> 0", "'[' || t.n || ']' -> 0 || t.a", "t.j ->> (t.a || 'b')", "t.j ->> t.a COLLATE NOCASE",
+    )
+    SHAPES = (
+        "SELECT {e} AS k, COUNT(u.id) AS c FROM t LEFT JOIN u ON t.n = u.n GROUP BY {e}",
+        "SELECT t.id, {e} AS k FROM t WHERE {e} IS NOT NULL",
+        "SELECT {e} AS k, COUNT(*) AS c FROM t GROUP BY {e} HAVING {e} IS NOT NULL",
+        "SELECT t.id, COUNT(*) OVER (PARTITION BY {e}) AS c FROM t",
+    )
+    STATEMENTS = (
+        "INSERT INTO t VALUES (1, '{\"a\": 5}', 'A', 1)", "INSERT INTO t VALUES (2, '[7, 8]', 'a', 1)",
+        "INSERT INTO u VALUES (1, 1)", "INSERT INTO t VALUES (3, '{\"a\": {\"b\": 5}}', 'a', 2)",
+        "INSERT INTO t VALUES (4, '{\"A\": 1, \"a\": [3], \"ab\": 2}', 'q', 1)", "INSERT INTO t VALUES (5, NULL, 'a', NULL)",
+        "INSERT INTO u VALUES (2, 2)", "INSERT INTO u VALUES (3, 1)", "UPDATE t SET a = 'b' WHERE id = 3",
+        "UPDATE u SET n = 3 WHERE id = 2", "DELETE FROM t WHERE id = 1", "DELETE FROM u WHERE id = 1",
+        "UPDATE t SET j = '[1, 2, 3]', n = 2 WHERE id = 2",
+    )
+
+    def test_an_operand_next_to_an_arrow_is_parsed_and_printed_as_the_engine_reads_it(self) -> None:
+        for e in self.OPERANDS:
+            for shape in self.SHAPES:
+                select = shape.format(e=e)
+                with self.subTest(select=select):
+                    try:
+                        PointedTests.compare(self, self.SCHEMA, select, self.STATEMENTS)  # type: ignore[arg-type]
+                    except AssertionError:
+                        raise
+                    except Exception as exc:  # a view that does not register or fails on a write is a failure of the text
+                        self.fail(f"{select}: {type(exc).__name__}: {exc}")
+
+
+class OperatorTableTests(unittest.TestCase):
+    """The operators the dialect of ``sqlglot`` knows are read and printed as the engine reads them (seventh review: the
+    registered dialect put ``->`` and ``->>`` into the table of the postfix operators of a column, which no test of a
+    literal key could see). The operators are not listed here: they are the tokens of the operator tables of ``sqlglot``'s
+    SQLite parser, written as its tokenizer spells them, so an operator that a version of ``sqlglot`` adds, moves or drops
+    is tried the day it does. The engine is the judge of what each is: an operator it does not run in a shape has no
+    expected value there (and a view that holds it must not register); one it runs is read, printed and maintained to the
+    value it gives."""
+
+    TABLES = (
+        "CONCAT_OPERATORS", "COLUMN_OPERATORS", "DISJUNCTION", "CONJUNCTION", "EQUALITY", "COMPARISON", "BITWISE", "TERM",
+        "FACTOR", "RANGE_PARSERS", "UNARY_PARSERS",
+    )
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, j TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY, b INTEGER);"
+    ROWS = (
+        "(1, 'x', 2, '{\"a\": 1, \"x\": 2}')", "(2, '5', NULL, '[1, 2]')", "(3, '', 0, NULL)",
+        "(4, 'a b', -3, '{\"a\": {\"b\": 2}}')", "(5, 'X', 7, '1')", "(6, '[1]', 2, '{\"a\": null}')",
+    )
+    FILL = "".join(f"INSERT INTO t VALUES {row};" for row in ROWS) + "INSERT INTO u VALUES (10, 2), (11, 0), (12, NULL);"
+    #: where an operator stands: {op} is its text
+    SHAPES = (
+        "t.b {op} 2", "t.a {op} 'x'", "t.j {op} 'a'", "t.j {op} t.a", "t.j {op} lower(t.a)", "t.j {op} CAST(t.b AS TEXT)",
+        "t.j {op} +0", "{op} t.b", "{op} t.a", "t.b {op} 1 AND 3", "t.b {op} (1, 2)", "t.a {op} 'a' || 'b'",
+        "'[' || t.b || ']' {op} 0", "lower(t.j) {op} t.a", "t.b {op} t.id", "t.a {op} t.a",
+    )
+    OPERANDS = ("t.b", "t.a", "t.j", "2", "'a'", "lower(t.a)", "CAST(t.b AS TEXT)", "+0", "'[' || t.b || ']'")
+
+    @classmethod
+    def operators(cls) -> List[str]:
+        from sqlglot.parsers.sqlite import SQLiteParser
+
+        from matview.sqlite_dialect import SQLite
+
+        spelled: Dict[Any, List[str]] = {}
+        for table in (SQLite.Tokenizer.KEYWORDS, SQLite.Tokenizer.SINGLE_TOKENS):
+            for text, token in table.items():
+                spelled.setdefault(token, []).append(text)
+        found = {text for name in cls.TABLES for token in getattr(SQLiteParser, name) for text in spelled.get(token, [])}
+        return sorted(found)
+
+    @classmethod
+    def engine(cls) -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(cls.SCHEMA + cls.FILL)
+        return conn
+
+    @staticmethod
+    def values(conn: sqlite3.Connection, expression: str) -> Optional[List[Tuple[Any, ...]]]:
+        """What the engine gives for ``expression`` on each row (value and storage class), None where it does not run."""
+        try:
+            return conn.execute(f"SELECT {expression}, typeof({expression}) FROM t ORDER BY id").fetchall()
+        except sqlite3.Error:
+            return None
+
+    @classmethod
+    def runnable(cls, conn: sqlite3.Connection) -> List[Tuple[str, str]]:
+        """The (operator, expression) pairs that the engine runs."""
+        return [
+            (op, expression)
+            for op in cls.operators()
+            for expression in (shape.format(op=op) for shape in cls.SHAPES)
+            if cls.values(conn, expression) is not None
+        ]
+
+    #: spelled with a token of ``sqlglot`` that SQLite does not have: the engine reads ``~~ x`` as two ``~`` and ``sqlglot`` as
+    #: the operator LIKE with no left operand, so the text does not parse (loud: a view that holds it does not register)
+    UNREAD = ("~~", "~~~")
+
+    @staticmethod
+    def printed(expression: str) -> str:
+        return sqlglot.parse_one(f"SELECT {expression}", read="sqlite").expressions[0].sql(dialect="sqlite")
+
+    def test_a_parser_that_reads_the_arrows_in_another_table_is_refused_at_import(self) -> None:
+        from matview.sqlite_dialect import require_arrows_in_the_concat_tier
+
+        class Moved:
+            CONCAT_OPERATORS = {TokenType.DPIPE: None}
+            COLUMN_OPERATORS = {TokenType.ARROW: None, TokenType.DARROW: None}
+
+        with self.assertRaises(RuntimeError):
+            require_arrows_in_the_concat_tier(Moved)
+        from sqlglot.parsers.sqlite import SQLiteParser
+
+        require_arrows_in_the_concat_tier(SQLiteParser)
+
+    def test_the_operators_are_those_of_the_tables_of_sqlglot(self) -> None:
+        found = self.operators()
+        for text in ("||", "->", "->>", "=", "<>", "IS", "BETWEEN", "IN", "LIKE", "GLOB", "AND", "OR", "+", "-", "*", "/", "%", "&", "|"):
+            self.assertIn(text, found)
+        conn = self.engine()
+        runnable = self.runnable(conn)
+        ran = {op for op, _ in runnable}
+        for text in ("||", "->", "->>", "=", "IS", "BETWEEN", "IN", "LIKE", "GLOB", "AND", "OR", "+", "-", "*", "/", "%", "&", "|"):
+            self.assertIn(text, ran, f"no shape of {text} runs on the engine: the shapes of this test are what is wrong")
+        self.assertGreater(len(runnable), 100)
+
+    def test_every_operator_is_printed_as_the_engine_reads_it(self) -> None:
+        conn = self.engine()
+        for op, expression in self.runnable(conn):
+            if op in self.UNREAD:
+                with self.assertRaises(sqlglot.errors.ParseError):
+                    self.printed(expression)
+                continue
+            with self.subTest(expression=expression):
+                self.assertEqual(self.values(conn, self.printed(expression)), self.values(conn, expression), self.printed(expression))
+
+    def test_not_in_is_printed_as_written_whatever_follows_it(self) -> None:
+        """Only the empty list is a test of truth: ``x NOT IN ()`` is printed back as written, and no other ``NOT IN`` is
+        (seventh review: a query, a table or a list that holds a value printed as ``NOT IN ()`` was not seen by any view)."""
+        conn = self.engine()
+        ran = 0
+        for right in ("()", "(1)", "(2, 0)", "(NULL)", "(SELECT b FROM u)", "(SELECT b FROM u WHERE b > 1)", "(SELECT 1 WHERE 0)", "u", "(VALUES (2), (3))"):
+            for form in ("t.b NOT IN {r}", "NOT t.b IN {r}", "t.b IS (t.b NOT IN {r})", "t.b IS NOT (t.b IN {r})", "(t.b NOT IN {r}) IS TRUE"):
+                expression = form.format(r=right)
+                if self.values(conn, expression) is None:
+                    continue
+                ran += 1
+                with self.subTest(expression=expression):
+                    printed = self.printed(expression)
+                    self.assertEqual(self.values(conn, printed), self.values(conn, expression), printed)
+                    if right != "()":
+                        self.assertNotIn("IN ()", printed)
+        self.assertGreater(ran, 35)
+
+    def test_every_two_operators_of_the_tables_are_printed_as_the_engine_reads_them(self) -> None:
+        conn = self.engine()
+        binary = [op for op in self.operators() if op not in self.UNREAD and self.values(conn, f"t.b {op} 2") is not None or self.values(conn, f"t.j {op} 'a'") is not None]
+        self.assertIn("->>", binary)
+        rng = random.Random("two-operators")
+        ran = 0
+        for _ in range(3000):
+            first, second = rng.choice(binary), rng.choice(binary)
+            x, y, z = (rng.choice(self.OPERANDS) for _ in range(3))
+            expression = f"{x} {first} {y} {second} {z}"
+            if self.values(conn, expression) is None:
+                continue
+            ran += 1
+            with self.subTest(expression=expression):
+                self.assertEqual(self.values(conn, self.printed(expression)), self.values(conn, expression), self.printed(expression))
+        self.assertGreater(ran, 600)
+
+    def test_a_view_that_holds_an_operator_registers_and_is_exact_or_is_refused_and_one_the_engine_rejects_never_registers(self) -> None:
+        conn = self.engine()
+        runnable = self.runnable(conn)
+        by_operator: Dict[str, List[str]] = {}
+        for op, expression in runnable:
+            by_operator.setdefault(op, []).append(expression)
+        statements = [f"INSERT INTO t VALUES ({n}, '{a}', {b}, NULL)" for n, a, b in ((11, "x", 2), (12, "y", 3), (13, "", 0))]
+        statements += ["INSERT INTO u VALUES (1, 2)", "INSERT INTO u VALUES (2, 0)", "UPDATE t SET b = 3 WHERE id = 11", "DELETE FROM u WHERE id = 1"]
+        shapes = (
+            "SELECT {e} AS k, COUNT(u.id) AS c FROM t LEFT JOIN u ON t.b = u.b GROUP BY {e}",
+            "SELECT t.id, {e} AS k FROM t WHERE {e} IS NOT NULL",
+            "SELECT {e} AS k, COUNT(*) AS c FROM t GROUP BY {e} HAVING {e} IS NOT NULL",
+        )
+        registered = refused = 0
+        for op, expressions in by_operator.items():
+            for number, expression in enumerate(expressions):
+                # each expression stands in one of the positions (in turn: all of them for every operator)
+                select = shapes[(number + len(op)) % len(shapes)].format(e=expression)
+                with self.subTest(select=select):
+                    if op in self.UNREAD:
+                        self.assert_does_not_register(select)
+                        continue
+                    try:
+                        PointedTests.compare(self, self.SCHEMA + self.FILL, select, statements)  # type: ignore[arg-type]
+                        registered += 1
+                    except UnsupportedMaterializedViewError:
+                        refused += 1
+                    except AssertionError:
+                        raise
+                    except Exception as exc:  # a view that registers and then fails on a write is a failure of the text
+                        self.fail(f"{select}: {type(exc).__name__}: {exc}")
+        self.assertGreater(registered, 4 * refused, "most views register")
+        for op in self.operators():
+            if op in by_operator:
+                continue
+            for shape in self.SHAPES[:3]:
+                expression = shape.format(op=op)
+                with self.subTest(rejected=expression):
+                    self.assert_does_not_register(
+                        f"SELECT {expression} AS k, COUNT(u.id) AS c FROM t LEFT JOIN u ON t.b = u.b GROUP BY {expression}"
+                    )
+
+    def assert_does_not_register(self, select: str) -> None:
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.executescript(self.SCHEMA)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with self.assertRaises(Exception):
+                MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+                    view_sql=f"CREATE VIEW mv AS {select}"
+                )
+        conn.close()
 
 
 class RemedyTests(unittest.TestCase):
