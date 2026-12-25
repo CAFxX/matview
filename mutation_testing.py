@@ -6480,6 +6480,34 @@ MUTANTS = (
         replacement='token.text',
         target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_cast_of_any_type_is_printed_as_written_in_every_path',
     ),
+    Mutant(
+        name='sqlite-passed-on-operand-of-mixed-results-holds-one-of-them',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        return classes.pop() if len(classes) == 1 else "NONE"\n',
+        replacement='        return sorted(classes)[0]\n',
+        target_test='test_sqlite_trigger_affinity.PassedOnOperandTests.test_every_operand_that_passes_a_value_on_is_compared_as_the_original_does',
+    ),
+    Mutant(
+        name='sqlite-passed-on-operand-iif-holds-its-condition',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='            return [*arguments[1:], *([null] if len(arguments) == 2 else [])]\n',
+        replacement='            return [*arguments, *([null] if len(arguments) == 2 else [])]\n',
+        target_test='test_sqlite_maintenance_cost.PassedOnOperandCostTests.test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is',
+    ),
+    Mutant(
+        name='sqlite-passed-on-operand-ifnull-is-not-known',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='("COALESCE", "IFNULL")',
+        replacement='("COALESCE",)',
+        target_test='test_sqlite_maintenance_cost.PassedOnOperandCostTests.test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is',
+    ),
+    Mutant(
+        name='sqlite-passed-on-operand-case-without-else-holds-text',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='[node.args.get("default") or null]',
+        replacement='[node.args.get("default") or sqlglot_exp.Literal.string("")]',
+        target_test='test_sqlite_maintenance_cost.PassedOnOperandCostTests.test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is',
+    ),
 )
 
 

@@ -1000,6 +1000,50 @@ class JsonKeyViewTests(unittest.TestCase):
         self.assertEqual(checked, len(self.POSITIONS) * 2 * len(self.KEYS))
 
 
+class PassedOnOperandTests(unittest.TestCase):
+    """An operand that is a COALESCE, IFNULL, IIF or CASE passes on the value of one of its results, without an affinity
+    of its own: the engine converts it as the affinity of the other operand says, and the trigger row (which has none)
+    does not. It needs the conversion spelled out only when the value can be one that the conversion changes (a number
+    that is the text of a TEXT column, a text that is a number of a numeric column): the sixth review measured twice
+    the writes of master for ``COALESCE(t.i, 0) = u.k`` of two INTEGER columns, which hold neither."""
+
+    SCHEMA = (
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, g TEXT, r REAL, n NUMERIC, b, nc TEXT COLLATE NOCASE);"
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w TEXT, rr REAL, nn NUMERIC, x, uc TEXT COLLATE NOCASE);"
+    )
+    OPERANDS = (
+        "COALESCE(t.i, 0)", "COALESCE(t.g, 0)", "COALESCE(t.i, '5')", "COALESCE(t.b, 0)", "IFNULL(t.g, '0')",
+        "COALESCE(t.i, t.r, t.n)", "COALESCE(t.i, t.g)", "COALESCE(COALESCE(t.i, 0), t.n)", "COALESCE(t.i, NULL)",
+        "CASE WHEN t.i > 5 THEN t.g ELSE '0' END", "CASE WHEN t.i > 5 THEN t.i ELSE t.g END", "CASE WHEN t.i > 5 THEN t.i END",
+        "CASE t.i WHEN 1 THEN t.n WHEN 2 THEN 7 ELSE t.r END", "IIF(t.i > 5, t.g, 5)", "IIF(t.i > 5, t.n, t.r)", "IIF(t.i > 5, t.g)",
+        "COALESCE(t.nc, 'a')", "COALESCE(t.g, t.nc)",
+    )
+    KEYS = ("k", "w", "rr", "nn", "x", "uc")
+    VALUES = ("NULL", "0", "5", "5.0", "'5'", "'5.0'", "' 5'", "'abc'", "'ABC'", "x'35'", "7", "'0'", "-1", "'1e1'")
+
+    def statements(self) -> List[str]:
+        out = []
+        for n, value in enumerate(self.VALUES, 1):
+            out.append(f"INSERT INTO t VALUES ({n}, {value}, {value}, {value}, {value}, {value}, {value})")
+            out.append(f"INSERT INTO u VALUES ({n}, {value}, {value}, {value}, {value}, {value}, {value})")
+        out += ["UPDATE t SET i = 6 WHERE id = 3", "UPDATE t SET g = '5' WHERE id = 6", "UPDATE u SET w = 5 WHERE id = 2",
+                "UPDATE u SET k = '7' WHERE id = 4", "UPDATE t SET b = 5.0 WHERE id = 8", "DELETE FROM u WHERE id < 4", "DELETE FROM t WHERE id > 12"]
+        return out
+
+    def test_every_operand_that_passes_a_value_on_is_compared_as_the_original_does(self) -> None:
+        registered = 0
+        for operand in self.OPERANDS:
+            for key in self.KEYS:
+                select = f"SELECT t.id AS a, COUNT(*) AS c FROM t JOIN u ON {operand} = u.{key} GROUP BY t.id"
+                with self.subTest(select=select):
+                    try:
+                        PointedTests.compare(self, self.SCHEMA, select, self.statements())  # type: ignore[arg-type]
+                    except UnsupportedMaterializedViewError:
+                        continue  # a refusal is a decision, not a wrong result
+                    registered += 1
+        self.assertGreater(registered, 70, "most of the shapes register")
+
+
 class ReaderProjectionTests(unittest.TestCase):
     """The reader view of a grouped view projects the store's columns: an aggregate under a CAST of any type name registers
     and equals the live view (sixth review: ``CAST(MAX(a) AS DATE)`` and nine other type names were refused when the

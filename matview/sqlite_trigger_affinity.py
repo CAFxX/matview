@@ -333,7 +333,44 @@ class _Rewriter:
             return "NUMERIC"
         if isinstance(node, sqlglot_exp.Literal):
             return "TEXT"
+        results = self._results_of(node)
+        if results is not None:
+            return self._held_by_results(results)
         return "NUMERIC" if own in _NUMERIC else own
+
+    @staticmethod
+    def _results_of(node: sqlglot_exp.Expr) -> Optional[List[sqlglot_exp.Expr]]:
+        """The operands that ``node`` passes on as its value, as they are, where it is a ``CASE``, ``IIF`` or one of the
+        functions that pick one of their arguments (``COALESCE``, ``IFNULL``); None for any other expression."""
+        null = sqlglot_exp.Null()
+        if isinstance(node, sqlglot_exp.Case):
+            return [branch.args["true"] for branch in node.args["ifs"]] + [node.args.get("default") or null]
+        if not isinstance(node, sqlglot_exp.Anonymous):
+            return None
+        arguments = list(node.expressions)
+        name = node.name.upper()
+        if name in ("COALESCE", "IFNULL") and len(arguments) >= 2:
+            return arguments
+        if name == "IIF" and len(arguments) in (2, 3):
+            return [*arguments[1:], *([null] if len(arguments) == 2 else [])]
+        return None
+
+    def _held_by_results(self, results: List[sqlglot_exp.Expr]) -> str:
+        """The class of value that a ``COALESCE``, ``CASE`` or ``IIF`` of these results holds: the one all its results
+        hold (a result is passed on as it is, without a conversion of its own: ``COALESCE(t.i, 0)`` of an INTEGER column
+        holds a number or a text that is no number, as the column does), ``ANY`` where every result is NULL, and what no
+        conversion may assume (``NONE``) where the results differ or one is of a class nothing is known of."""
+        classes = set()
+        for result in results:
+            try:
+                own = self._affinities(result)[0]
+            except AffinityUnresolved:
+                return "NONE"
+            classes.add(self._held(result, own))
+        classes.discard("ANY")
+        if not classes:
+            return "ANY"
+        return classes.pop() if len(classes) == 1 else "NONE"
 
     def _converts_alike(
         self,

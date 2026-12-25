@@ -617,6 +617,37 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
                 self.assert_view_matches(conn, "mv", view, "after the writes")
 
 
+class PassedOnOperandCostTests(SqliteCostTestCase):
+    """A join on ``COALESCE(t.i, 0) = u.k`` or ``CASE WHEN t.i > 5 THEN t.g ELSE '0' END = u.w`` scans ``t`` for every
+    write to ``u`` (no index serves an expression). The operand holds the values of its columns and literals, which the
+    conversion of the original (to the affinity of ``u.k``, ``u.w``) does not change, so the scan evaluates it as it is:
+    the sixth review measured 114k and 185k steps for an insert into ``u`` at 10,000 rows where master takes 56k and 79k here,
+    because the rewrite converted a value that no conversion changes."""
+
+    SCHEMA = (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, g TEXT, nc TEXT COLLATE NOCASE);"
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER, w TEXT);"
+    )
+    VIEWS = (
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON COALESCE(t.i, 0) = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 70000),
+        ("SELECT t.nc AS a, COUNT(*) AS c FROM t JOIN u ON CASE WHEN t.i > 5 THEN t.g ELSE '0' END = u.w GROUP BY t.nc",
+         "INSERT INTO u VALUES (1, 7, '12')", 100000),
+        ("SELECT t.nc AS a, COUNT(*) AS c FROM t JOIN u ON IIF(t.i > 5, t.g, '0') = u.w GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, '12')", 100000),
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON IFNULL(t.i, 0) = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 70000),
+        ("SELECT t.nc AS a, COUNT(*) AS b FROM t JOIN u ON CASE WHEN t.i > 5 THEN t.i END = u.k GROUP BY t.nc", "INSERT INTO u VALUES (1, 7, 'x')", 100000),
+    )
+
+    def test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is(self) -> None:
+        for view, statement, bound in self.VIEWS:
+            with self.subTest(view=view):
+                conn = new_db(self.SCHEMA + "CREATE INDEX t_i ON t(i); CREATE INDEX u_k ON u(k);")
+                conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, i % 20, str(i % 50), f"a{i % 9}") for i in range(1, 10001)])
+                conn.commit()
+                MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+                self.assertLessEqual(vm_steps(conn, statement), bound, statement)
+                self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
+
 class TextKeyProbeCostTests(SqliteCostTestCase):
     """A write to the table of an untyped column ``u.x`` that a view joins to a TEXT column ``t.g`` probes ``t`` by that
     key. The original compares them without a conversion (two columns, neither numeric), the trigger row converts its
