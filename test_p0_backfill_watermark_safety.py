@@ -593,9 +593,9 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
 
     def test_backfill_unreferenced_rowid_update_on_text_pk_table(self) -> None:
         """On a SQLite TEXT PRIMARY KEY table (`wm_pk_col == 'rowid'`), UPDATE triggers
-        for aggregates, bag projections, and NOT NULL native-PK projections must omit
-        invalid `OF rowid`, guard via `OLD.rowid = NEW.rowid`, retract moved rows
-        without phantom retention when subsequently deleted, and remain exact."""
+        for aggregates, bag projections, and NOT NULL native-PK projections must list
+        `rowid, _rowid_, oid` in `OF`, guard via `OLD.rowid = NEW.rowid`, retract moved
+        rows without phantom retention when subsequently deleted, and remain exact."""
         self.conn.execute(
             "CREATE TABLE kv_text_pk (k TEXT PRIMARY KEY, grp TEXT NOT NULL, val INTEGER NOT NULL);"
         )
@@ -711,10 +711,17 @@ class BackfillWatermarkSafetyTests(unittest.TestCase):
             self.conn.execute("SELECT val FROM kv_nn_proj ORDER BY val;").fetchall(),
         )
 
+        import sqlglot
+
         for p in (plan_agg, p2, p3):
             au_ddls = [d for d in p.trigger_ddls if "_au" in d]
             self.assertTrue(au_ddls)
-            self.assertNotIn("AFTER UPDATE OF", au_ddls[0])
+            toks = [t.text.lower() for t in sqlglot.tokenize(au_ddls[0], read="sqlite")]
+            upd_idx = toks.index("update")
+            self.assertEqual(toks[upd_idx + 1], "of")
+            on_idx = toks.index("on", upd_idx + 2)
+            of_cols = {t for t in toks[upd_idx + 2 : on_idx] if t != ","}
+            self.assertTrue({"rowid", "_rowid_", "oid"} <= of_cols, of_cols)
             self.assertIn("OLD.rowid = NEW.rowid", au_ddls[0])
 
     def test_backfill_sqlite_without_rowid_shadowed_rowid_strict_and_desc_pk(self) -> None:

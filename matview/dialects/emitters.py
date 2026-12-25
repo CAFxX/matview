@@ -942,8 +942,6 @@ class DialectEmitMixin(MixinHost):
         # by the dialect's unchanged-column guard (SQLite and MySQL/MariaDB).
         implicit_rowid_aliases: List[str] = []
         seen_ref_cols = {c.lower() for c in ref_cols}
-        # A view that names the implicit rowid reads it, so an UPDATE of the rowid alone must maintain it too.
-        named_rowids = () if t_schema and t_schema.without_rowid else self._named_implicit_rowids()
         order_cols: List[str] = []
         order_rowid_aliases: List[str] = []
 
@@ -967,16 +965,17 @@ class DialectEmitMixin(MixinHost):
                 cols.append(key_col)
                 seen_ref_cols.add(k_low)
 
-        for key_col in [*(update_key_columns or ()), *named_rowids]:
+        for key_col in update_key_columns or ():
             _add_key_column(key_col, ref_cols, implicit_rowid_aliases)
         for key_col in sqlite_scan_order_columns or ():
             _add_key_column(key_col, order_cols, order_rowid_aliases)
+        restricted_cols = [*ref_cols, *order_cols]
         # SQLite fires "AFTER UPDATE OF cols" only when a listed column is in
-        # the SET list; a referenced generated column changes when the columns
-        # it is computed from do, so it disables the column filter (the WHEN
-        # guard below still skips rows whose referenced values are unchanged).
+        # the SET list; a referenced or scan-order generated column changes when
+        # the columns it is computed from do, so it disables the column filter
+        # (the WHEN guard below still skips rows whose watched values are unchanged).
         refs_generated = t_schema is not None and any(
-            (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in ref_cols
+            (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in restricted_cols
         )
         # `UPDATE t SET rowid = ...` (or `_rowid_`/`oid`) matches an `OF` list by
         # the name written in the SET list, never by the INTEGER PRIMARY KEY
@@ -986,17 +985,18 @@ class DialectEmitMixin(MixinHost):
             if t_schema is None or t_schema.without_rowid
             else [a for a in ("rowid", "_rowid_", "oid") if a not in schema_cols_by_lower]
         )
-        restricted_cols = [*ref_cols, *order_cols]
         upd_of_cols = list(restricted_cols)
-        if any((cd := schema_cols_by_lower.get(c.lower())) is not None and cd.is_rowid_alias for c in restricted_cols):
+        if (
+            any((cd := schema_cols_by_lower.get(c.lower())) is not None and cd.is_rowid_alias for c in restricted_cols)
+            or implicit_rowid_aliases
+            or order_rowid_aliases
+        ):
             upd_of_cols += rowid_names
         upd_of_clause = (
-            f" OF {', '.join(self._q(c) for c in upd_of_cols)}"
+            f" OF {', '.join(self._q(c) for c in dict.fromkeys(upd_of_cols))}"
             if ref_cols
             and self.dialect == Dialect.SQLITE
             and not refs_generated
-            and not implicit_rowid_aliases
-            and not order_rowid_aliases
             else ""
         )
         # The writer-probe guard rejects an unconfigured connection before a
@@ -1322,7 +1322,7 @@ class DialectEmitMixin(MixinHost):
             if self.engine_version.is_mariadb and t_schema is not None and ref_cols and changed_guard:
                 nonnull_key, nullable_uniques, has_nonkey_skip = self._mariadb_row_keys(t_schema)
                 if nonnull_key is not None:
-                    cmp_cols = _dedup_cols_ci([*nonnull_key, *ref_cols])
+                    cmp_cols = _dedup_cols_ci([*nonnull_key, *restricted_cols])
                     # A locking read: a consistent (snapshot) read here would open
                     # the statement's read view before the maintenance statements
                     # lock the backing rows, and MariaDB's snapshot isolation
@@ -1335,7 +1335,7 @@ class DialectEmitMixin(MixinHost):
                     applied = _keyed_count_zero_expr(nonnull_key, cmp_cols)
                 elif nullable_uniques or has_nonkey_skip:
                     all_uq_cols = _dedup_cols_ci([c for cols in nullable_uniques for c in cols])
-                    cmp_cols = _dedup_cols_ci([*all_uq_cols, *ref_cols])
+                    cmp_cols = _dedup_cols_ci([*all_uq_cols, *restricted_cols])
                     var_hash = hashlib.sha256(f"{p}|{log_vname}|{base_t}".encode("utf-8")).hexdigest()[:12]
                     bu_count_var = f"@__mv_oc_{var_hash}"
                     cmp_old_unkeyed = _cmp_old_expr(cmp_cols)
@@ -1365,7 +1365,7 @@ class DialectEmitMixin(MixinHost):
                         when_clauses: List[str] = []
                         for uq in nullable_uniques:
                             k_not_null = " AND ".join(f"OLD.{self._q(c)} IS NOT NULL" for c in uq)
-                            uq_cmp = _dedup_cols_ci([*uq, *ref_cols])
+                            uq_cmp = _dedup_cols_ci([*uq, *restricted_cols])
                             when_clauses.append(
                                 f"WHEN {k_not_null} THEN {_keyed_count_zero_expr(uq, uq_cmp)}"
                             )
