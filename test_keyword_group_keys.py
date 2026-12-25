@@ -44,8 +44,10 @@ from test_keyword_column_names import (
     KEYWORDS,
     KNOWN_BAD,
     MysqlServerMixin,
+    _FAMILY_DIALECT,
     _chunks,
     _quote,
+    measured_bare_unsafe_words,
     mysql_dsn,
 )
 
@@ -357,6 +359,25 @@ class QualifiedKeywordGroupKeys(unittest.TestCase):
             ]
             self.assertEqual(unclassified, [], dialect)
             self.assertIsNot(classify("t.k", lambda _node: column).kind, KeyKind.UNKNOWN, dialect)
+
+    def test_every_word_a_server_accepts_bare_is_a_qualifier_when_written_before_a_dot(self) -> None:
+        """Every word, not a sample: a word that no measured server version rejects as a bare name (the fixture is
+        what the servers said) is a table alias that qualifies a column in the view, so the key ``<word>.k`` cut out
+        of it reads as column ``k`` of that qualifier in every dialect, whether the tokenizer, the parser or neither
+        takes the word for a keyword (``connect_by_root`` is a name to the tokenizer and an operator to the parser)."""
+        rejected: dict[str, set[str]] = {}
+        for key, entry in measured_bare_unsafe_words().items():
+            rejected.setdefault(key.split(":")[0], set()).update(entry["words"])
+        for family, dialect in (("sqlite", Dialect.SQLITE), ("postgres", Dialect.POSTGRES), ("mariadb", Dialect.MYSQL)):
+            families = {f for f, d in _FAMILY_DIALECT.items() if d == dialect}
+            accepted = sorted({*KEYWORDS, *KNOWN_BAD} - set().union(*(rejected.get(f, set()) for f in families)))
+            self.assertGreater(len(accepted), 500, family)
+            unread = []
+            for word in accepted:
+                node = _read(f"{word}.k", dialect)
+                if not (isinstance(node, sqlglot_exp.Column) and node.table == word and node.name == "k"):
+                    unread.append(word)
+            self.assertEqual(unread, [], family)
 
     def test_a_keyword_is_quoted_on_either_side_of_a_dot_and_nowhere_else(self) -> None:
         """Exactly the keyword tokens next to a dot are quoted, in the spelling the server reads (PostgreSQL
