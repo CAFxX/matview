@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, List, Optional, Sequence, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
 
+from ..aggregate_semantics import call_name, iter_unordered_order_sensitive_calls
 from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
 from ..dialects.pg_statement import PgStatementBracket
@@ -15,8 +16,10 @@ from ..engines import (
     UnsupportedMaterializedViewError,
     _sqlglot_dialect,
 )
+from ..key_collation import mysql_collation_has_spelling_variants
 from ..name_binding import guard_mariadb_scratch_table, pg_dollar_quote
 from ..native_functions import query_has_unmodelled_call
+from ..planner_exact_routing import _ALGEBRAIC_AGGREGATE_NAMES
 from ..logical_ir import (
     IncrementalBackfillSpec,
     MaterializedViewPlan,
@@ -38,6 +41,384 @@ class Tier3Mixin(MixinHost):
         """PL/pgSQL ``EXECUTE`` of ``sql`` (planned at every execution, never
         cached), dollar-quoted with a tag that does not occur in ``sql``."""
         return f"EXECUTE {pg_dollar_quote(sql, '__mv_q')};"
+
+    def _cols_have_nonbinary_collation(self, col_names_lower: Set[str]) -> bool:
+        """Whether any column in ``col_names_lower`` on any trigger source uses a
+        collation with spelling variants (where distinct/group/min/max tie-breaking
+        depends on scan order)."""
+        if not col_names_lower:
+            return False
+        for t_name in self._trigger_sources():
+            ts = self._schemas_lower.get(t_name.lower())
+            if ts is None:
+                continue
+            for c in ts.columns.values():
+                if c.name.lower() not in col_names_lower:
+                    continue
+                coll = (c.collation or "").upper()
+                if self.dialect == Dialect.SQLITE:
+                    if coll and coll != "BINARY":
+                        return True
+                elif self.dialect == Dialect.MYSQL:
+                    if coll:
+                        if mysql_collation_has_spelling_variants(coll):
+                            return True
+                    else:
+                        try:
+                            dt = sqlglot_exp.DataType.build(c.data_type, dialect="mysql")
+                        except Exception:
+                            return True
+                        if dt.this in sqlglot_exp.DataType.TEXT_TYPES:
+                            return True
+        return False
+
+    def _scope_order_keys_cover_every_pk(
+        self,
+        scope: sqlglot_exp.Expr,
+        keys: Sequence[sqlglot_exp.Expr],
+        *,
+        is_root: bool = False,
+        cte_names: Optional[Set[str]] = None,
+    ) -> bool:
+        """Whether ``keys`` form a total order over every base table in ``scope``'s
+        own FROM/JOIN clause (falling back to False for CTEs, derived tables,
+        keyless tables, or SQLite tables whose PK column is nullable)."""
+        if (
+            is_root
+            and not self.view.has_cte
+            and not self.view.has_subquery_in_from
+            and not self.view.has_compound_set_op
+        ):
+            return self._order_keys_cover_every_primary_key(keys)
+        if not isinstance(scope, sqlglot_exp.Select):
+            return False
+        sources: List[sqlglot_exp.Table] = []
+        from_clause = scope.args.get("from_") or scope.args.get("from")
+        if isinstance(from_clause, sqlglot_exp.From):
+            src = from_clause.this
+            if not isinstance(src, sqlglot_exp.Table):
+                return False
+            sources.append(src)
+        for join in scope.args.get("joins") or ():
+            if not isinstance(join, sqlglot_exp.Join) or not isinstance(join.this, sqlglot_exp.Table):
+                return False
+            sources.append(join.this)
+        if not sources:
+            return False
+        key_cols = [k for k in keys if isinstance(k, sqlglot_exp.Column)]
+        single = len(sources) == 1
+        for tbl in sources:
+            t_low = tbl.name.lower()
+            if cte_names and t_low in cte_names:
+                return False
+            ts = self._schemas_lower.get(t_low)
+            if ts is None:
+                return False
+            cols_by_low = {c.name.lower(): c for c in ts.columns.values()}
+            pk_cols = [c.name.lower() for c in ts.columns.values() if c.primary_key]
+            if not pk_cols:
+                pk_cols = [c.lower() for c in ts.pk_columns]
+            if not pk_cols:
+                return False
+            if self.dialect == Dialect.SQLITE and not all(
+                (cd := cols_by_low.get(pk)) is not None and (cd.is_rowid_alias or cd.not_null)
+                for pk in pk_cols
+            ):
+                return False
+            alias_low = (tbl.alias_or_name or tbl.name).lower()
+            covered = {
+                kc.name.lower()
+                for kc in key_cols
+                if (not kc.table and single) or kc.table.lower() == alias_low
+            }
+            if not all(pk in covered for pk in pk_cols):
+                return False
+        return True
+
+    @staticmethod
+    def _is_one_row_aggregate_select(sel: sqlglot_exp.Select) -> bool:
+        """Whether ``sel`` is an ungrouped aggregate SELECT (returns at most 1 row)."""
+        if sel.args.get("group") is not None:
+            return False
+        if sel.find(sqlglot_exp.Window) is not None:
+            return False
+        for expr in sel.expressions:
+            for agg in expr.find_all(sqlglot_exp.AggFunc):
+                if agg.find_ancestor(sqlglot_exp.Select) is sel:
+                    return True
+        return False
+
+    @staticmethod
+    def _distinct_setop_order_is_total(
+        setop: sqlglot_exp.SetOperation,
+        order_keys: Sequence[sqlglot_exp.Expr],
+    ) -> bool:
+        """Whether ``order_keys`` cover every output column of a distinct set
+        operation (``UNION`` / ``INTERSECT`` / ``EXCEPT`` without ``ALL``), so no
+        two distinct output rows can tie on ``ORDER BY``."""
+        if not setop.args.get("distinct"):
+            return False
+        # Find the leftmost leaf SELECT to know output arity and column names.
+        left: Optional[sqlglot_exp.Expr] = setop.this
+        while isinstance(left, sqlglot_exp.SetOperation):
+            left = left.this
+        if not isinstance(left, sqlglot_exp.Select) or not left.expressions:
+            return False
+        if any(isinstance(e, sqlglot_exp.Star) or e.find(sqlglot_exp.Star) is not None for e in left.expressions):
+            return False
+        arity = len(left.expressions)
+        name_to_pos: dict[str, int] = {}
+        for idx, expr in enumerate(left.expressions, start=1):
+            alias = expr.alias_or_name
+            if alias:
+                name_to_pos.setdefault(alias.lower(), idx)
+        covered: Set[int] = set()
+        for k in order_keys:
+            if isinstance(k, sqlglot_exp.Literal) and k.is_int:
+                pos = int(k.this)
+                if 1 <= pos <= arity:
+                    covered.add(pos)
+            elif isinstance(k, sqlglot_exp.Column) and not k.table:
+                pos = name_to_pos.get(k.name.lower())
+                if pos is not None:
+                    covered.add(pos)
+        return len(covered) == arity
+
+    def _window_is_order_sensitive(
+        self,
+        win: sqlglot_exp.Window,
+        sg_d: str,
+        cte_names: Set[str],
+        root_ast: sqlglot_exp.Expr,
+    ) -> bool:
+        """Whether ``win`` can produce different values under a different scan
+        order among equal-``ORDER BY`` peers."""
+        # Tie-insensitive ranking/aggregate functions without a ROWS frame do not
+        # depend on scan order among equal-ORDER BY peers.
+        _TIE_INSENSITIVE_WIN_FUNCS = frozenset(
+            {"RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST", "COUNT", "MIN", "MAX"}
+        )
+        spec = win.args.get("spec")
+        has_rows_frame = isinstance(spec, sqlglot_exp.WindowSpec) and (
+            (spec.args.get("kind") or "").upper() == "ROWS"
+        )
+        func: Optional[sqlglot_exp.Expr] = win.this if isinstance(win.this, sqlglot_exp.Expr) else None
+        while isinstance(func, (sqlglot_exp.Filter, sqlglot_exp.IgnoreNulls, sqlglot_exp.RespectNulls)):
+            func = func.this if isinstance(func.this, sqlglot_exp.Expr) else None
+        fname = call_name(func, sg_d) if func is not None else ""
+        if not has_rows_frame and fname in _TIE_INSENSITIVE_WIN_FUNCS:
+            return False
+        enclosing_sel = win.find_ancestor(sqlglot_exp.Select)
+        if not isinstance(enclosing_sel, sqlglot_exp.Select):
+            return True
+        keys: List[sqlglot_exp.Expr] = [
+            p for p in (win.args.get("partition_by") or ()) if isinstance(p, sqlglot_exp.Expr)
+        ]
+        order_node = win.args.get("order")
+        if isinstance(order_node, sqlglot_exp.Order):
+            keys.extend(
+                o.this
+                for o in order_node.expressions
+                if isinstance(o, sqlglot_exp.Ordered) and isinstance(o.this, sqlglot_exp.Expr)
+            )
+        if not keys:
+            return True
+        return not self._scope_order_keys_cover_every_pk(
+            enclosing_sel, keys, is_root=(enclosing_sel is root_ast), cte_names=cte_names
+        )
+
+    def _tier3_needs_scan_order_watch(self) -> bool:
+        """Whether this tier-3 view is NOT proven order-insensitive on SQLite or
+        MySQL/MariaDB (or explicitly reads SQLite's implicit rowid).
+
+        Order-insensitive tier-3 views (e.g. ``SELECT g, COUNT(*) FROM t GROUP BY g
+        UNION ALL SELECT -1, 0`` over binary/integer columns, ``SELECT COUNT(g)
+        FROM t LIMIT 1``, tie-insensitive ``RANK() OVER (ORDER BY v)``, or
+        totally-ordered ``ROW_NUMBER() OVER (ORDER BY id)``) do not depend on
+        physical or index scan order and must keep their narrow referenced-column
+        UPDATE guards so updates to unreferenced indexed columns stay O(1).
+        """
+        if self.dialect == Dialect.POSTGRES:
+            return False
+        if self.dialect == Dialect.SQLITE and self._named_implicit_rowids():
+            return True
+        if self.view.unclassified_functions:
+            return True
+        q_ast = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
+        if q_ast is None:
+            return True
+        sg_d = _sqlglot_dialect(self.dialect)
+        native_aggs = self._native_aggregate_names()
+        cte_names: Set[str] = {
+            cte.alias.lower() for cte in q_ast.find_all(sqlglot_exp.CTE) if cte.alias
+        }
+        _ORDER_SENSITIVE_FLOAT_AGG_NAMES = frozenset(
+            {"TOTAL", "VAR_POP", "VAR_SAMP", "VARIANCE", "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP"}
+        )
+        # 1. Unordered order-sensitive aggregates, opaque/custom aggregates, or
+        #    SUM/AVG/TOTAL/VAR/STDDEV (float/overflow order-sensitive) in any
+        #    SELECT scope, judging each scope against its own FROM tables.
+        for sel in q_ast.find_all(sqlglot_exp.Select):
+            is_root_sel = sel is q_ast
+            scopes: List[sqlglot_exp.Expr] = list(sel.expressions)
+            having = sel.args.get("having")
+            if isinstance(having, sqlglot_exp.Expr):
+                scopes.append(having)
+            for scope_expr in scopes:
+                for call in iter_unordered_order_sensitive_calls(
+                    scope_expr,
+                    lambda keys, _call=None, _sel=sel, _root=is_root_sel: self._scope_order_keys_cover_every_pk(
+                        _sel, keys, is_root=_root, cte_names=cte_names
+                    ),
+                    native_aggs,
+                    sg_d,
+                ):
+                    if call_name(call, sg_d) not in _ALGEBRAIC_AGGREGATE_NAMES:
+                        return True
+                for agg in scope_expr.find_all(
+                    sqlglot_exp.Sum,
+                    sqlglot_exp.Avg,
+                    sqlglot_exp.Variance,
+                    sqlglot_exp.VariancePop,
+                    sqlglot_exp.Stddev,
+                    sqlglot_exp.StddevPop,
+                    sqlglot_exp.StddevSamp,
+                    sqlglot_exp.Anonymous,
+                ):
+                    if not isinstance(agg, sqlglot_exp.Anonymous) or call_name(agg, sg_d) in _ORDER_SENSITIVE_FLOAT_AGG_NAMES:
+                        return True
+        # 2. Order-sensitive window functions (skip tie-insensitive windows like
+        #    RANK() without a ROWS frame and windows totally ordered by PK).
+        for win in q_ast.find_all(sqlglot_exp.Window):
+            if self._window_is_order_sensitive(win, sg_d, cte_names, q_ast):
+                return True
+        # 3. LIMIT / OFFSET / FETCH where scan order can reach the result:
+        #    skip EXISTS (... LIMIT 1), one-row ungrouped aggregates, and
+        #    distinct set-operations whose ORDER BY covers every output column.
+        for lim in q_ast.find_all(sqlglot_exp.Limit, sqlglot_exp.Offset, sqlglot_exp.Fetch):
+            parent = lim.parent
+            if not isinstance(parent, sqlglot_exp.Expr):
+                return True
+            subq = parent.parent
+            if isinstance(subq, sqlglot_exp.Exists) or (
+                isinstance(subq, sqlglot_exp.Subquery) and isinstance(subq.parent, sqlglot_exp.Exists)
+            ):
+                continue
+            if isinstance(parent, sqlglot_exp.Select) and self._is_one_row_aggregate_select(parent):
+                continue
+            order_node = parent.args.get("order")
+            if not isinstance(order_node, sqlglot_exp.Order):
+                return True
+            order_keys = [
+                o.this
+                for o in order_node.expressions
+                if isinstance(o, sqlglot_exp.Ordered) and isinstance(o.this, sqlglot_exp.Expr)
+            ]
+            if not order_keys:
+                return True
+            if isinstance(parent, sqlglot_exp.SetOperation):
+                if not self._distinct_setop_order_is_total(parent, order_keys):
+                    return True
+            elif not self._scope_order_keys_cover_every_pk(
+                parent, order_keys, is_root=(parent is q_ast), cte_names=cte_names
+            ):
+                return True
+        # 4. Non-binary collation on columns actually read by DISTINCT, non-ALL
+        #    set operations (including nested set-op arms and derived tables),
+        #    GROUP BY (resolving ordinals and aliases), MIN, or MAX.
+        tie_exprs: List[sqlglot_exp.Expr] = []
+        for sel in q_ast.find_all(sqlglot_exp.Select):
+            if sel.args.get("distinct") is not None:
+                tie_exprs.extend(sel.expressions)
+            grp = sel.args.get("group")
+            if isinstance(grp, sqlglot_exp.Group):
+                alias_map: dict[str, sqlglot_exp.Expr] = {
+                    e.alias.lower(): e.this
+                    for e in sel.expressions
+                    if isinstance(e, sqlglot_exp.Alias) and e.alias and isinstance(e.this, sqlglot_exp.Expr)
+                }
+                for ge in grp.expressions:
+                    if isinstance(ge, sqlglot_exp.Literal) and ge.is_int:
+                        pos = int(ge.this)
+                        if 1 <= pos <= len(sel.expressions):
+                            tie_exprs.append(sel.expressions[pos - 1])
+                            continue
+                    if isinstance(ge, sqlglot_exp.Column) and not ge.table and ge.name.lower() in alias_map:
+                        tie_exprs.append(alias_map[ge.name.lower()])
+                    tie_exprs.append(ge)
+        for agg in q_ast.find_all(sqlglot_exp.Min, sqlglot_exp.Max):
+            if isinstance(agg.this, sqlglot_exp.Expr):
+                tie_exprs.append(agg.this)
+        for setop in q_ast.find_all(sqlglot_exp.Union, sqlglot_exp.Intersect, sqlglot_exp.Except):
+            if setop.args.get("distinct"):
+                for arm in (setop.this, setop.expression):
+                    if isinstance(arm, sqlglot_exp.Expr):
+                        for arm_sel in arm.find_all(sqlglot_exp.Select):
+                            tie_exprs.extend(arm_sel.expressions)
+        if tie_exprs:
+            tie_cols: Set[str] = set()
+            has_star = False
+            for te in tie_exprs:
+                if te.find(sqlglot_exp.Collate) is not None:
+                    return True
+                if isinstance(te, sqlglot_exp.Star) or te.find(sqlglot_exp.Star) is not None:
+                    has_star = True
+                for col in te.find_all(sqlglot_exp.Column):
+                    tie_cols.add(col.name.lower())
+            if has_star:
+                for col in q_ast.find_all(sqlglot_exp.Column):
+                    tie_cols.add(col.name.lower())
+                if not tie_cols:
+                    for t_name in self._trigger_sources():
+                        ts = self._schemas_lower.get(t_name.lower())
+                        if ts is not None:
+                            tie_cols.update(c.lower() for c in ts.columns)
+            if self._cols_have_nonbinary_collation(tie_cols):
+                return True
+        return False
+
+    def _tier3_scan_order_columns(self, base_t: str) -> List[str]:
+        """Columns whose UPDATE can change the physical or index scan order of
+        ``base_t`` on SQLite or MySQL/MariaDB without touching a column read by
+        the view: the primary key, SQLite's implicit rowid (when there is no
+        rowid alias), and every column referenced by an index key or partial-index
+        WHERE predicate. Every view naming an implicit rowid that VACUUM may
+        renumber is a full refresh, so this list is also what makes
+        ``UPDATE t SET rowid = ...`` maintain a view that reads that rowid.
+
+        PostgreSQL uses statement-level triggers without column guards, so it
+        needs no scan-order column list.
+        """
+        if not self._tier3_needs_scan_order_watch():
+            return []
+        ts = self._schemas_lower.get(base_t.lower())
+        if ts is None:
+            return []
+        by_lower = {name.lower(): name for name in ts.columns}
+        cols = [c.name for c in ts.columns.values() if c.primary_key] + list(ts.pk_columns)
+        for ix in ts.indexes:
+            cols += [col for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]
+            if ix.where_clause:
+                try:
+                    where = parse_sql_ast(ix.where_clause, dialect=self.dialect)
+                except Exception:
+                    # Unparsed predicate: watch every column (an over-approximation
+                    # costs only refreshes), and still add the implicit rowid below.
+                    cols += list(ts.columns)
+                    continue
+                if where is not None:
+                    cols += [
+                        by_lower[c.name.lower()]
+                        for c in where.find_all(sqlglot_exp.Column)
+                        if c.name.lower() in by_lower
+                    ]
+        if (
+            self.dialect == Dialect.SQLITE
+            and not ts.without_rowid
+            and not any(c.is_rowid_alias for c in ts.columns.values())
+        ):
+            cols += [a for a in ("rowid", "_rowid_", "oid") if a not in by_lower][:1]
+        return list(dict.fromkeys(by_lower.get(c.lower(), c) for c in cols))
 
     def _compile_tier3_atomic_sync(self) -> MaterializedViewPlan:
         view_name = self.view.view_name
@@ -348,6 +729,7 @@ class Tier3Mixin(MixinHost):
                 pg_ad_body=pg_refresh,
                 pg_au_body=pg_refresh,
                 pg_bracket=pg_bracket,
+                sqlite_scan_order_columns=self._tier3_scan_order_columns(ref_table),
                 mysql_statement_guard=self._mysql_cross_source_join_guard(),
             )
             trigger_ddls.extend(t_ddls)

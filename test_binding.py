@@ -2359,6 +2359,589 @@ class WindowKeywordClauseTests(unittest.TestCase):
                     self._check_native_batch(h, views[first : first + self._NATIVE_BATCH])
 
 
+class OrderSensitiveFullRefreshUpdateTests(unittest.TestCase):
+    """H23-02: order-sensitive tier-3 full refreshes on SQLite and MySQL/MariaDB
+    must watch each trigger source's scan-order columns (PK, implicit rowid, and
+    index key / partial-index WHERE columns) so scan-order-changing UPDATEs stay
+    exact against the live view, while order-insensitive tier-3 views and updates
+    to unreferenced, unindexed columns still skip the refresh."""
+
+    @staticmethod
+    def _sqlite_trigger_watched_columns(ddl: str) -> tuple[set[str], set[str]]:
+        """Extract (OF-list columns, WHEN-clause OLD/NEW columns) from a SQLite
+        UPDATE trigger DDL using sqlglot tokenization and AST parsing."""
+        import sqlglot
+        from sqlglot import exp as sg_exp
+        from matview.sql_frontend import parse_sql_ast
+
+        toks = sqlglot.tokenize(ddl, read="sqlite")
+        of_cols: set[str] = set()
+        for i, tok in enumerate(toks):
+            if tok.text.upper() == "UPDATE" and i + 1 < len(toks) and toks[i + 1].text.upper() == "OF":
+                j = i + 2
+                while j < len(toks) and toks[j].text.upper() != "ON":
+                    if toks[j].text != ",":
+                        of_cols.add(toks[j].text.lower())
+                    j += 1
+                break
+        when_cols: set[str] = set()
+        when_idx = next((i for i, t in enumerate(toks) if t.text.upper() == "WHEN"), None)
+        begin_idx = next((i for i, t in enumerate(toks) if t.text.upper() == "BEGIN"), None)
+        if when_idx is not None and begin_idx is not None and when_idx < begin_idx:
+            when_sql = ddl[toks[when_idx].end + 1 : toks[begin_idx].start].strip()
+            when_ast = parse_sql_ast(when_sql, dialect=Dialect.SQLITE)
+            if when_ast is not None:
+                for col in when_ast.find_all(sg_exp.Column):
+                    if col.table.lower() in ("old", "new"):
+                        when_cols.add(col.name.lower())
+        return of_cols, when_cols
+
+    def test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        # 1. Live SQLite DDL check via sqlglot tokens/AST + behavioral total_changes
+        # check: watched columns include referenced (g, v) + PK (id) + index entry
+        # (w) + partial-index WHERE (p), and exclude unreferenced, unindexed (u).
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT, p INT, u INT)")
+            conn.execute("CREATE INDEX tw ON t(g, w)")
+            conn.execute("CREATE INDEX tp ON t(g) WHERE p > 0")
+            conn.execute("INSERT INTO t VALUES (1, 1, 10, 1, 1, 0), (2, 1, 20, 2, 1, 0)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view("CREATE VIEW mv_gc AS SELECT g, group_concat(v) AS a FROM t GROUP BY g")
+            by_name = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+            bu_ddl = next(ddl for name, ddl in by_name.items() if name.endswith("__t_bu"))
+            au_ddl = next(ddl for name, ddl in by_name.items() if name.endswith("__t_au"))
+            bu_of, _ = self._sqlite_trigger_watched_columns(bu_ddl)
+            au_of, au_when = self._sqlite_trigger_watched_columns(au_ddl)
+            for col in ("g", "v", "id", "w", "p"):
+                self.assertIn(col, bu_of)
+                self.assertIn(col, au_of)
+                self.assertIn(col, au_when)
+            self.assertNotIn("u", bu_of)
+            self.assertNotIn("u", au_of)
+            self.assertNotIn("u", au_when)
+            before = conn.total_changes
+            conn.execute("UPDATE t SET u = 99 WHERE id = 2")
+            conn.commit()
+            self.assertEqual(conn.total_changes - before, 1, "unindexed unreferenced UPDATE must skip refresh")
+        finally:
+            conn.close()
+
+        # 2. Implicit-rowid table (no declared PK): OF list keeps rowid/_rowid_/oid
+        # (so unindexed u updates skip the trigger) and SET rowid/oid stays exact.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t_nr (g INT, v INT, u INT)")
+            conn.execute("INSERT INTO t_nr VALUES (1, 10, 0), (1, 20, 0)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view("CREATE VIEW mv_nr AS SELECT g, group_concat(v) AS a FROM t_nr GROUP BY g")
+            conn.execute("CREATE VIEW live_nr AS SELECT g, group_concat(v) AS a FROM t_nr GROUP BY g")
+            conn.commit()
+            by_name = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+            au_ddl = next(ddl for name, ddl in by_name.items() if name.endswith("__t_nr_au"))
+            au_of, au_when = self._sqlite_trigger_watched_columns(au_ddl)
+            self.assertIn("rowid", au_of)
+            self.assertIn("_rowid_", au_of)
+            self.assertIn("oid", au_of)
+            self.assertIn("rowid", au_when)
+            self.assertNotIn("u", au_of)
+            self.assertNotIn("u", au_when)
+            before = conn.total_changes
+            conn.execute("UPDATE t_nr SET u = 99 WHERE rowid = 1")
+            conn.commit()
+            self.assertEqual(conn.total_changes - before, 1, "implicit-rowid table must skip unindexed UPDATE")
+            conn.execute("UPDATE t_nr SET rowid = 10 WHERE rowid = 1")
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_nr ORDER BY g").fetchall(),
+                conn.execute("SELECT * FROM live_nr ORDER BY g").fetchall(),
+            )
+        finally:
+            conn.close()
+
+        # 3. Order-insensitive tier-3 views must keep narrow guards even when an
+        # unrelated column has a non-binary collation, or when LIMIT is over a
+        # one-row aggregate, inside EXISTS, or totally ordered by the subquery's PK.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT, name TEXT COLLATE NOCASE)"
+            )
+            conn.execute("CREATE INDEX tw ON t(w)")
+            conn.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, k INT)")
+            conn.execute("INSERT INTO t VALUES (1, 1, 10, 1, 'a'), (2, 1, 20, 2, 'A')")
+            conn.execute("INSERT INTO s VALUES (1, 1), (2, 2)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            order_insensitive_views = [
+                ("mv_det_ua", "SELECT g, COUNT(*) AS n FROM t GROUP BY g UNION ALL SELECT -1, 0"),
+                ("mv_det_u", "SELECT g, COUNT(*) AS n FROM t GROUP BY g UNION SELECT -1, 0"),
+                ("mv_det_lim_agg", "SELECT COUNT(g) AS n FROM t LIMIT 1"),
+                ("mv_det_exists_lim", "SELECT k FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.g = s.k LIMIT 1)"),
+                ("mv_det_in_pk_lim", "SELECT k FROM s WHERE k IN (SELECT g FROM t ORDER BY id LIMIT 3)"),
+                ("mv_det_win_rn_pk", "SELECT v, row_number() OVER (ORDER BY id) AS rn FROM t"),
+                ("mv_det_win_rank", "SELECT v, rank() OVER (ORDER BY v) AS r FROM t"),
+                ("mv_det_union_lim", "SELECT v FROM t WHERE g = 1 UNION SELECT v FROM t WHERE g = 2 ORDER BY 1 LIMIT 5"),
+            ]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for vname, vsel in order_insensitive_views:
+                    mgr.register_view(f"CREATE VIEW {vname} AS {vsel}")
+            before = conn.total_changes
+            conn.execute("UPDATE t SET w = w + 1")
+            conn.commit()
+            self.assertEqual(
+                conn.total_changes - before,
+                2,
+                "order-insensitive tier-3 views must skip refresh on unreferenced indexed column UPDATE",
+            )
+        finally:
+            conn.close()
+
+        # 3b. Nested scopes: keyless inner table, nullable SQLite PK, CTE shadowing
+        # a base table, and nested self-join qualifier matching.
+        for label, ddl_stmts, seed_stmts, sel, upd_stmt in (
+            (
+                "nested_lim_nopk",
+                ("CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)", "CREATE TABLE t (id INT, g INT, v INT)"),
+                ("INSERT INTO s VALUES (1, 1)", "INSERT INTO t VALUES (5, 1, 10), (5, 1, 20)"),
+                "SELECT s.x, (SELECT v FROM t WHERE t.g = s.x ORDER BY id LIMIT 1) AS fv FROM s",
+                "UPDATE t SET rowid = 100 WHERE v = 10",
+            ),
+            (
+                "nested_gc_nopk",
+                ("CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)", "CREATE TABLE t (id INT, g INT, v INT)"),
+                ("INSERT INTO s VALUES (1, 1)", "INSERT INTO t VALUES (5, 1, 10), (5, 1, 20)"),
+                "SELECT s.x, (SELECT group_concat(v ORDER BY id) FROM t WHERE t.g = s.x) AS gc FROM s",
+                "UPDATE t SET rowid = 100 WHERE v = 10",
+            ),
+            (
+                "nested_nullable_pk_gc",
+                ("CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)", "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)"),
+                ("INSERT INTO s VALUES (1, 1)", "INSERT INTO t VALUES (NULL, 1, 10), (NULL, 1, 20)"),
+                "SELECT s.x, (SELECT group_concat(v ORDER BY id) FROM t WHERE t.g = s.x) AS gc FROM s",
+                "UPDATE t SET rowid = 100 WHERE v = 10",
+            ),
+            (
+                "nested_nullable_pk_lim",
+                ("CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)",),
+                ("INSERT INTO t VALUES (NULL, 1, 10), (NULL, 1, 20)",),
+                "SELECT v FROM (SELECT v FROM t ORDER BY id LIMIT 1) d",
+                "UPDATE t SET rowid = 100 WHERE v = 10",
+            ),
+            (
+                "nested_nullable_pk_in",
+                ("CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)", "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)"),
+                ("INSERT INTO s VALUES (1, 1), (2, 2)", "INSERT INTO t VALUES (NULL, 1, 10), (NULL, 1, 20)"),
+                "SELECT x FROM s WHERE x IN (SELECT v / 10 FROM t ORDER BY id LIMIT 1)",
+                "UPDATE t SET rowid = 100 WHERE v = 10",
+            ),
+            (
+                "cte_shadows_base_table",
+                ("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)", "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INT)"),
+                ("INSERT INTO t2 VALUES (1, 10), (2, 20)",),
+                "WITH t AS (SELECT v, 1 AS id FROM t2) SELECT v FROM t ORDER BY id LIMIT 1",
+                "UPDATE t2 SET id = 10 WHERE id = 1",
+            ),
+            (
+                "nested_self_join_qualifier",
+                (
+                    "CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)",
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT)",
+                    "CREATE INDEX tw ON t(g, w)",
+                ),
+                ("INSERT INTO s VALUES (1, 1)", "INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2)"),
+                "SELECT s.x, (SELECT group_concat(b.v ORDER BY a.id) FROM t a JOIN t b ON a.g = b.g WHERE a.g = s.x) AS gc FROM s",
+                "UPDATE t SET w = 0 WHERE id = 2",
+            ),
+        ):
+            with self.subTest(shape=label):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    for stmt in (*ddl_stmts, *seed_stmts):
+                        conn.execute(stmt)
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv_{label} AS {sel}")
+                    conn.execute(f"CREATE VIEW live_{label} AS {sel}")
+                    conn.commit()
+                    conn.execute(upd_stmt)
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute(f"SELECT * FROM mv_{label}").fetchall(),
+                        conn.execute(f"SELECT * FROM live_{label}").fetchall(),
+                    )
+                finally:
+                    conn.close()
+
+        # 4. Declared `rowid` column: implicit rowid is accessed via `_rowid_`/`oid`,
+        # not the declared `rowid` column.
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t_dr (rowid INT, g INT, v INT, u INT)")
+            conn.execute("INSERT INTO t_dr VALUES (1, 1, 10, 0), (2, 1, 20, 0)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view("CREATE VIEW mv_dr AS SELECT g, group_concat(v) AS a FROM t_dr GROUP BY g")
+            conn.execute("CREATE VIEW live_dr AS SELECT g, group_concat(v) AS a FROM t_dr GROUP BY g")
+            conn.commit()
+            conn.execute("UPDATE t_dr SET oid = 100 WHERE v = 10")
+            conn.commit()
+            self.assertEqual(
+                conn.execute("SELECT * FROM mv_dr ORDER BY g").fetchall(),
+                conn.execute("SELECT * FROM live_dr ORDER BY g").fetchall(),
+            )
+        finally:
+            conn.close()
+
+        # 5. Generated index column (both VIRTUAL and STORED): updating the base
+        # column feeding the indexed generated column must refresh the view.
+        for gen_kind in ("VIRTUAL", "STORED"):
+            with self.subTest(gen_kind=gen_kind):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute(
+                        f"CREATE TABLE t_gen (id INTEGER PRIMARY KEY, g INT, v INT, w INT, "
+                        f"gw INT GENERATED ALWAYS AS (-w) {gen_kind}, u INT)"
+                    )
+                    conn.execute("CREATE INDEX tg ON t_gen(g, gw, v)")
+                    conn.execute("INSERT INTO t_gen (id, g, v, w, u) VALUES (1, 1, 10, 1, 0), (2, 1, 20, 2, 0)")
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view("CREATE VIEW mv_gen AS SELECT g, group_concat(v) AS a FROM t_gen GROUP BY g")
+                    conn.execute("CREATE VIEW live_gen AS SELECT g, group_concat(v) AS a FROM t_gen GROUP BY g")
+                    conn.commit()
+                    conn.execute("UPDATE t_gen SET w = 100 WHERE id = 1")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM mv_gen ORDER BY g").fetchall(),
+                        conn.execute("SELECT * FROM live_gen ORDER BY g").fetchall(),
+                    )
+                finally:
+                    conn.close()
+
+        # 6. Native SQLite differential regressions covering every tier-3 shape
+        # across PK update, secondary-index update, unindexed column update,
+        # INSERT, DELETE, and ROLLBACK.
+        shapes = [
+            ("gc_direct", "SELECT g, group_concat(v) AS a FROM t GROUP BY g"),
+            ("gc_derived", "SELECT g, a FROM (SELECT g, group_concat(v) AS a FROM t GROUP BY g) AS d"),
+            ("limit_derived", "SELECT v FROM (SELECT v FROM t LIMIT 1) AS d"),
+            ("gc_cte", "WITH c AS (SELECT g, group_concat(v) AS a FROM t GROUP BY g) SELECT g, a FROM c"),
+            ("gc_union_all", "SELECT g, group_concat(v) AS a FROM t GROUP BY g UNION ALL SELECT 99, 'x'"),
+            (
+                "gc_recursive_cte",
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) "
+                "SELECT n, (SELECT group_concat(v) FROM t WHERE g = r.n) AS a FROM r",
+            ),
+            ("order_ties_limit_derived", "SELECT g, v FROM (SELECT g, v FROM t ORDER BY g LIMIT 1) AS d"),
+            ("correlated_scalar_subq", "SELECT id, (SELECT group_concat(v) FROM t t2 WHERE t2.g = t.g) AS a FROM t"),
+            ("win_rn_empty", "SELECT v, row_number() OVER () AS rn FROM t"),
+            ("win_rn_ties", "SELECT g, v, row_number() OVER (ORDER BY g) AS rn FROM t"),
+            ("win_fv_ties", "SELECT g, v, first_value(v) OVER (ORDER BY g) AS fv FROM t"),
+            ("win_gc_empty", "SELECT v, group_concat(v) OVER () AS gc FROM t"),
+        ]
+        for with_idx in (False, True):
+            for label, sel in shapes:
+                with self.subTest(with_idx=with_idx, shape=label):
+                    conn = sqlite3.connect(":memory:")
+                    try:
+                        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT, u INT)")
+                        if with_idx:
+                            conn.execute("CREATE INDEX tw ON t(g, w)")
+                        conn.execute(
+                            "INSERT INTO t VALUES (1, 1, 10, 1, 0), (2, 1, 20, 2, 0), "
+                            "(5, 2, 30, 3, 0), (6, 2, 40, 4, 0)"
+                        )
+                        conn.commit()
+                        mgr = MaterializedViewManager(conn)
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            mgr.register_view(f"CREATE VIEW mv_{label} AS {sel}")
+                        conn.execute(f"CREATE VIEW live_{label} AS {sel}")
+                        conn.commit()
+
+                        def _exact_rows(rows: list[tuple[object, ...]]) -> list[tuple[tuple[str, object], ...]]:
+                            typed = [tuple((type(x).__name__, x) for x in r) for r in rows]
+                            return sorted(typed, key=lambda r: tuple((t, v is None, str(v)) for t, v in r))
+
+                        def _eq(step: str) -> None:
+                            mv_rows = _exact_rows(conn.execute(f"SELECT * FROM mv_{label}").fetchall())
+                            live_rows = _exact_rows(conn.execute(f"SELECT * FROM live_{label}").fetchall())
+                            self.assertEqual(mv_rows, live_rows, f"{label} with_idx={with_idx} {step}")
+
+                        _eq("initial")
+                        conn.execute("UPDATE t SET id = 100 WHERE id = 1")
+                        conn.commit()
+                        _eq("pk_update")
+                        conn.execute("UPDATE t SET w = 0 WHERE id = 2")
+                        conn.commit()
+                        _eq("idx_col_update")
+                        conn.execute("UPDATE t SET u = 99 WHERE id = 2")
+                        conn.commit()
+                        _eq("unindexed_col_update")
+                        conn.execute("INSERT INTO t VALUES (4, 1, 25, 3, 0)")
+                        conn.commit()
+                        _eq("insert")
+                        conn.execute("DELETE FROM t WHERE id = 100")
+                        conn.commit()
+                        _eq("delete")
+                        conn.execute("UPDATE t SET w = -5 WHERE id = 4")
+                        conn.rollback()
+                        _eq("rollback")
+                    finally:
+                        conn.close()
+
+        # 7. Collation tie-breaking (NOCASE UNION, explicit COLLATE DISTINCT, and
+        # NOCASE GROUP BY) and STRICT integer SUM overflow order sensitivity.
+        for label, tbl_ddl, view_sel in (
+            (
+                "nocase_union",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT x FROM t_nc UNION SELECT x FROM t_nc",
+            ),
+            (
+                "nocase_nested_union",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT x FROM t_nc UNION ALL SELECT 'q' UNION SELECT 'z'",
+            ),
+            (
+                "nocase_union_derived_star",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT 'z' AS x UNION SELECT * FROM (SELECT x FROM t_nc)",
+            ),
+            (
+                "explicit_collate_distinct",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT, u INT)",
+                "SELECT DISTINCT x COLLATE NOCASE AS x FROM t_nc UNION ALL SELECT 'z'",
+            ),
+            (
+                "nocase_distinct_star",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT DISTINCT d.* FROM (SELECT x FROM t_nc) d UNION ALL SELECT 'z'",
+            ),
+            (
+                "nocase_group_by",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT x, COUNT(*) AS n FROM t_nc GROUP BY x UNION ALL SELECT 'z', 0",
+            ),
+            (
+                "nocase_group_by_ordinal",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT x AS n, COUNT(*) AS c FROM t_nc GROUP BY 1 UNION ALL SELECT 'z', 0",
+            ),
+            (
+                "nocase_group_by_alias",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT x AS n, COUNT(*) AS c FROM t_nc GROUP BY n UNION ALL SELECT 'z', 0",
+            ),
+            (
+                "nocase_min",
+                "CREATE TABLE t_nc (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, u INT)",
+                "SELECT MIN(x) AS m FROM t_nc UNION ALL SELECT 'z'",
+            ),
+        ):
+            with self.subTest(shape=label):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    conn.execute(tbl_ddl)
+                    conn.execute("INSERT INTO t_nc VALUES (1, 'a', 0), (2, 'A', 0)")
+                    conn.commit()
+                    mgr = MaterializedViewManager(conn)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        mgr.register_view(f"CREATE VIEW mv_{label} AS {view_sel}")
+                    conn.execute(f"CREATE VIEW live_{label} AS {view_sel}")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute(f"SELECT * FROM mv_{label}").fetchall(),
+                        conn.execute(f"SELECT * FROM live_{label}").fetchall(),
+                    )
+                    conn.execute("UPDATE t_nc SET id = 10 WHERE id = 1")
+                    conn.commit()
+                    self.assertEqual(
+                        conn.execute(f"SELECT * FROM mv_{label}").fetchall(),
+                        conn.execute(f"SELECT * FROM live_{label}").fetchall(),
+                    )
+                finally:
+                    conn.close()
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t_ovf (id INTEGER PRIMARY KEY, v INT) STRICT")
+            conn.execute("INSERT INTO t_ovf VALUES (1, -5), (2, 9223372036854775807), (3, 5)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mgr.register_view("CREATE VIEW mv_ovf AS SELECT SUM(v) AS s FROM t_ovf UNION ALL SELECT 0")
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("UPDATE t_ovf SET id = 100 WHERE id = 1")
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_sqlite_scan_order_classification_regressions(self) -> None:
+        """Minimized repros that kill faults surviving the D1 corpus: composite-PK
+        coverage must need every key column, a window disqualifies the one-row
+        aggregate LIMIT shortcut, a non-DISTINCT set operation needs a total ORDER
+        BY under NOCASE, and a ROWS frame keeps a counting window order-sensitive."""
+        base_t = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT)",
+            "INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 2, 10, 3)",
+        )
+        nocase_t = (
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, v INT, w INT, name TEXT COLLATE NOCASE)",
+            "INSERT INTO t VALUES (1, 1, 10, 1, 'a'), (2, 1, 10, 2, 'A'), (3, 2, 30, 3, 'b')",
+        )
+        cases = (
+            (
+                "composite_pk_needs_every_key_column",
+                (
+                    "CREATE TABLE t (a INT, b INT, v INT, PRIMARY KEY (a, b)) WITHOUT ROWID",
+                    "INSERT INTO t VALUES (1, 1, 10), (1, 2, 20)",
+                    "CREATE TABLE s (id INTEGER PRIMARY KEY, k INT)",
+                    "INSERT INTO s VALUES (1, 10), (2, 20)",
+                ),
+                "SELECT k FROM s WHERE k IN (SELECT v FROM t ORDER BY a LIMIT 1)",
+                ("UPDATE t SET b = 0 WHERE v = 20",),
+            ),
+            (
+                "window_is_not_a_one_row_aggregate",
+                base_t,
+                "SELECT v, COUNT(*) OVER () AS n FROM t LIMIT 1",
+                ("UPDATE t SET id = 0 WHERE id = 2",),
+            ),
+            (
+                "union_all_order_by_nocase_is_not_total",
+                nocase_t,
+                "SELECT name, w FROM t UNION ALL SELECT 'zz', 0 ORDER BY 1, 2 LIMIT 1",
+                ("UPDATE t SET w = 1", "UPDATE t SET id = 0 WHERE id = 2"),
+            ),
+            (
+                "rows_frame_count_window_is_order_sensitive",
+                base_t,
+                "SELECT w, count(*) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING) AS c FROM t",
+                ("UPDATE t SET id = 0 WHERE id = 2", "UPDATE t SET id = 9 WHERE id = 1"),
+            ),
+        )
+        for label, setup, sel, dml in cases:
+            with self.subTest(shape=label):
+                conn = sqlite3.connect(":memory:")
+                try:
+                    for stmt in setup:
+                        conn.execute(stmt)
+                    conn.commit()
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {sel}")
+                    conn.execute(f"CREATE VIEW live AS {sel}")
+                    conn.commit()
+
+                    def _typed(view: str) -> list[tuple[tuple[str, object], ...]]:
+                        rows = conn.execute(f"SELECT * FROM {view}").fetchall()
+                        typed = [tuple((type(x).__name__, x) for x in r) for r in rows]
+                        return sorted(typed, key=repr)
+
+                    self.assertEqual(_typed("mv"), _typed("live"), f"{label} initial")
+                    for stmt in dml:
+                        conn.execute(stmt)
+                        conn.commit()
+                        self.assertEqual(_typed("mv"), _typed("live"), f"{label} after {stmt}")
+                finally:
+                    conn.close()
+
+    @unittest.skipUnless(os.environ.get("MYSQL_DSN"), "MYSQL_DSN not set")
+    def test_native_mysql_mariadb_order_sensitive_full_refresh_pk_update(self) -> None:
+        from matview_sync import MaterializedViewManager
+
+        for h in _native("mysql", "mariadb"):
+            with self.subTest(engine=h.label):
+                tag = uuid.uuid4().hex[:8]
+                conn = h.connect()
+                try:
+                    cur = conn.cursor()
+                    cur.execute(f"CREATE DATABASE h2302_{tag}")
+                    cur.execute(f"USE h2302_{tag}")
+                    cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, w INT, u INT, KEY tw (g, w))")
+                    cur.execute("INSERT INTO t VALUES (1, 1, 10, 1, 0), (2, 1, 20, 2, 0)")
+                    cur.execute("CREATE TABLE t_nu (u INT UNIQUE, g INT, v INT, w INT, KEY tw (g, w))")
+                    cur.execute("INSERT INTO t_nu VALUES (NULL, 1, 10, 1), (NULL, 1, 20, 2)")
+                    conn.commit()
+
+                    mgr = MaterializedViewManager(conn)
+                    accept = ["MYSQL_NO_TRUNCATE_TRIGGER"]
+                    views = [
+                        ("mv_gc", "SELECT g, GROUP_CONCAT(v) AS a FROM t GROUP BY g"),
+                        ("mv_ja", "SELECT g, JSON_ARRAYAGG(v) AS a FROM t GROUP BY g"),
+                        ("mv_ug", "SELECT GROUP_CONCAT(v) AS a FROM t"),
+                        ("mv_der", "SELECT g, a FROM (SELECT g, GROUP_CONCAT(v) AS a FROM t GROUP BY g) AS d"),
+                        ("mv_cte", "WITH c AS (SELECT g, GROUP_CONCAT(v) AS a FROM t GROUP BY g) SELECT g, a FROM c"),
+                        ("mv_nu", "SELECT g, GROUP_CONCAT(v) AS a FROM t_nu GROUP BY g"),
+                    ]
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        for name, sel in views:
+                            mgr.register_view(f"CREATE VIEW {name} AS {sel}", accept_limitations=accept)
+                            cur.execute(f"CREATE VIEW live_{name} AS {sel}")
+                    conn.commit()
+
+                    def _check(step: str) -> None:
+                        for name, _ in views:
+                            cur.execute(f"SELECT * FROM {name}")
+                            mv_rows = sorted(cur.fetchall())
+                            cur.execute(f"SELECT * FROM live_{name}")
+                            live_rows = sorted(cur.fetchall())
+                            self.assertEqual(mv_rows, live_rows, f"{step} {name}")
+
+                    _check("initial")
+                    cur.execute("UPDATE t SET id = 3 WHERE id = 1")
+                    conn.commit()
+                    _check("pk_update")
+                    cur.execute("UPDATE t SET w = 0 WHERE id = 2")
+                    conn.commit()
+                    _check("idx_col_update")
+                    cur.execute("UPDATE t_nu SET w = 0 WHERE v = 20")
+                    conn.commit()
+                    _check("nullable_unique_idx_col_update")
+                    cur.execute("UPDATE t SET u = 99 WHERE id = 2")
+                    conn.commit()
+                    _check("unindexed_col_update")
+                    cur.execute("INSERT INTO t VALUES (0, 1, 5, 3, 0)")
+                    conn.commit()
+                    _check("insert")
+                    cur.execute("DELETE FROM t WHERE id = 3")
+                    conn.commit()
+                    _check("delete")
+                    cur.execute("UPDATE t SET id = 99 WHERE id = 0")
+                    conn.rollback()
+                    _check("rollback")
+                finally:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.cursor().execute(f"DROP DATABASE IF EXISTS h2302_{tag}")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+
 class BindObjectNameTests(unittest.TestCase):
     def test_only_the_generated_shape_carries_a_time(self) -> None:
         names = binding._common
