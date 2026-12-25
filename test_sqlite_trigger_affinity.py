@@ -1000,6 +1000,85 @@ class JsonKeyViewTests(unittest.TestCase):
         self.assertEqual(checked, len(self.POSITIONS) * 2 * len(self.KEYS))
 
 
+class ReaderProjectionTests(unittest.TestCase):
+    """The reader view of a grouped view projects the store's columns: an aggregate under a CAST of any type name registers
+    and equals the live view (sixth review: ``CAST(MAX(a) AS DATE)`` and nine other type names were refused when the
+    projection was read as ``sqlglot`` reads a type)."""
+
+    def test_a_cast_of_an_aggregate_of_any_type_is_stored_and_read_as_written(self) -> None:
+        ComparisonTests.run_all(self, [  # type: ignore[arg-type]  # a method of no state but ``subTest``
+            f"SELECT gi, CAST({aggregate} AS {kind}) AS m, COUNT(*) AS c FROM t GROUP BY gi"
+            for kind in ReaderFilterCastTests.TYPES
+            for aggregate in ("MAX(gt)", "MIN(gi)", "COUNT(gx)")
+        ])
+
+
+class WrittenSqlViewTests(unittest.TestCase):
+    """Every path that reads the text of a view and prints it back prints the expression the user wrote (sixth review: the
+    group key of a view with a LEFT JOIN, a window's PARTITION BY and an ON condition printed ``CAST(a AS DATE)`` as
+    ``DATE(a)`` and ``CAST(a AS STRING)`` as ``CAST(a AS TEXT)``; ``b IS (b NOT IN ())`` of a HAVING and of a LEFT JOIN key
+    as ``b IS (NOT b IN ())``): the dialect of ``sqlglot`` that ``matview`` registers keeps them (``sqlite_dialect``)."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY, k);"
+    STATEMENTS = (
+        "INSERT INTO t VALUES (1, '5', 5)", "INSERT INTO u VALUES (1, 5)", "INSERT INTO t VALUES (2, '5.0', 5)",
+        "INSERT INTO u VALUES (2, '5.0')", "INSERT INTO t VALUES (3, 'x', NULL)", "INSERT INTO t VALUES (4, '2024-01-02', 7)",
+        "UPDATE t SET a = '6' WHERE id = 1", "INSERT INTO u VALUES (3, '2024-01-02')", "DELETE FROM u WHERE id = 1",
+        "UPDATE t SET b = 6 WHERE id = 2",
+    )
+    SHAPES = (
+        "SELECT CAST(t.a AS {k}) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.b = u.k GROUP BY CAST(t.a AS {k})",
+        "SELECT t.id, COUNT(u.id) AS n FROM t LEFT JOIN u ON CAST(t.a AS {k}) = u.k GROUP BY t.id",
+        "SELECT id, COUNT(*) OVER (PARTITION BY CAST(a AS {k})) AS c FROM t",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY CAST(a AS {k}), id) AS c FROM t",
+        "SELECT CAST(CAST(t.a AS INTEGER) AS {k}) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.b = u.k GROUP BY CAST(CAST(t.a AS INTEGER) AS {k})",
+        "SELECT id, COUNT(*) OVER (PARTITION BY CAST(CAST(a AS INTEGER) AS {k})) AS c FROM t",
+    )
+    QUOTED = ('"my type"', "VARCHAR ( 10 )", '"DATE"', '"group"')
+
+    def compare(self, schema: str, select: str, statements: Sequence[str]) -> None:
+        """A view that registers and equals the live view; a text that prints as another expression often does not run."""
+        try:
+            PointedTests.compare(self, schema, select, statements)  # type: ignore[arg-type]  # a method of no state
+        except AssertionError:
+            raise
+        except Exception as exc:  # a failure to register or to run is a failure of the printed text, not of the test
+            self.fail(f"{select}: {type(exc).__name__}: {exc}")
+
+    def test_a_cast_of_any_type_is_printed_as_written_in_every_path(self) -> None:
+        for kind in (*ReaderFilterCastTests.TYPES, *self.QUOTED):
+            for shape in self.SHAPES:
+                select = shape.format(k=kind)
+                with self.subTest(select=select):
+                    self.compare(self.SCHEMA, select, self.STATEMENTS)
+
+    def test_an_empty_not_in_as_the_right_operand_of_is_is_printed_as_written_in_every_path(self) -> None:
+        for select in (
+            "SELECT t.a IS (t.b NOT IN ()) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.b = u.k GROUP BY t.a IS (t.b NOT IN ())",
+            "SELECT t.a IS (t.b IN ()) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.b = u.k GROUP BY t.a IS (t.b IN ())",
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a HAVING a IS (a NOT IN ())",
+            "SELECT b, COUNT(*) AS n FROM t GROUP BY b HAVING b IS NOT (b NOT IN ())",
+            "SELECT id, COUNT(*) OVER (PARTITION BY a IS (b NOT IN ())) AS c FROM t",
+            "SELECT t.id, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.a IS (t.b NOT IN ()) GROUP BY t.id",
+        ):
+            with self.subTest(select=select):
+                self.compare(self.SCHEMA, select, self.STATEMENTS)
+
+    def test_a_json_key_is_printed_as_written_in_every_path(self) -> None:
+        schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, j TEXT, n INTEGER); CREATE TABLE u (id INTEGER PRIMARY KEY, k);"
+        documents = ('{"a.b": 5}', '{"a": {"b": 5}}', '{"a[0]": 5}', '{"a": [5]}', '{"a:b": 5}')
+        statements = [f"INSERT INTO t VALUES ({n}, '{document}', 5)" for n, document in enumerate(documents, 1)]
+        statements += ["INSERT INTO u VALUES (1, 5)", "UPDATE t SET n = 6 WHERE id = 1", "DELETE FROM t WHERE id = 2"]
+        for key in ("'a.b'", "'a[0]'", "'a:b'", "'$.a.b'"):
+            for select in (
+                f"SELECT t.j ->> {key} AS k, COUNT(u.id) AS c FROM t LEFT JOIN u ON t.n = u.k GROUP BY t.j ->> {key}",
+                f"SELECT id, COUNT(*) OVER (PARTITION BY j ->> {key}) AS c FROM t",
+                f"SELECT t.id, COUNT(u.id) AS c FROM t LEFT JOIN u ON t.j ->> {key} = u.k GROUP BY t.id",
+            ):
+                with self.subTest(select=select):
+                    self.compare(schema, select, statements)
+
+
 class RemedyTests(unittest.TestCase):
     """A refusal names a remedy, and the remedy is a view that registers and is exact (fifth review: the remedy 'a column of
     the same table or CAST' did not work for a VALUES with a column in it, for a REAL operand against a VALUES or a list of

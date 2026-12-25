@@ -6147,8 +6147,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-printed-operand-moved-under-an-operator-is-not-enclosed',
         source_path='matview/sqlite_expression.py',
-        original='    enclose_by_sqlite_precedence(enclosed)\n    # sqlglot prints the operator',
-        replacement='    # sqlglot prints the operator',
+        original='    enclose_by_sqlite_precedence(enclosed)\n    # sqlglot prints ``~ ~b``',
+        replacement='    # sqlglot prints ``~ ~b``',
         target_test='test_sqlite_expression_fidelity.RewrittenGroupingTests.test_a_loose_operand_copied_into_a_new_operator_keeps_its_grouping',
     ),
     Mutant(
@@ -6237,9 +6237,9 @@ MUTANTS = (
     ),
     Mutant(
         name='sqlite-not-in-empty-is-printed-as-not-of-in',
-        source_path='matview/sqlite_expression.py',
-        original='    for negated in sorted(_empty_not_in(enclosed), key=lambda n: -n.depth):\n',
-        replacement='    for negated in []:\n',
+        source_path='matview/sqlite_dialect.py',
+        original='            expression.meta.get(POSTFIX_NOT)\n',
+        replacement='            False\n',
         target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
     ),
     Mutant(
@@ -6377,14 +6377,14 @@ MUTANTS = (
     ),
     Mutant(
         name='sqlite-json-arrow-key-is-read-as-a-path',
-        source_path='matview/sqlite_expression.py',
+        source_path='matview/sqlite_dialect.py',
         original='        TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=operand)),\n',
         replacement='        TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=self.dialect.to_json_path(operand))),\n',
         target_test='test_sqlite_trigger_affinity.JsonKeyViewTests.test_a_json_key_is_kept_as_written',
     ),
     Mutant(
         name='sqlite-json-double-arrow-key-is-read-as-a-path',
-        source_path='matview/sqlite_expression.py',
+        source_path='matview/sqlite_dialect.py',
         original='            sqlglot_exp.JSONExtractScalar(this=this, expression=operand)\n',
         replacement='            sqlglot_exp.JSONExtractScalar(this=this, expression=self.dialect.to_json_path(operand))\n',
         target_test='test_sqlite_expression_fidelity.PrintedExpressionTests.test_the_right_operand_of_a_json_arrow_is_printed_as_written',
@@ -6444,6 +6444,41 @@ MUTANTS = (
         original='        except UnsupportedMaterializedViewError:\n            return None\n\n',
         replacement='        except UnsupportedMaterializedViewError:\n            return sql\n\n',
         target_test='test_sqlite_trigger_affinity.PointedTests.test_an_on_condition_the_probe_cannot_resolve_is_not_probed_as_written',
+    ),
+    Mutant(
+        name='sqlite-dialect-written-type-of-a-cast-is-not-recorded',
+        source_path='matview/sqlite_dialect.py',
+        original='            cast.meta[WRITTEN_TYPE] = written_type_text(self._tokens[as_tokens[-1] + 1 : self._index])\n',
+        replacement='            pass\n',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_cast_of_any_type_is_printed_as_written_in_every_path',
+    ),
+    Mutant(
+        name='sqlite-dialect-cast-is-printed-as-sqlglot-prints-it',
+        source_path='matview/sqlite_dialect.py',
+        original='        if written is None or type(expression) is not sqlglot_exp.Cast:\n',
+        replacement='        if True:\n',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_cast_of_any_type_is_printed_as_written_in_every_path',
+    ),
+    Mutant(
+        name='sqlite-dialect-the-type-is-read-from-the-first-as',
+        source_path='matview/sqlite_dialect.py',
+        original='as_tokens[-1] + 1 : self._index]',
+        replacement='as_tokens[0] + 1 : self._index]',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_cast_of_any_type_is_printed_as_written_in_every_path',
+    ),
+    Mutant(
+        name='sqlite-dialect-postfix-not-is-not-marked',
+        source_path='matview/sqlite_dialect.py',
+        original='            negated.meta[POSTFIX_NOT] = True\n',
+        replacement='            pass\n',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_an_empty_not_in_as_the_right_operand_of_is_is_printed_as_written_in_every_path',
+    ),
+    Mutant(
+        name='sqlite-dialect-quoted-type-name-loses-its-quotes',
+        source_path='matview/sqlite_dialect.py',
+        original='\'"\' + token.text.replace(\'"\', \'""\') + \'"\' if token.token_type == TokenType.IDENTIFIER else token.text',
+        replacement='token.text',
+        target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_cast_of_any_type_is_printed_as_written_in_every_path',
     ),
 )
 
