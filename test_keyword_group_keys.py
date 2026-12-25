@@ -68,8 +68,9 @@ STATEMENT_WORDS = (
     "cross",
     "for",
 )
-# sqlglot reads this Oracle word only as the operator it is there: a name it cannot read in any position.
-UNREADABLE_BY_SQLGLOT = ("connect_by_root",)
+# Words the tokenizer reads as plain names (VAR) that sqlglot's parser reads as a prefix operator: next to a dot they
+# need the retry that quotes every word (`parse_sql_ast`), not only the ones the tokenizer marks as keywords.
+PARSER_ONLY_KEYWORDS = ("connect_by_root",)
 _DIALECT_OF = {
     "sqlite": Dialect.SQLITE,
     "postgres": Dialect.POSTGRES,
@@ -228,7 +229,6 @@ class QualifiedKeywordGroupKeys(unittest.TestCase):
         for word in sorted(
             {*KEYWORDS, *KNOWN_BAD}
             - set(BARE_UNSAFE_NAMES[dialect.value])
-            - set(UNREADABLE_BY_SQLGLOT)
         ):
             try:
                 node = sqlglot.parse_one(f"{word}.k", read=sg)
@@ -260,7 +260,7 @@ class QualifiedKeywordGroupKeys(unittest.TestCase):
             # a command, and an even spread of the rest (every word is read by the cheaper tests below).
             words = sorted(
                 {
-                    *(w for w in words if w in STATEMENT_WORDS),
+                    *(w for w in words if w in STATEMENT_WORDS or w in PARSER_ONLY_KEYWORDS),
                     *self._command_words(dialect),
                     *words[:: max(1, len(words) // 8)],
                 }
@@ -296,6 +296,7 @@ class QualifiedKeywordGroupKeys(unittest.TestCase):
                 "uncache",
                 "glob",
                 "current_date",
+                *PARSER_ONLY_KEYWORDS,
             ):
                 for text, depth in (
                     (f"{word}.k", 1),

@@ -5953,6 +5953,20 @@ MUTANTS = (
         replacement='        toks = _tokenize_sql(s, read=sg_d)\n        if len(toks) >= 2 and toks[-2].token_type == SQLGlotTokenType.ALIAS:',
         target_test='test_keyword_group_keys.SelectItemAliasTests.test_the_expression_of_an_aliased_item_does_not_swallow_the_alias',
     ),
+    Mutant(
+        name="refused-fragment-is-not-retried-with-every-word-quoted",
+        source_path="matview/sql_frontend.py",
+        original="        fragment = None if allow_command else parse_sql_expression_fragment(sql, dialect, every_word=True)\n",
+        replacement="        fragment = None\n",
+        target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_keyword_qualifier_is_read_at_any_depth_beside_a_dot",
+    ),
+    Mutant(
+        name="fragment-retry-quotes-only-tokenized-keywords",
+        source_path="matview/sql_frontend.py",
+        original="    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect, every_word=every_word)\n",
+        replacement="    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect)\n",
+        target_test="test_keyword_group_keys.QualifiedKeywordGroupKeys.test_a_keyword_qualifier_is_read_at_any_depth_beside_a_dot",
+    ),
 )
 
 

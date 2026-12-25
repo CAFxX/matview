@@ -284,24 +284,33 @@ _FAMILY_DIALECT = {"mysql": Dialect.MYSQL, "mariadb": Dialect.MYSQL, "postgres":
 
 
 def measured_bare_unsafe_words() -> Dict[str, Dict[str, Any]]:
-    """``product:release`` (major.minor; PostgreSQL: major) -> the exact server version measured and the words that server rejected as a bare
-    name in some position (`MYSQL_NAME_POSITIONS`, `PG_NAME_POSITIONS`, `SQLITE_NAME_POSITIONS`)."""
+    """``product:exact server version`` (PostgreSQL ``15.20``, MariaDB ``10.11.20``) -> the words that very version
+    rejected as a bare name in some position (`MYSQL_NAME_POSITIONS`, `PG_NAME_POSITIONS`,
+    `SQLITE_NAME_POSITIONS`). A patch release can make a word reserved or free again, so a record is a fact about
+    its own version only."""
     return json.loads(FIXTURE.read_text())["engines"]
+
+
+def _release(key: str) -> str:
+    """``product:major.minor`` (PostgreSQL: ``product:major``) of a fixture key ``product:version``."""
+    product, version = key.split(":")
+    return f"{product}:{version.split('.')[0] if product == 'postgres' else '.'.join(version.split('.')[:2])}"
 
 
 def _record_measurement(product: str, version: str, rejected: Mapping[str, str]) -> None:
     """Appends what a native probe measured to the file named by ``MATVIEW_RECORD_BARE_UNSAFE`` (one JSON line per
-    server), the input for refreshing ``fixtures/bare_unsafe_words.json``; does nothing when it is not set."""
+    server, ``{"key": "product:version", "words": [...]}``), the input for adding that version to
+    ``fixtures/bare_unsafe_words.json``; does nothing when it is not set."""
     target = os.environ.get("MATVIEW_RECORD_BARE_UNSAFE")
     if target:
-        release = version.split(".")[0] if product == "postgres" else ".".join(version.split(".")[:2])
         with open(target, "a") as out:
-            out.write(json.dumps({"key": f"{product}:{release}", "version": version, "words": sorted(rejected)}) + "\n")
+            out.write(json.dumps({"key": f"{product}:{version}", "words": sorted(rejected)}) + "\n")
 
 
 def _measured_for(product: str, version: str) -> Optional[List[str]]:
-    release = version.split(".")[0] if product == "postgres" else ".".join(version.split(".")[:2])
-    entry = measured_bare_unsafe_words().get(f"{product}:{release}")
+    """The words recorded for exactly this server version; None when this version was never measured (a newer
+    patch release of a measured one included: the record says nothing about it)."""
+    entry = measured_bare_unsafe_words().get(f"{product}:{version}")
     return entry["words"] if entry else None
 
 
@@ -320,7 +329,7 @@ class MeasuredBareUnsafeWords(unittest.TestCase):
 
     def test_the_fixture_records_each_engine_that_was_measured(self) -> None:
         self.assertEqual(
-            sorted(measured_bare_unsafe_words()),
+            sorted({_release(key) for key in measured_bare_unsafe_words()}),
             sorted(
                 ["mariadb:10.11", "mariadb:11.4", "mariadb:11.8", "mariadb:12.3", "mariadb:13.1", "mysql:8.4", "mysql:9.7",
                  "mysql:26.10", "postgres:15", "postgres:18", "postgres:19", "sqlite:3.46"]
@@ -329,6 +338,17 @@ class MeasuredBareUnsafeWords(unittest.TestCase):
         for key, entry in measured_bare_unsafe_words().items():
             self.assertEqual(entry["words"], sorted(set(entry["words"])), key)
             self.assertGreater(len(entry["words"]), 50, key)
+
+    def test_a_record_is_a_fact_about_its_own_version_only(self) -> None:
+        """The native tests check that the server still rejects what its version's record lists. A patch release
+        of the same release (10.11.19 -> 10.11.20 made ``row_number`` a plain name) is another version: it is
+        checked against its own record, or against none."""
+        for key, entry in measured_bare_unsafe_words().items():
+            product, version = key.split(":")
+            with self.subTest(key=key):
+                self.assertEqual(_measured_for(product, version), entry["words"])
+                self.assertIsNone(_measured_for(product, version + ".9999"))
+                self.assertIsNone(_measured_for(product, "0." + version))
 
 
 def _native_names(dsn: str) -> List[str]:

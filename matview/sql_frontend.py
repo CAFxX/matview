@@ -572,7 +572,7 @@ def _quote_keywords_next_to_dots(sql: str, tokens: Sequence[Any], dialect: Diale
     return sql
 
 
-def parse_sql_expression_fragment(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
+def parse_sql_expression_fragment(sql: str, dialect: Dialect, *, every_word: bool = False) -> Optional[sqlglot_exp.Expr]:
     """An expression fragment read in expression position, where statement-level parsing would misread it;
     None when the fragment needs no such reading (parse it as usual).
 
@@ -584,6 +584,10 @@ def parse_sql_expression_fragment(sql: str, dialect: Dialect) -> Optional[sqlglo
     a keyword next to a dot, is parsed as the one projection of ``SELECT <fragment>``, the position it came
     from, with each keyword next to a dot quoted (in PostgreSQL after its own case folding): the AST names the
     same columns, with those identifiers marked as quoted.
+
+    ``every_word`` quotes every word next to a dot, not only the ones the tokenizer marks as keywords: a word the
+    tokenizer reads as a plain name can still be a keyword to the parser (``connect_by_root.k``: a prefix operator
+    there), which `parse_sql_ast` finds out by the parser refusing the fragment.
     """
     sg_dialect = _sqlglot_dialect(dialect)
     try:
@@ -592,7 +596,7 @@ def parse_sql_expression_fragment(sql: str, dialect: Dialect) -> Optional[sqlglo
         return None
     if not tokens:
         return None
-    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect)
+    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect, every_word=every_word)
     starts_statement = _is_bare_word(sql, tokens[0]) and tokens[0].text.lower() in _statement_words(sg_dialect)
     if quoted_text == sql and not starts_statement:
         return None
@@ -672,7 +676,15 @@ def parse_sql_ast(
             return fragment
         if sql.strip().isidentifier():
             return _parse_bare_word(sql.strip(), sg_d)
-    ast = sqlglot.parse_one(sql, read=sg_d)
+    try:
+        ast = sqlglot.parse_one(sql, read=sg_d)
+    except sqlglot.errors.ParseError:
+        # The parser refuses a fragment that has a word it takes for a keyword written next to a dot, though the
+        # tokenizer reads it as a name (`parse_sql_expression_fragment`, ``every_word``).
+        fragment = None if allow_command else parse_sql_expression_fragment(sql, dialect, every_word=True)
+        if fragment is None:
+            raise
+        return fragment
     if not allow_command:
         if isinstance(ast, sqlglot_exp.Command):
             # Read as a statement, a fragment can begin an unparsed command (``if.k``, ``if + 1``: ``IF`` is
