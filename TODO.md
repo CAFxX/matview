@@ -1415,3 +1415,7 @@ Found while bringing CI up to PostgreSQL 19, MySQL 26.10 and MariaDB 13.1 (nativ
   - MySQL < 8.4 and unparseable server version strings (`connectivity.py` defaults them to 8.0.0) are not measured for the INT-vs-BIGINT group-key rule of `_mysql_group_key_narrow_integer_type` (`matview/dialects/base.py`, gate `_MYSQL_GROUP_KEY_TYPE_FROM`): they silently keep the plain-projection typing. 8.0 is EOL and not in the CI matrix. Measure the rule there, or refuse the shape with a narrow explicit refusal, as `_mysql_widened_minmax_type` does for unmeasured series.
 - [ ] **Check the Server Product of PostgreSQL CI Rows**:
   - `verify_engine_matrix.py` verifies the PostgreSQL major only; a Percona image would pass as upstream PostgreSQL of the same major (the MySQL family checks the product).
+
+## Stranded periodic output (process-efficiency audit 2026-12-25)
+
+- [ ] **Land or drop the code-changing periodic branches** (no `periodic/*` branch is collected except its `TODO.md` diff): `periodic/tidy-2026-12-19` and `periodic/tidy-2026-12-22` make the same change (drop the write-only `LogicalIR.extra_having_select_items`, 4 files): land one in the next train, drop both branches; `periodic/tidy-2026-12-23` (remove 15 unused imports, 14 files); `periodic/quality-2026-12-19` (five diagnostics mutants in `mutation_testing.py`, 56 commits behind master); `periodic/structural-review-2026-12-23` (report not on master). Expected: each is landed, or dropped with its reason recorded, within 3 days of its run.
