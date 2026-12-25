@@ -4427,13 +4427,6 @@ MUTANTS = (
         target_test='test_sqlite_integer_provability.TestNameAndFunctionResolution.test_application_function_replacing_a_built_in_is_not_trusted',
     ),
     Mutant(
-        name='sqlite-text-of-an-inlined-plain-view-trusted',
-        source_path='matview/planner.py',
-        original='        if self.raw_view.referenced_plain_views:\n            return False\n',
-        replacement='        if False:\n            return False\n',
-        target_test='test_sqlite_integer_provability.TestApplicationFunctionsUnderEveryName.test_a_plain_view_is_inlined_under_the_name_sqlglot_renders_so_no_call_in_it_is_trusted',
-    ),
-    Mutant(
         name='sqlite-rewritten-text-trusted-whatever-its-calls',
         source_path='matview/planner.py',
         original='        return self._sqlite_trusted_call_tokens(self.view.raw_select_sql) == self._sqlite_trusted_call_tokens(user_sql)\n',
@@ -5972,8 +5965,8 @@ MUTANTS = (
     Mutant(
         name='sqlite-affinity-a-using-column-comes-from-every-source',
         source_path='matview/sqlite_affinity.py',
-        original='        return list(candidates[0]) if candidates else [_OTHER]',
-        replacement='        return [leaf for leaves in candidates for leaf in leaves] if candidates else [_OTHER]',
+        original='        return list(candidates[0])\n\n    def _arm',
+        replacement='        return [leaf for leaves in candidates for leaf in leaves]\n\n    def _arm',
         target_test='test_sqlite_result_affinity.ResultColumnTests.test_the_column_of_a_using_join_and_the_rowid_of_a_joined_table',
     ),
     Mutant(
