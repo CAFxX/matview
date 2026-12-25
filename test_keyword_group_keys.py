@@ -320,14 +320,16 @@ class QualifiedKeywordGroupKeys(unittest.TestCase):
 
     def test_a_word_that_parses_as_a_command_is_an_expression_where_the_select_list_has_it(self) -> None:
         """``if.k`` and ``if + 1`` are an ``IF`` command to the statement parser, a column and a sum in the select
-        list they were cut out of: whatever ``SELECT <fragment>`` reads as one projection, the fragment is."""
+        list they were cut out of: whatever ``SELECT <fragment>`` reads as one projection, the fragment is, and
+        that includes the alias the item carries (``if.k AS x``: the reading with the first word quoted refuses an
+        alias, the reading as the projection it was cut out of does not)."""
         for dialect in (Dialect.SQLITE, Dialect.POSTGRES, Dialect.MYSQL):
             command_words = self._command_words(dialect)
             if dialect != Dialect.MYSQL:  # IF is a function in MySQL, not a statement
                 self.assertIn("if", command_words, dialect)
             self.assertGreater(len(command_words), 4, dialect)
             for word in command_words:
-                for text in (f"{word}.k", f"{word} + 1", f"d.{word}.k"):
+                for text in (f"{word}.k", f"{word} + 1", f"d.{word}.k", f"{word}.k AS x"):
                     wrapped = _statement_parse(f"SELECT {text}", dialect)
                     if (
                         not isinstance(wrapped, sqlglot_exp.Select)
