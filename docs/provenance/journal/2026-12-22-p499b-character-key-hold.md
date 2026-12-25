@@ -100,3 +100,30 @@ NATIVE (server started with the ci.yml flags; p499b tree unless noted), all rc0:
 FAILURES: none in the product. One harness error, root-caused, not re-run to green: my first native pass started the servers without the ci.yml flags (no `--skip-log-bin`, no MALLOC_ARENA_MAX=2, default collation); test_binding then raised 1418 (binary logging) and the 2000m MySQL 8.4 container was OOM-killed (OOMKilled=true) in test_native_keyword_named_columns_match_the_live_view. With the ci.yml server flags every module passes at 2000m, including MySQL 8.4 test_native_result_types (140 s, OOMKilled=false): the 3500m exception of the previous journals (b13 7.4) was a harness artefact of default glibc arenas, not a product or test defect.
 DELETED: worktree wt-b13r3-old (its two uncommitted diffs added no line absent from fix/b13); containers vb13-*; scratch (logs, probe scripts, master tree copy, runner temp dirs). Remote fix/p499 kept.
 ````
+
+## CI failure 2026-12-25 (PR 508, CI run 51762220327)
+
+### Brief (verbatim)
+
+The brief is the one recorded in section 9 of `2026-12-22-b13-audit-regressions.md` (same run, same agent; failure 1 below is this branch's, failures 2 and 3 are fix/b13's). Failure 1, verbatim: SQLite jobs (Python 3.11 and 3.15): `python3 test_statement_keyword_key_hold.py` FAIL `SqliteHoldTests.test_a_word_that_the_statement_parser_reads_as_a_column_is_not_newly_admitted (word='end')`: AssertionError: (KeyKind.UNKNOWN, None) != (KeyKind.TEXT, 'NOCASE').
+
+### Root cause and fix (p499b specifics; the common analysis, the harness findings and all gate numbers are in the fix/b13 journal, section 9)
+
+`SqliteHoldTests` listed `start` and `end` as words that sqlglot's SQLite reader reads as columns, so the held-key rule admits nothing new there. sqlglot 30.41.0, which CI installs (requirements.txt is `>=30.32.0`), reads a bare `end` as `COMMIT` (30.33.0, the shared local venv: a column), so `end` is, correctly, a held key under 30.41: `_read_by_the_statement_parser_as_no_expression` is true for it and the key stays on the announced full refresh, which is the safe side. The product is right under both releases; the test assumed one. Reproduced before the change on 30.41.0 (the same AssertionError as in CI), passes on 30.33.0.
+
+Fix (commit `test(keyword): take the words the statement parser reads as a column from the parser, not from a list`): the test asks `sqlglot.parse_one(word, read="sqlite")` how it reads each of `name`, `total`, `start`, `end`, `begin` and expects a TEXT/NOCASE key iff that is a Column and a held UNKNOWN key otherwise; the plain names and `begin` fix both sides on every release. Alternatives rejected: fixing the list to the 30.41 reading (breaks on the next release), skipping on `end` (hides the contract). Curated mutant `sqlite-key-held-although-the-statement-parser-reads-a-column` (a SQLite key held whatever the parser reads) is killed by the new test; all 25 mutants that target test_statement_keyword_key_hold.py are killed, and the full curated run is 697/697.
+
+Verified on sqlglot 30.33.0 and 30.41.0, Python 3.11.18, 3.14.4 and 3.15.2, SQLite 3.46.1 (the job's) and 3.53.1.
+
+### Verbatim final report
+
+````
+Root causes (none was a bug in the product's maintenance; one was a product gap):
+1. SQLite `end` (test only, p499b): sqlglot 30.41.0 (what CI installs; requirements.txt is unbounded) reads a bare `end` as COMMIT, 30.33.0 (shared local venv) as a column; the held-key rule is right under both, the test listed words by assumption. Now it asks sqlglot (fails before on 30.41, passes on 30.33/30.41, 3.11/3.14/3.15) + a curated mutant.
+2. MariaDB `row_number` (b13, fixture/test): the fixture was keyed by release and measured on 10.11.19/11.8.9/12.3.3; CI pulls the floating tags (10.11.20/11.8.10/12.3.4, which accept `row_number`, 12.3.4 also `to_date`); local images were 6 weeks old. Fixture now keyed by exact version, lookup exact, the three new versions measured live with the repo's probe (old records kept); test_a_record_is_a_fact_about_its_own_version_only.
+3. Third failure of the same run, not in the brief: MariaDB 12.3.4 `connect_by_root.k` was refused (product gap: tokenizer says name, parser says operator; the fragment path lacked the every-word retry that the statement path has); found natively only because the sampled word list moves with sqlglot/server. Fixed in parse_sql_ast + a test over EVERY accepted word + 2 mutants.
+Why local differed: sqlglot 30.33 vs 30.41, stale cached server images vs floating tags, sampling. Recommendation: refresh the shared venv from requirements.txt before a gate counts (or bound sqlglot).
+Gates (all with ci.yml workflow env, exact-patch MariaDB images, ci.yml flags): SQLite cell py3.11 on SQLite 3.46.1/sqlglot 30.41: 14 steps + pool + census 0 failed (92 s + 1160 s); MariaDB 10.11.20 / 11.8.10 / 12.3.4 suites 1152/1445/1154 s and modules 1043/1287/1500 s, all OK; full curated mutants 697/697 killed, 0 names lost; ruff, pyright 0.
+Net: code +16 (sql_frontend), tests +~110, fixture +~900 lines (3 new version records); removed UNREADABLE_BY_SQLGLOT and the release-keyed lookup. Deleted: containers fx508-*, venvs and scratch under the session scratchpad.
+(Commit ids are in the push; this journal is the last commit of each branch.)
+````
