@@ -6417,6 +6417,34 @@ MUTANTS = (
         replacement='        join = joins[index - 1]\n',
         target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists',
     ),
+    Mutant(
+        name='sqlite-group-key-strictness-ignored',
+        source_path='matview/dialects/sqlite.py',
+        original='            strict = table.strict\n',
+        replacement='            strict = False\n',
+        target_test='test_sqlite_trigger_affinity.PointedTests.test_a_group_key_is_strict_when_its_own_table_is_not_when_another_has_the_same_definition',
+    ),
+    Mutant(
+        name='sqlite-group-key-strict-by-equal-definition',
+        source_path='matview/dialects/sqlite.py',
+        original='            strict = table.strict\n',
+        replacement='            strict = any(c_def in schema.columns.values() and schema.strict for schema in self._schemas_lower.values())\n',
+        target_test='test_sqlite_trigger_affinity.PointedTests.test_a_group_key_is_strict_when_its_own_table_is_not_when_another_has_the_same_definition',
+    ),
+    Mutant(
+        name='sqlite-tier2-probe-condition-not-decided-by-truth',
+        source_path='matview/maintenance/tier2.py',
+        original='remapped_on = self._tier2_probe_sql(remapped_on, alias_by_idx, row_indexes, condition=True)',
+        replacement='remapped_on = self._tier2_probe_sql(remapped_on, alias_by_idx, row_indexes)',
+        target_test='test_sqlite_maintenance_cost.TextKeyProbeCostTests.test_the_probe_of_the_table_that_a_left_join_keeps_uses_the_index_too',
+    ),
+    Mutant(
+        name='sqlite-tier2-unresolved-on-condition-probed-as-written',
+        source_path='matview/maintenance/tier2.py',
+        original='        except UnsupportedMaterializedViewError:\n            return None\n\n',
+        replacement='        except UnsupportedMaterializedViewError:\n            return sql\n\n',
+        target_test='test_sqlite_trigger_affinity.PointedTests.test_an_on_condition_the_probe_cannot_resolve_is_not_probed_as_written',
+    ),
 )
 
 

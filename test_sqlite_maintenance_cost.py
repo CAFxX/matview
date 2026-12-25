@@ -645,6 +645,25 @@ class TextKeyProbeCostTests(SqliteCostTestCase):
                 self.assertLessEqual(vm_steps(conn, statement), 600, statement)
                 self.assert_view_matches(conn, "mv", self.VIEW, f"after {statement}")
 
+    def test_the_probe_of_the_table_that_a_left_join_keeps_uses_the_index_too(self) -> None:
+        """A LEFT JOIN is maintained by the path that probes the preserved table with the join's ON condition: the key is
+        probed as in an inner join (the sixth review: 253 steps for an insert into ``u``, 24,255 when that path did not
+        know that only the truth of the ON condition counts)."""
+        rows = 10000
+        for view in (
+            "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t LEFT JOIN u ON t.g = u.x GROUP BY t.g",
+            "SELECT t.g, COUNT(*) AS n, COUNT(u.w) AS c FROM t LEFT JOIN u ON t.g = u.x AND u.w > 0 GROUP BY t.g",
+        ):
+            conn = new_db(self.SCHEMA + "CREATE INDEX t_g ON t(g); CREATE INDEX u_x ON u(x);")
+            conn.executemany("INSERT INTO t VALUES (?, ?, ?, ?)", [(i, str(i % 2500), i, f"a{i % 2500}") for i in range(rows)])
+            conn.commit()
+            MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+            for key in ("'5'", "5", "'abc'", "NULL"):
+                statement = f"INSERT INTO u VALUES (NULL, {key}, 1)"
+                with self.subTest(view=view, statement=statement):
+                    self.assertLessEqual(vm_steps(conn, statement), 2000, statement)
+                    self.assert_view_matches(conn, "mv", view, f"after {statement}")
+
     CONDITIONS = (
         "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON u.x = t.g GROUP BY t.g",
         "SELECT t.g, COUNT(*) AS n FROM t JOIN u ON (t.g = u.x) AND t.v > 3 GROUP BY t.g",

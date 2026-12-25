@@ -196,10 +196,11 @@ class SQLiteDialectMixin(MixinHost):
         hidden_keys = {self._group_col_alias(g).lower(): g for g in self._effective_group_by_exprs}
 
         def key_column(group_expr: str) -> CarriedColumn:
-            c_def = self._lookup_col_def(group_expr)
-            if c_def is None:  # an expression: the affinity it has in the original is that of a CAST, else none
+            found = self._lookup_column(group_expr)
+            if found is None:  # an expression: the affinity it has in the original is that of a CAST, else none
                 return CarriedColumn(original_affinity(group_expr), "STORED", None)
-            strict = any(c_def in schema.columns.values() and schema.strict for schema in self._schemas_lower.values())
+            table, c_def = found
+            strict = table.strict
             return CarriedColumn(
                 _sqlite_column_affinity(c_def.data_type, strict), "STORED", (c_def.effective_collation or "BINARY").upper()
             )

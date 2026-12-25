@@ -809,6 +809,41 @@ class PointedTests(unittest.TestCase):
              "DELETE FROM a WHERE id = 1"],
         )
 
+    def test_a_group_key_is_strict_when_its_own_table_is_not_when_another_has_the_same_definition(self) -> None:
+        """A STRICT ``ANY`` column keeps the value as it was written, a non-strict one has no type to convert by: the stored
+        key of a grouped view is compared by the affinity of its column, so it must be read from the table the column is
+        of (the sixth review: a column of an equal definition in a STRICT table made a non-strict key strict, the HAVING
+        found nothing; a STRICT key was taken as non-strict when its table was not the one found first)."""
+        statements = ["INSERT INTO t VALUES (1, 5)", "INSERT INTO u VALUES (1, 5)", "INSERT INTO t VALUES (2, '5')",
+                      "INSERT INTO u VALUES (2, '5')", "INSERT INTO t VALUES (3, 5.0)", "INSERT INTO u VALUES (3, 5.0)",
+                      "UPDATE t SET a = 5.0 WHERE id = 2", "DELETE FROM u WHERE id = 1"]
+        for t_strict, u_strict in ((False, True), (True, False), (True, True), (False, False)):
+            schema = (
+                f"CREATE TABLE t (id INTEGER PRIMARY KEY, a ANY){' STRICT' if t_strict else ''}; "
+                f"CREATE TABLE u (id INTEGER PRIMARY KEY, a ANY){' STRICT' if u_strict else ''};"
+            )
+            for key in ("t.a", "u.a"):
+                for having in ("= '5'", "= 5", "IS NOT NULL", "> '4'"):
+                    with self.subTest(t_strict=t_strict, u_strict=u_strict, key=key, having=having):
+                        self.compare(
+                            schema,
+                            f"SELECT COUNT(*) AS n FROM t JOIN u ON t.id = u.id GROUP BY {key} HAVING {key} {having}",
+                            statements,
+                        )
+
+    def test_an_on_condition_the_probe_cannot_resolve_is_not_probed_as_written(self) -> None:
+        """The condition of the ON of a LEFT JOIN is probed for the rows of the preserved table with the trigger row's
+        values in place of ``u``'s columns. One the rewrite cannot make exact (a list of rows with a column among its values,
+        compared by the affinities of the last row) must send the maintenance to the path that does not probe, not be probed
+        as written, where the row of ``u`` that was just inserted does not match the row it is compared with (sixth review)."""
+        self.compare(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x); CREATE TABLE u (uid INTEGER PRIMARY KEY, w TEXT, k INTEGER);",
+            "SELECT t.id, COUNT(u.uid) AS n FROM t LEFT JOIN u ON (t.x, 5) IN ((u.w, u.k), (u.k, 5)) GROUP BY t.id",
+            ["INSERT INTO t VALUES (1, 7)", "INSERT INTO u VALUES (1, '7', 5)", "INSERT INTO u VALUES (2, 'a', 7)",
+             "UPDATE t SET x = '7' WHERE id = 1", "DELETE FROM u WHERE uid = 1", "UPDATE u SET w = 'z', k = 7 WHERE uid = 2",
+             "INSERT INTO t VALUES (2, 7)", "INSERT INTO u VALUES (3, 7, 5)"],
+        )
+
     def test_a_stored_aggregate_is_compared_with_a_subquery_as_the_original_does(self) -> None:
         # COUNT(*) has no affinity: against the TEXT column w it is converted to text ('5' = '05' is false), where the
         # INTEGER column that stores it would convert w to a number (5 = 5). A join aggregate keeps such a HAVING in

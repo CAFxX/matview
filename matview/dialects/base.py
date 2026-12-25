@@ -907,6 +907,12 @@ class DialectBaseMixin(MixinHost):
         return quote_sql_identifier(s, self.dialect)
 
     def _lookup_col_def(self, expr: Optional[str]) -> Optional[ColumnDef]:
+        found = self._lookup_column(expr)
+        return None if found is None else found[1]
+
+    def _lookup_column(self, expr: Optional[str]) -> Optional[Tuple[TableSchema, ColumnDef]]:
+        """The column a simple column expression names, with the schema of the table that has it (equal definitions in
+        two tables are two columns: a property of the table, such as STRICT, belongs to the table)."""
         if not expr:
             return None
         s = expr.strip()
@@ -925,7 +931,7 @@ class DialectBaseMixin(MixinHost):
                     if ts:
                         for c_def in ts.columns.values():
                             if c_def.name.lower() == col_clean:
-                                return c_def
+                                return ts, c_def
             if not known_qual:
                 for j in self.view.joins:
                     if j.table_name.lower() == prefix_clean:
@@ -934,14 +940,14 @@ class DialectBaseMixin(MixinHost):
                         if ts:
                             for c_def in ts.columns.values():
                                 if c_def.name.lower() == col_clean:
-                                    return c_def
+                                    return ts, c_def
             if not known_qual:
                 ts = self._schemas_lower.get(prefix_clean)
                 if ts:
                     known_qual = True
                     for c_def in ts.columns.values():
                         if c_def.name.lower() == col_clean:
-                            return c_def
+                            return ts, c_def
             return None
 
         col_clean = (
@@ -952,13 +958,13 @@ class DialectBaseMixin(MixinHost):
         if self.primary_schema:
             for c_def in self.primary_schema.columns.values():
                 if c_def.name.lower() == col_clean:
-                    return c_def
+                    return self.primary_schema, c_def
         for t_name in self.view.referenced_tables:
             ts = self._schemas_lower.get(t_name.lower())
             if ts:
                 for c_def in ts.columns.values():
                     if c_def.name.lower() == col_clean:
-                        return c_def
+                        return ts, c_def
         return None
 
     def _is_simple_col_ref(self, expr: str) -> bool:
