@@ -363,6 +363,12 @@ by `test_native_dml_interactions.py`.
 
 Every review, own or independent, walks this list (AGENTS.md requires it):
 
+- Design before code for a production fix that changes a maintenance strategy
+  or its routing: a short design note (shapes covered, strategy, cost class per
+  engine, live-view oracle tests planned) gets the independent Opus adversarial
+  review first; the code review then checks the code against the accepted note.
+  Evidence: #506 had 9 review rounds, rounds 2-7 design send-backs
+  (periodic-reports/process-efficiency-2026-12-25.md, tweak 4).
 - Semantic equivalence: every new or changed view shape, DML kind and engine is
   checked against the independent oracle (the original view run natively on the
   same database state), not against generated SQL or backing-table state;
