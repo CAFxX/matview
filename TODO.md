@@ -573,6 +573,35 @@ Found by `KeywordColumnNamesTest` (`test_sqlite_result_affinity.py`) while fixin
   - Expected: a registration or an explicit refusal, never an internal error (`SELECT tablesample` does not parse as an expression in sqlglot, so `.expressions[0]` is empty).
   - Test: the same view in `KeywordColumnNamesTest` once the word is handled.
 
+## B12b round 8c findings (2026-12-25)
+
+From the independent review of `fix/b12b` at `2008425c` (journal `docs/provenance/journal/2026-12-22-b12-sqlite-affinity.md`, Round 8c) and the matrix of the CAST fix. None blocks the branch; the review's claims were not given a second adversarial check unless said so.
+
+### P1
+
+- [ ] **B12b-8c-01 SQLite (master and `fix/b12b`, 3.40.1, 3.46.1, 3.54.1): `x UNION CAST(i AS REAL)` where `x` is a BLOB column stores the integer 5 where the live view returns the real 5.0, and which one it stores depends on the order of the writes.**
+  - Repro: `CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB, i INTEGER)`, register `SELECT b AS c0 FROM t UNION SELECT CAST(i AS REAL) FROM t`, insert `(1, 5, NULL)` then `(2, NULL, 5)`; with the two inserts in the other order the stored value is the real. Same with `DOUBLE`, `FLOAT`, `DOUBLE PRECISION` as the type, and found by `CastTypeNameTests` (`test_sqlite_result_affinity.py`) with the `UNION` x BLOB cell excluded from `cast_compound_jobs` until this is fixed.
+  - Observed: `SELECT c0, typeof(c0) FROM mv` gives `(5, 'integer')`, the live view `(5.0, 'real')` in both orders (the live view is the oracle; values equal by comparison and different in storage class).
+  - Expected: the stored value is the one the live view returns, or the compound is refused with a remedy (CAST the other arm).
+  - Test: put `UNION` x `gb` back in `cast_compound_jobs`.
+  - Related, not triaged (3.40.1, master also wrong; the generator `gg.py` of the round-8 review, seeds 2400, 14970 and 22985 of its `comp` shape, 2,000 compound views run): a compound that differs from the live view in the storage class of a value (`EXCEPT` and `UNION` arms; 22985: live `5.0` real, stored `5` integer). Probably the same cause.
+
+- [ ] **B12b-8c-02 SQLite (`fix/b12b`; master fails the same way for `j -> '$.'` and `j -> k`): a user's own INSERT/UPDATE on a base table fails ('bad JSON path', 'malformed JSON') because a trigger evaluates a group or window key for a row that the view's WHERE or join excludes.**
+  - Repro: a window view `PARTITION BY j -> '$x'` with `WHERE n > 0`, then `INSERT` with `j = '{"a":5}'`, `n = -1`. 4 more generated cases on 3.54.1, among them `LEFT JOIN ... GROUP BY x.j || (y.n ->> 'a'), y.id` with malformed JSON (fails on master once `y.id` is dropped).
+  - Expected: the write succeeds (the row is not in the view).
+  - Fix idea: `CASE WHEN <view WHERE on NEW/OLD> THEN <key> END` in the window trigger; hand-patched it was exact on 7,500 of 7,500 steps on each of 3 versions. Joins (the same on the ON condition) not tried.
+
+### P2
+
+- [ ] **B12b-8c-03 Test gaps of round 8 (the shipped code is right; the faults survive):** HAVING with a different CAST type than the key (a fold to nothing survives); `t.b NOT IN u` in `test_not_in_is_printed_as_written_whatever_follows_it` (use a one-column table: the fault that prints it as `NOT IN ()` survives); a parenthesised left operand `(a + 1) ->> b`; a NATURAL chain where only the second and third source share a column; the dialect's import-time check with one arrow misplaced, and that it is called. The reviewer's fault injection killed 14 of 25 faults.
+
+### P3
+
+- [ ] **B12b-8c-04 SQLite (loud, `fix/b12b` vs master): a column named `true`, `false`, `current_date` or `current_timestamp` is refused in shapes master registers** (10 cases of the 3,108 of the keyword-name sweep are still refused, 6 of them for plain names too). Expected: registered or refused with the name in the message.
+- [ ] **B12b-8c-05 SQLite (`fix/b12b`): `CAST(x AS ANY)` leaves `register_view` as sqlglot's `ParseError` ("Expected TYPE after CAST") instead of a typed refusal** (from the matrix of `CastTypeNameTests`, 3.40.1, 3.46.1, 3.54.1; master not checked). SQLite accepts the name (NUMERIC affinity in a table that is not STRICT). Expected: registered, or a typed refusal naming the type.
+- [ ] **B12b-8c-06 SQLite (master too): sqlglot reads `f(j -> 'a')` as a `Lambda`;** no wrong view found.
+- [ ] **B12b-8c-07 Audit: other readers of the type of a CAST on SQLite** (`dialects/comparison_class.py` `_of_data_type(node.to)`, `planner.py` `_CAST_TYPED_DTYPES`) take the type sqlglot reads, not the name as written (`CAST(x AS STRING)` is NUMERIC in SQLite, not text); the affinity of a CAST in `sqlite_affinity.py` reads the name as written since the fix of Round 8c. Check each against the live view for names whose letters and sqlglot's reading disagree (`STRING`, `"CHAR INT"`, `DATETIME`, `BOOLEAN`).
+
 ## Merge train 4 residuals (2026-12-18)
 
 Found by the independent reviews of `fix/b2` (PostgreSQL identifier case, primary-key grouping), `fix/b3` (MySQL/MariaDB HAVING on a collation-merged key, registration raw errors), `fix/b10` (SQLite over-refusals and plain-view inlining) and by the CI-cost round (`ci/cost-r2`). Repros as reported by the reviewers (not re-run by the assembler); each is pre-existing on `master` unless it says otherwise. Not natively exercised by this train: MySQL/MariaDB for the `fix/b2` changes, the PostgreSQL fuzz suite 12, and the `union_all_agg.py` / `tier2.py` helper sites (covered only by the reviewer's 25-shape probe: 21 exact on PG 18).

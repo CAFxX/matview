@@ -34,6 +34,7 @@ from sqlglot import exp as sqlglot_exp
 
 from .engines import Dialect
 from .sql_frontend import _sqlite_type_affinity, parse_sql_ast
+from .sqlite_dialect import WRITTEN_TYPE
 
 
 class Stored(str, Enum):
@@ -83,10 +84,6 @@ class Leaf:
 _OTHER = Leaf("OTHER")
 _FIXPOINT_ROUNDS = 6  # the leaf kinds are few: a recursive CTE settles in two or three rounds
 _ROWID_NAMES = frozenset({"rowid", "_rowid_", "oid"})
-
-#: The cast targets whose SQLite spelling (sqlglot renders them INTEGER, TEXT) gives the INTEGER and the TEXT affinity.
-_INTEGER_CAST_TYPES = frozenset(sqlglot_exp.DataType.INTEGER_TYPES) - {sqlglot_exp.DataType.Type.BIT}
-_TEXT_CAST_TYPES = frozenset(sqlglot_exp.DataType.TEXT_TYPES)
 
 #: The affinities of a base column whose values a stored column of the key's affinity keeps unchanged, for a column
 #: that SQLite reports with the key's affinity although the arms of its compound select differ. Found by running every
@@ -325,9 +322,13 @@ class _Tracer:
             # (negative zero is not a literal a REAL column keeps: it stores -0.0 as the integer 0, which reads +0.0)
             return [Leaf("EXPR")]
         if isinstance(node, sqlglot_exp.Cast) and not isinstance(node, sqlglot_exp.TryCast):
+            # SQLite gives the result of a CAST the affinity of the type name as it was written (``STRING``, which sqlglot
+            # reads as TEXT, has none of the letters of a TEXT name and is NUMERIC): the same rule as for a declared type
+            written = node.meta.get(WRITTEN_TYPE)
             target = node.args.get("to")
-            kind = target.this if isinstance(target, sqlglot_exp.DataType) else None
-            return [Leaf("CAST", "INTEGER" if kind in _INTEGER_CAST_TYPES else "TEXT" if kind in _TEXT_CAST_TYPES else "")]
+            spelled = written if written is not None else target.sql(dialect="sqlite") if target is not None else ""
+            affinity = _sqlite_type_affinity(spelled)
+            return [Leaf("CAST", affinity if affinity in ("INTEGER", "TEXT") else "")]
         if isinstance(node, sqlglot_exp.Null):
             return [Leaf("NULL")]
         if isinstance(node, sqlglot_exp.Literal):

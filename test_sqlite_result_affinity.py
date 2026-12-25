@@ -1721,5 +1721,92 @@ class KeywordColumnNamesTest(unittest.TestCase):
         self.assertGreater(registered, total * 0.7, f"{registered} of {total} registered")
 
 
+#: Type names of a CAST as they are written. SQLite gives the result the affinity of the letters of the name (datatype3.html
+#: section 3.1: INT, then CHAR / CLOB / TEXT, then BLOB, then REAL / FLOA / DOUB, else NUMERIC), whatever sqlglot reads the
+#: name as: STRING (read as TEXT) is NUMERIC, "CHAR INT" is INTEGER, DATETIME and BOOLEAN are NUMERIC.
+CAST_TYPE_NAMES = (
+    "STRING", '"CHAR INT"', "INT", "TEXT", "VARCHAR(5)", "DOUBLE", "FLOAT", "BLOB", "NUMERIC", "DECIMAL(5, 2)", "DATETIME",
+    "BOOLEAN", "text", "string", '"STRING"', '"int"', "varchar(5)", "CHARACTER VARYING(5)",
+    "DOUBLE PRECISION", "JSON", "DATE", "BIT", "REAL", "INTEGER",
+    "ınt", "ﬁnt",  # non-ASCII letters that str.upper() reads as the I of INT (SQLite reads ASCII letters only: NUMERIC)
+)
+CAST_COMPOUND_OPERATORS = ("UNION ALL", "UNION", "INTERSECT", "EXCEPT")
+#: The other arm: a column of each affinity (INTEGER, TEXT, REAL, NUMERIC, none)
+CAST_OTHER_ARMS = ("gi", "gt", "gr", "gn", "gb")
+
+
+def cast_compound_jobs() -> List[Tuple[str, str, str]]:
+    """Every type name x operator x other arm, except ``UNION`` against the BLOB column: its rows that are equal by value
+    and differ in storage class (the integer 5 and the real 5.0) leave a plan-dependent representative (TODO)."""
+    return [
+        (name, operator, other)
+        for name in CAST_TYPE_NAMES for operator in CAST_COMPOUND_OPERATORS for other in CAST_OTHER_ARMS
+        if not (operator == "UNION" and other == "gb")
+    ]
+
+
+def cast_compound_problem(job: Tuple[str, str, str]) -> Tuple[bool, Optional[str]]:
+    """``(registered, problem)``: whether ``SELECT <other> UNION.. SELECT CAST(gi AS <name>)`` registered, and what differs
+    from the live view after the population and each transition (None when it is equal or the view was refused)."""
+    name, operator, other = job
+    select = f"SELECT {other} AS c0 FROM t {operator} SELECT CAST(gi AS {name}) FROM t"
+    try:
+        fixture = Fixture(select, refusal_ok=True)
+    except REFUSALS:
+        return False, None
+
+    class Collect(unittest.TestCase):
+        def runTest(self) -> None:  # pragma: no cover - the case is run by ``check_transitions``, which only needs ``fail``
+            pass
+
+    test = Collect()
+    try:
+        check_transitions(test, fixture, select, transitions(False))
+    except AssertionError as exc:
+        return True, str(exc)[:300]
+    finally:
+        fixture.close()
+    return True, None
+
+
+class CastTypeNameTests(unittest.TestCase):
+    #: The affinity SQLite gives ``CAST(x AS name)`` (datatype3.html section 3.1, from the letters of the name and not
+    #: from the type sqlglot reads) as ``Leaf.affinity``: INTEGER and TEXT only, any other is the empty string.
+    CAST_AFFINITY: Dict[str, str] = {
+        "STRING": "", '"STRING"': "", "string": "", '"CHAR INT"': "INTEGER", "INT": "INTEGER", '"int"': "INTEGER", "INTEGER": "INTEGER",
+        "TEXT": "TEXT", "text": "TEXT", "VARCHAR(5)": "TEXT", "varchar(5)": "TEXT",
+        "CHARACTER VARYING(5)": "TEXT", "DOUBLE": "", "FLOAT": "", "REAL": "", "DOUBLE PRECISION": "", "BLOB": "", "NUMERIC": "",
+        "DECIMAL(5, 2)": "", "DATETIME": "", "BOOLEAN": "", "JSON": "", "DATE": "", "BIT": "", "ınt": "", "ﬁnt": "",
+    }
+
+    def test_the_affinity_of_a_cast_is_read_from_the_type_name_as_written(self) -> None:
+        """Engine independent: ``STRING``, which sqlglot reads as TEXT, is NUMERIC (no INT, CHAR, CLOB or TEXT in the name);
+        ``"CHAR INT"`` is INTEGER (the INT rule comes first); ``ınt`` (a dotless i) is NUMERIC, as SQLite capitalizes ASCII
+        letters only."""
+        self.assertEqual(set(self.CAST_AFFINITY), set(CAST_TYPE_NAMES))
+        for name, expected in self.CAST_AFFINITY.items():
+            with self.subTest(name=name):
+                traced = output_leaves(f"SELECT CAST(gi AS {name}) AS c FROM t", lambda table: {"gi": "INTEGER"})
+                assert traced is not None
+                self.assertEqual([(leaf.kind, leaf.affinity) for leaf in traced[0]], [("CAST", expected)])
+
+    def test_a_cast_in_a_compound_has_the_affinity_of_the_type_name_as_written(self) -> None:
+        """A compound select whose arms differ (a column and a CAST to any type name) is refused or equals the live view
+        after the population and each transition, for every spelling of the type: on SQLite before 3.44 the column takes
+        the affinity of its first arm and a CAST to STRING (NUMERIC, not the TEXT sqlglot reads) next to a TEXT column
+        was stored as the text the other arm holds."""
+        jobs = cast_compound_jobs()
+        if "fork" in multiprocessing.get_all_start_methods():
+            with multiprocessing.get_context("fork").Pool(min(4, os.cpu_count() or 1)) as pool:
+                results = pool.map(cast_compound_problem, jobs, chunksize=8)
+        else:
+            results = [cast_compound_problem(job) for job in jobs]
+        problems = [f"{job}: {problem}" for job, (_, problem) in zip(jobs, results) if problem]
+        self.assertEqual(problems[:5], [], f"{len(problems)} of {len(jobs)} differ")
+        # not vacuous: the views of the same arm affinity register on every version
+        registered = sum(1 for ok, _ in results if ok)
+        self.assertGreater(registered, len(jobs) * 0.15, f"{registered} of {len(jobs)} registered")
+
+
 if __name__ == "__main__":
     unittest.main()

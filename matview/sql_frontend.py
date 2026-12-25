@@ -15,6 +15,7 @@ from sqlglot.tokenizer_core import TokenizerCore
 
 from .engines import (
     AggFunc,
+    ASCII_UPPER,
     ascii_fold,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -1818,7 +1819,7 @@ def _sqlite_type_affinity(declared_type: str) -> str:
     "DOUB" -> REAL; otherwise NUMERIC. For example "POINT REAL" has INTEGER
     affinity ("INT" in "POINT"), and "FLOATING POINT" has INTEGER affinity too.
     """
-    t = (declared_type or "").upper()
+    t = (declared_type or "").translate(ASCII_UPPER)
     if "INT" in t:
         return "INTEGER"
     if "CHAR" in t or "CLOB" in t or "TEXT" in t:

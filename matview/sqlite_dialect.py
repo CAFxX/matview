@@ -30,6 +30,8 @@ from sqlglot.dialects.sqlite import SQLite as _SQLite
 from sqlglot.generators.sqlite import SQLiteGenerator
 from sqlglot.parsers.sqlite import SQLiteParser
 
+from .engines import ASCII_UPPER
+
 #: meta of a ``Cast``: the text of its type as it was written
 WRITTEN_TYPE = "written_type"
 #: meta of the ``Not`` that is the ``NOT`` of ``x NOT IN`` (``NOT x IN`` has the same tree)
@@ -66,7 +68,7 @@ def fold_written_types(node: sqlglot_exp.Expr) -> None:
     for cast in node.find_all(sqlglot_exp.Cast):
         written = cast.meta.get(WRITTEN_TYPE)
         if written is not None:
-            cast.meta[WRITTEN_TYPE] = written.upper()
+            cast.meta[WRITTEN_TYPE] = written.translate(ASCII_UPPER)
 
 
 class WrittenSQLiteParser(SQLiteParser):

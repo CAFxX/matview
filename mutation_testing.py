@@ -5361,6 +5361,20 @@ MUTANTS = (
         target_test='test_sqlite_result_affinity.ResultColumnTests.test_numeric_arms_a_stored_column_would_convert_are_refused_with_a_remedy',
     ),
     Mutant(
+        name='sqlite-cast-affinity-is-that-of-the-type-sqlglot-reads',
+        source_path='matview/sqlite_affinity.py',
+        original='            spelled = written if written is not None else target.sql(dialect="sqlite") if target is not None else ""\n',
+        replacement='            spelled = target.sql(dialect="sqlite") if target is not None else ""\n',
+        target_test='test_sqlite_result_affinity.CastTypeNameTests.test_the_affinity_of_a_cast_is_read_from_the_type_name_as_written',
+    ),
+    Mutant(
+        name='sqlite-type-name-affinity-folds-non-ascii-letters',
+        source_path='matview/sql_frontend.py',
+        original='    t = (declared_type or "").translate(ASCII_UPPER)\n',
+        replacement='    t = (declared_type or "").upper()\n',
+        target_test='test_sqlite_result_affinity.CastTypeNameTests.test_the_affinity_of_a_cast_is_read_from_the_type_name_as_written',
+    ),
+    Mutant(
         name='sqlite-trigger-numeric-conversion-accepts-any-text',
         source_path='matview/sqlite_trigger_affinity.py',
         original="typeof({x}) = 'text' AND CAST({x} AS NUMERIC) = {x} THEN",
@@ -6581,7 +6595,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-dialect-written-types-not-folded',
         source_path='matview/sqlite_dialect.py',
-        original='            cast.meta[WRITTEN_TYPE] = written.upper()\n',
+        original='            cast.meta[WRITTEN_TYPE] = written.translate(ASCII_UPPER)\n',
         replacement='            cast.meta[WRITTEN_TYPE] = written\n',
         target_test='test_sqlite_trigger_affinity.WrittenSqlViewTests.test_a_type_respelled_in_a_having_is_the_group_key_it_names',
     ),
