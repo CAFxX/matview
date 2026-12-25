@@ -45,6 +45,15 @@ class _Parser(SQLiteParser):
     # a call of any function is an ``Anonymous`` node: printed with its name and arguments as parsed
     FUNCTIONS = {}
     FUNCTION_PARSERS = {"CAST": lambda self: self._parse_written_cast()}
+    # ``j -> 'a.b'``: sqlglot turns the right operand of a JSON arrow into a JSON path (``'$.a.b'``), which SQLite reads as
+    # another key: the operand stays the expression that was written, whatever it is (a key, a path, a column, a number)
+    COLUMN_OPERATORS = {
+        **SQLiteParser.COLUMN_OPERATORS,
+        TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=operand)),
+        TokenType.DARROW: lambda self, this, operand: self.expression(
+            sqlglot_exp.JSONExtractScalar(this=this, expression=operand)
+        ),
+    }
 
     def _parse_paren(self) -> Optional[sqlglot_exp.Expr]:
         """A parenthesis of the text (sqlglot also adds ones of its own where it groups otherwise than the text does)."""

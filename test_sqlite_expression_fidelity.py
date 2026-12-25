@@ -91,6 +91,31 @@ class PrintedExpressionTests(unittest.TestCase):
         self.assertGreater(checked, 5000, "the corpus must exercise the engine's functions, not skip them")
         self.assertEqual(different, [])
 
+    def test_the_right_operand_of_a_json_arrow_is_printed_as_written(self) -> None:
+        """sqlglot reads the key literal of ``->`` and ``->>`` as a JSON path (``'a.b'`` is ``'$.a.b'``): in SQLite 3.45 and
+        later a text that does not start with ``$`` is a key (``'a.b'`` is the member of that name), so the printed text read
+        another member (sixth review's NEW-1). Every shape of operand of both arrows, evaluated on a document that holds each."""
+        conn = sqlite3.connect(":memory:")
+        members = '{"a":{"b":7,"c":[8,9]},"a.b":2,"a[0]":3,"a:b":4,"a b":5,"":6,"0":[7,8],"$.a":9,"it\'s":1}'
+        document = "'" + members.replace("'", "''") + "'"
+        operands = (
+            "'a'", "'a.b'", "'a[0]'", "'a:b'", "'a b'", "''", "'0'", "'$.a'", "'$.a.b'", "'$.a.c[1]'", "'$[0]'", "'$'", "'it''s'",
+            "0", "1", "-1", "NULL", "5 - 4", "('a' || '.b')", "x'61'", "'a' COLLATE NOCASE", "CAST('a' AS TEXT)", "'$.' || 'a'",
+        )
+        checked = 0
+        for arrow in ("->", "->>"):
+            for operand in operands:
+                for written in (
+                    f"{document} {arrow} {operand}", f"({document} {arrow} {operand}) = 7", f"{document} {arrow} {operand} {arrow} 1",
+                    f"json({document}) {arrow} {operand} IS NULL",
+                ):
+                    expected = evaluate(conn, written)
+                    printed = print_expression(parse_expression(written))
+                    with self.subTest(written=written):
+                        self.assertEqual(evaluate(conn, printed), expected, printed)
+                    checked += 1 if not expected.startswith("error") else 0
+        self.assertGreater(checked, 60, "most operands must be ones the engine takes")
+
     def test_the_types_and_functions_sqlglot_transpiles(self) -> None:
         """The cases the corpus above found in sqlglot 30.33: each was printed as another expression."""
         for written in (

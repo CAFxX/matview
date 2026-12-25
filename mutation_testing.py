@@ -6375,6 +6375,20 @@ MUTANTS = (
         replacement='    if leaf.kind == "OTHER":\n        return None\n',
         target_test='test_sqlite_result_affinity.ResultStorageTests.test_an_arm_that_cannot_be_traced_disagrees_with_every_other_arm',
     ),
+    Mutant(
+        name='sqlite-json-arrow-key-is-read-as-a-path',
+        source_path='matview/sqlite_expression.py',
+        original='        TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=operand)),\n',
+        replacement='        TokenType.ARROW: lambda self, this, operand: self.expression(sqlglot_exp.JSONExtract(this=this, expression=self.dialect.to_json_path(operand))),\n',
+        target_test='test_sqlite_trigger_affinity.JsonKeyViewTests.test_a_json_key_is_kept_as_written',
+    ),
+    Mutant(
+        name='sqlite-json-double-arrow-key-is-read-as-a-path',
+        source_path='matview/sqlite_expression.py',
+        original='            sqlglot_exp.JSONExtractScalar(this=this, expression=operand)\n',
+        replacement='            sqlglot_exp.JSONExtractScalar(this=this, expression=self.dialect.to_json_path(operand))\n',
+        target_test='test_sqlite_expression_fidelity.PrintedExpressionTests.test_the_right_operand_of_a_json_arrow_is_printed_as_written',
+    ),
 )
 
 

@@ -919,6 +919,52 @@ class ReaderFilterCastTests(unittest.TestCase):
         ])
 
 
+class JsonKeyViewTests(unittest.TestCase):
+    """``j ->> 'a.b'`` reads the member named ``a.b`` (sixth review's NEW-1: the rewrite printed ``'$.a.b'``, a path, in the
+    WHERE, the group key and the FILTER of a view, and the HAVING of its reader view): the key is kept as written in every
+    position, for every shape of key and both arrows."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, j TEXT, n INTEGER);"
+    KEYS = ("'a'", "'a.b'", "'a[0]'", "'a:b'", "'a b'", "'0'", "'$.a'", "'$.a.b'", "'$[0]'", "'it''s'", "0")
+    POSITIONS = (
+        "SELECT id FROM t WHERE j {arrow} {key} = n",
+        "SELECT id, j {arrow} {key} = n AS m FROM t",
+        "SELECT j {arrow} {key} = n AS k, COUNT(*) AS c FROM t GROUP BY j {arrow} {key} = n",
+        "SELECT n, COUNT(*) FILTER (WHERE j {arrow} {key} = n) AS c FROM t GROUP BY n",
+        "SELECT j, COUNT(*) AS c FROM t GROUP BY j HAVING j {arrow} {key} = 5",
+        "SELECT id, CASE WHEN j {arrow} {key} = n THEN 1 ELSE 0 END AS m FROM t",
+    )
+    DOCUMENTS = (
+        '{"a.b": 5}', '{"a": {"b": 5}}', '{"a[0]": 5}', '{"a": [5]}', '{"a:b": 5}', '{"a b": 5}', '{"": 5}', '{"0": 5}',
+        '{"$.a": 5}', '{"a": 5}', '[5]', '{"it\'s": 5}', '{"$": 5}',
+    )
+
+    def test_a_json_key_is_kept_as_written(self) -> None:
+        checked = 0
+        for position in self.POSITIONS:
+            for arrow in ("->", "->>"):
+                for key in self.KEYS:
+                    select = position.format(arrow=arrow, key=key)
+                    conn = sqlite3.connect(":memory:", isolation_level=None)
+                    conn.executescript(self.SCHEMA)
+                    manager = MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        manager.register_view(view_sql=f"CREATE VIEW mv AS {select}")
+                    conn.execute(f"CREATE TEMP VIEW lv AS {select}")
+                    with self.subTest(select=select):
+                        for number, document in enumerate(self.DOCUMENTS, 1):
+                            conn.execute("INSERT INTO t VALUES (?, ?, 5)", (number, document))
+                            self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), f"after inserting {document}")
+                        conn.execute("UPDATE t SET j = '{\"a.b\": 5, \"a\": {\"b\": 5}}' WHERE id % 2 = 0")
+                        self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), "after update")
+                        conn.execute("DELETE FROM t WHERE id % 3 = 0")
+                        self.assertEqual(rows(conn, "mv"), rows(conn, "lv"), "after delete")
+                    conn.close()
+                    checked += 1
+        self.assertEqual(checked, len(self.POSITIONS) * 2 * len(self.KEYS))
+
+
 class RemedyTests(unittest.TestCase):
     """A refusal names a remedy, and the remedy is a view that registers and is exact (fifth review: the remedy 'a column of
     the same table or CAST' did not work for a VALUES with a column in it, for a REAL operand against a VALUES or a list of
