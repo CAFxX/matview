@@ -561,7 +561,13 @@ class InListTests(unittest.TestCase):
         self.assertEqual(different[:3], [])
         self.assertGreater(outcomes["same"], 40)
         self.assertGreater(outcomes["refused"], 100)
-        self.assertEqual(oracle.judge("(NEW.g, NEW.i) IN ((SELECT 1, 2))"), "refused")
+        # a subquery as an element of the list: refused where the engine takes it (3.40 does not parse it: invalid)
+        try:
+            sqlite3.connect(":memory:").execute("SELECT (1, 2) IN ((SELECT 1, 2))")
+            engine_takes_it = True
+        except sqlite3.Error:
+            engine_takes_it = False
+        self.assertEqual(oracle.judge("(NEW.g, NEW.i) IN ((SELECT 1, 2))"), "refused" if engine_takes_it else "invalid")
         # lists of values that have no affinity of their own are rewritten, not refused
         for expression in ("(NEW.g, NEW.i) IN ((5, 7), ('5', NULL))", "(NEW.i, NEW.g) NOT IN ((1 + 1, '5'), (-1, 'a'))", "(NEW.nc, NEW.x) IN ((5, 7))"):
             self.assertEqual(oracle.judge(expression), "same", expression)
