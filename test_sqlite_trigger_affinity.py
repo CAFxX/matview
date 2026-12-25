@@ -1169,6 +1169,58 @@ class RemedyTests(unittest.TestCase):
                 Case(self, remedy).run()
 
 
+class JoinRemedyTests(unittest.TestCase):
+    """The remedy of a refusal of a view that joins two tables names the written table as the user wrote it (the sixth
+    review: ``(5, y.a) = (id, y.id)`` for ``x.id``, which is ambiguous in a join, and ``NEW.id`` in the refused
+    comparison): pasted into the view it registers and is exact."""
+
+    SCHEMA = "CREATE TABLE x (id INTEGER PRIMARY KEY, a REAL, g TEXT); CREATE TABLE y (id INTEGER PRIMARY KEY, a REAL, g TEXT);"
+    STATEMENTS = (
+        "INSERT INTO x VALUES (1, 5.0, '5')", "INSERT INTO y VALUES (1, 5, '5')", "INSERT INTO x VALUES (5, 5, 'a')",
+        "INSERT INTO y VALUES (5, 1.0, '1')", "INSERT INTO y VALUES (2, 2, '2')", "INSERT INTO x VALUES (2, 2, 'b')",
+        "UPDATE x SET a = 1 WHERE id = 5", "UPDATE y SET a = 5.0 WHERE id = 1", "DELETE FROM y WHERE id = 5", "DELETE FROM x WHERE id = 1",
+    )
+    # (view with the refused list, the text its remedy contains, the same view with the remedy for the list)
+    CASES = (
+        (
+            "SELECT x.id AS i, COUNT(*) AS c FROM x JOIN y ON y.id = x.id WHERE (5, y.a) IN ((x.id, y.id)) GROUP BY x.id",
+            "(5, y.a) = (x.id, y.id)",
+            "SELECT x.id AS i, COUNT(*) AS c FROM x JOIN y ON y.id = x.id WHERE (5, y.a) = (x.id, y.id) GROUP BY x.id",
+        ),
+        (
+            "SELECT p.id AS i, COUNT(*) AS c FROM x AS p JOIN y ON y.id = p.id WHERE (p.a, y.a) IN ((p.id, y.id), (1, 2)) GROUP BY p.id",
+            "(p.a, y.a) = (p.id, y.id) OR (p.a, y.a) = (1, 2)",
+            "SELECT p.id AS i, COUNT(*) AS c FROM x AS p JOIN y ON y.id = p.id "
+            "WHERE (p.a, y.a) = (p.id, y.id) OR (p.a, y.a) = (1, 2) GROUP BY p.id",
+        ),
+        (
+            "SELECT x.id AS i, COUNT(*) AS c FROM x JOIN y ON (x.a, y.a) IN ((x.id, y.id), (1, 2)) GROUP BY x.id",
+            "(x.a, y.a) = (x.id, y.id) OR (x.a, y.a) = (1, 2)",
+            "SELECT x.id AS i, COUNT(*) AS c FROM x JOIN y ON (x.a, y.a) = (x.id, y.id) OR (x.a, y.a) = (1, 2) GROUP BY x.id",
+        ),
+        (
+            "SELECT y.id AS i, COUNT(*) AS c FROM x JOIN y ON x.id = y.id WHERE y.a IN (VALUES (x.id), (3)) GROUP BY y.id",
+            "y.a = x.id OR y.a = 3",
+            "SELECT y.id AS i, COUNT(*) AS c FROM x JOIN y ON x.id = y.id WHERE y.a = x.id OR y.a = 3 GROUP BY y.id",
+        ),
+    )
+
+    def test_a_remedy_names_the_written_table_and_is_exact(self) -> None:
+        for refused, text, remedy in self.CASES:
+            with self.subTest(refused=refused):
+                conn = sqlite3.connect(":memory:", isolation_level=None)
+                conn.executescript(self.SCHEMA)
+                with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+                    MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+                        view_sql=f"CREATE VIEW mv AS {refused}"
+                    )
+                message = str(raised.exception)
+                self.assertIn(text, message.split("Remedy:", 1)[1])
+                for trigger_row in ("NEW.", "OLD."):
+                    self.assertNotIn(trigger_row, message)
+                PointedTests.compare(self, self.SCHEMA, remedy, self.STATEMENTS)  # type: ignore[arg-type]
+
+
 class RowListViewTests(unittest.TestCase):
     """``(a, b) IN ((1, 2), (x, 3))``: the engine compares every row by the affinities of the last one, so a list with a
     column or a CAST among its values is refused and a list of plain values is kept (evidence at the expression level:

@@ -5622,7 +5622,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-trigger-collation-an-explicit-collate-inside-an-expression-is-guessed',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if any(c.find_ancestor(sqlglot_exp.Select) is scope for c in node.find_all(sqlglot_exp.Collate)):\n            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n',
+        original='        if any(c.find_ancestor(sqlglot_exp.Select) is scope for c in node.find_all(sqlglot_exp.Collate)):\n            raise AffinityUnresolved(self._shown(node))\n',
         replacement='',
         target_test='test_sqlite_trigger_affinity.RewriteTests.test_what_the_rewrite_cannot_resolve_is_refused',
     ),
@@ -5769,7 +5769,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-trigger-collation-an-explicit-collate-in-an-in-list-is-ignored',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='            if not self._collation(left)[1] and any(\n                c.find_ancestor(sqlglot_exp.In) is node for v in values for c in v.find_all(sqlglot_exp.Collate)\n            ):\n                raise AffinityUnresolved(node.sql(dialect="sqlite"))\n',
+        original='            if not self._collation(left)[1] and any(\n                c.find_ancestor(sqlglot_exp.In) is node for v in values for c in v.find_all(sqlglot_exp.Collate)\n            ):\n                raise AffinityUnresolved(self._shown(node))\n',
         replacement='',
         target_test='test_sqlite_trigger_affinity.RewriteTests.test_what_the_rewrite_cannot_resolve_is_refused',
     ),
@@ -6168,14 +6168,14 @@ MUTANTS = (
     Mutant(
         name='sqlite-real-operand-in-a-values-is-rewritten-as-a-list',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if any(self._affinities(element)[0] == "REAL" for element in elements):\n            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, values))\n',
+        original='        if any(self._affinities(element)[0] == "REAL" for element in elements):\n            raise AffinityUnresolved(self._shown(node), self._written_out(node.this, values))\n',
         replacement='        return\n',
         target_test='test_sqlite_expression_fidelity.InListTests.test_a_real_operand_compared_with_a_values_or_a_row_list_is_exact_or_refused',
     ),
     Mutant(
         name='sqlite-collate-inside-a-row-reaches-the-expression-around',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if any(True for _ in node.find_all(sqlglot_exp.Collate)):\n            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n',
+        original='        if any(True for _ in node.find_all(sqlglot_exp.Collate)):\n            raise AffinityUnresolved(self._shown(node))\n',
         replacement='        return\n',
         target_test='test_sqlite_expression_fidelity.RowCollationTests.test_a_collate_in_a_row_does_not_reach_the_expression_around_it',
     ),
@@ -6210,7 +6210,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-values-in-list-has-a-column-with-an-affinity-of-its-own',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if any(self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions):\n            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, listed))\n',
+        original='        if any(self._affinities(element)[0] != "NONE" for row in rows for element in row.expressions):\n            raise AffinityUnresolved(self._shown(node), self._written_out(node.this, listed))\n',
         replacement='',
         target_test='test_sqlite_expression_fidelity.InListTests.test_a_list_that_is_empty_or_a_values_is_evaluated_as_the_original_is',
     ),
@@ -6287,29 +6287,29 @@ MUTANTS = (
     Mutant(
         name='sqlite-remedy-of-a-list-with-values-of-their-own-affinity-is-the-general-one',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, listed))\n',
-        replacement='            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n',
+        original='            raise AffinityUnresolved(self._shown(node), self._written_out(node.this, listed))\n',
+        replacement='            raise AffinityUnresolved(self._shown(node))\n',
         target_test='test_sqlite_trigger_affinity.RemedyTests.test_every_refusal_names_a_remedy_and_the_remedy_is_exact',
     ),
     Mutant(
         name='sqlite-remedy-of-a-real-operand-against-values-is-the-general-one',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, values))\n\n    def _in(',
-        replacement='            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n\n    def _in(',
+        original='            raise AffinityUnresolved(self._shown(node), self._written_out(node.this, values))\n\n    def _in(',
+        replacement='            raise AffinityUnresolved(self._shown(node))\n\n    def _in(',
         target_test='test_sqlite_trigger_affinity.RemedyTests.test_every_refusal_names_a_remedy_and_the_remedy_is_exact',
     ),
     Mutant(
         name='sqlite-remedy-of-a-row-list-with-a-column-is-the-general-one',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='            raise AffinityUnresolved(node.sql(dialect="sqlite"), self._written_out(node.this, values))\n        _repeated(node.this)',
-        replacement='            raise AffinityUnresolved(node.sql(dialect="sqlite"))\n        _repeated(node.this)',
+        original='            raise AffinityUnresolved(self._shown(node), self._written_out(node.this, values))\n        _repeated(node.this)',
+        replacement='            raise AffinityUnresolved(self._shown(node))\n        _repeated(node.this)',
         target_test='test_sqlite_trigger_affinity.RemedyTests.test_every_refusal_names_a_remedy_and_the_remedy_is_exact',
     ),
     Mutant(
         name='sqlite-remedy-names-the-trigger-row',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='                if column.table.upper() in ("NEW", "OLD"):  # the trigger row stands for the table of the view\n',
-        replacement='                if False:  # the trigger row stands for the table of the view\n',
+        original='            if column.table.upper() in ("NEW", "OLD"):\n                column.set("table", None if self.row_name',
+        replacement='            if False:\n                column.set("table", None if self.row_name',
         target_test='test_sqlite_trigger_affinity.RemedyTests.test_every_refusal_names_a_remedy_and_the_remedy_is_exact',
     ),
     Mutant(
@@ -6507,6 +6507,13 @@ MUTANTS = (
         original='[node.args.get("default") or null]',
         replacement='[node.args.get("default") or sqlglot_exp.Literal.string("")]',
         target_test='test_sqlite_maintenance_cost.PassedOnOperandCostTests.test_an_operand_of_columns_and_literals_of_one_class_is_evaluated_as_it_is',
+    ),
+    Mutant(
+        name='sqlite-remedy-of-a-join-view-is-not-qualified-by-the-written-alias',
+        source_path='matview/dialects/sqlite.py',
+        original='condition, row_name=target_alias\n',
+        replacement='condition\n',
+        target_test='test_sqlite_trigger_affinity.JoinRemedyTests.test_a_remedy_names_the_written_table_and_is_exact',
     ),
 )
 

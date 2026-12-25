@@ -7848,9 +7848,11 @@ class DialectBaseMixin(MixinHost):
 
         return self._exact_comparisons_or_refusal(expr, carried, f"a column of {self.view.base_table!r}")
 
-    def _exact_comparisons_or_refusal(self, expr: str, carried: Carried, what: str, condition: bool = False) -> str:
+    def _exact_comparisons_or_refusal(
+        self, expr: str, carried: Carried, what: str, condition: bool = False, row_name: Optional[str] = None
+    ) -> str:
         try:
-            return exact_comparisons(expr, carried, condition)
+            return exact_comparisons(expr, carried, condition, row_name)
         except ExpressionTooLarge as exc:
             raise UnsupportedMaterializedViewError(
                 f"View {self.logical_view_name!r}: an operand of a comparison of {what} is too large to be converted: "

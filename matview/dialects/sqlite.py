@@ -154,7 +154,9 @@ class SQLiteDialectMixin(MixinHost):
         the columns of the other tables have their own. ``condition``: only whether ``expr`` is true is used."""
         tables = {join.alias.lower(): self._sqlite_join_columns(join) for join in self.view.joins}
         tables[rec_prefix.lower()] = tables.get(target_alias.lower(), {})
-        return self._sqlite_exact_qualified_comparisons(expr, tables, {rec_prefix.lower()}, condition)
+        return self._sqlite_exact_qualified_comparisons(
+            expr, tables, {rec_prefix.lower()}, condition, row_name=target_alias
+        )
 
     def _sqlite_exact_probe_comparisons(
         self, expr: str, alias_by_idx: Dict[int, str], row_indexes: Set[int], condition: bool = False
@@ -168,11 +170,17 @@ class SQLiteDialectMixin(MixinHost):
         )
 
     def _sqlite_exact_qualified_comparisons(
-        self, expr: str, tables: Dict[str, Dict[str, Tuple[str, str]]], rows: Set[str], condition: bool = False
+        self,
+        expr: str,
+        tables: Dict[str, Dict[str, Tuple[str, str]]],
+        rows: Set[str],
+        condition: bool = False,
+        row_name: Optional[str] = None,
     ) -> str:
         """``expr`` with its comparisons rewritten to compare as the original's do (``sqlite_trigger_affinity``).
         ``tables`` has the columns of every table by the qualifier ``expr`` names it with; the columns of the
-        qualifiers in ``rows`` are those of a trigger row, which has no affinity."""
+        qualifiers in ``rows`` are those of a trigger row, which has no affinity. ``row_name`` is the name the user wrote
+        the table of a trigger row (``NEW``, ``OLD``) with."""
 
         def carried(column: sqlglot_exp.Column) -> Optional[CarriedColumn]:
             name = column.name.lower()
@@ -184,7 +192,7 @@ class SQLiteDialectMixin(MixinHost):
                 return None
             return CarriedColumn(found[0], "NONE" if qualifier in rows else found[0], found[1])
 
-        return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table", condition)
+        return self._exact_comparisons_or_refusal(expr, carried, "a column of a joined table", condition, row_name)
 
     def _sqlite_exact_reader_filter(self, filter_sql: str) -> str:
         """The filter the reader view applies to the store (a HAVING over the store's columns) with its comparisons
