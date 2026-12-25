@@ -64,6 +64,12 @@ class AffinityUnresolved(Exception):
         self.remedy = remedy
 
 
+class EmptyListTest(AffinityUnresolved):
+    """``x IS (y NOT IN ())`` with a ``y`` that holds, or may hold, a function call: SQLite 3.54 does not read the empty
+    list as the constant it is for 3.46 (a test of truth: ``x IS TRUE``) but evaluates ``y`` and compares ``x`` with the
+    result. ``remedy`` is the test of truth written out."""
+
+
 class ExpressionTooLarge(AffinityUnresolved):
     """An operand that the rewrite of a comparison repeats has more than ``_MAX_REPEATED_OPERAND`` nodes."""
 
@@ -89,6 +95,21 @@ class Converted(NamedTuple):
 
 
 Carried = Callable[[sqlglot_exp.Column], Optional[CarriedColumn]]
+
+
+# What an expression that holds no function call is made of (SQLite 3.54 keeps the operand of an empty IN list that has one,
+# as it would a side effect, and reads the list as a value). LIKE, GLOB, REGEXP, MATCH and the JSON arrows are calls of
+# functions for the parser (measured on 3.54.1, test_sqlite_trigger_affinity.EmptyListTests), and so is every function.
+_CALL_FREE = (
+    sqlglot_exp.Column, sqlglot_exp.Identifier, sqlglot_exp.Literal, sqlglot_exp.Null, sqlglot_exp.Boolean,
+    sqlglot_exp.Paren, sqlglot_exp.Tuple, sqlglot_exp.Placeholder, sqlglot_exp.Parameter, sqlglot_exp.DataType,
+    sqlglot_exp.Cast, sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Collate, sqlglot_exp.Neg, sqlglot_exp.Pos,
+    sqlglot_exp.BitwiseNot, sqlglot_exp.Not, sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.EQ, sqlglot_exp.NEQ,
+    sqlglot_exp.LT, sqlglot_exp.LTE, sqlglot_exp.GT, sqlglot_exp.GTE, sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ,
+    sqlglot_exp.Is, sqlglot_exp.In, sqlglot_exp.Between, sqlglot_exp.Add, sqlglot_exp.Sub, sqlglot_exp.Mul,
+    sqlglot_exp.Div, sqlglot_exp.Mod, sqlglot_exp.DPipe, sqlglot_exp.BitwiseAnd, sqlglot_exp.BitwiseOr,
+    sqlglot_exp.BitwiseLeftShift, sqlglot_exp.BitwiseRightShift,
+)
 
 
 def _element(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
@@ -453,10 +474,35 @@ class _Rewriter:
         ``+TRUE`` and every other operand is an operand of a comparison."""
         if not isinstance(node, (sqlglot_exp.NullSafeEQ, sqlglot_exp.NullSafeNEQ)):
             return False
+        right, _ = self._right_of_truth_test(node)
+        return isinstance(right, sqlglot_exp.Boolean) or (isinstance(right, sqlglot_exp.In) and self._is_empty_list(right))
+
+    def _right_of_truth_test(self, node: sqlglot_exp.Expr) -> Tuple[sqlglot_exp.Expr, bool]:
+        """The right operand of ``x IS <right>`` without the parentheses around it and the postfix NOT of ``y NOT IN ()``
+        (which is then true: the second result says it was there)."""
         right = self._peel(node.expression)
         if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):
-            right = right.this
-        return isinstance(right, sqlglot_exp.Boolean) or (isinstance(right, sqlglot_exp.In) and self._is_empty_list(right))
+            return right.this, True
+        return right, False
+
+    def _require_call_free_list_operand(self, node: sqlglot_exp.Expr) -> None:
+        """The empty list of ``x IS (y [NOT] IN ())`` is the constant of a test of truth only where ``y`` holds no function
+        call (``EmptyListTest``): a column that stands for an expression of the original (an aggregate, a stored
+        expression) may hold one and is no proof of it."""
+        right, negated = self._right_of_truth_test(node)
+        if not isinstance(right, sqlglot_exp.In):
+            return
+        operand = right.this
+        holds_call = any(not isinstance(inner, _CALL_FREE) for inner in operand.walk())
+        stands_for_expression = any(
+            (found := self.carried(column)) is not None and found.collation is None for column in operand.find_all(sqlglot_exp.Column)
+        )
+        if not (holds_call or stands_for_expression):
+            return
+        keyword = "NOT TRUE" if isinstance(node, sqlglot_exp.NullSafeNEQ) else "TRUE"
+        if not negated:  # ``y IN ()`` is false: the test is of falsehood
+            keyword = keyword.replace("TRUE", "FALSE")
+        raise EmptyListTest(self._shown(node), f"{self._shown(node.this)} IS {keyword}")
 
     @staticmethod
     def _is_empty_list(node: sqlglot_exp.In) -> bool:
@@ -464,6 +510,7 @@ class _Rewriter:
 
     def _comparison(self, node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
         if self._is_truth_test(node):
+            self._require_call_free_list_operand(node)
             return node
         left, right = node.this, node.expression
         if isinstance(self._peel(left), sqlglot_exp.Tuple) or isinstance(self._peel(right), sqlglot_exp.Tuple):

@@ -1044,6 +1044,62 @@ class PassedOnOperandTests(unittest.TestCase):
         self.assertGreater(registered, 70, "most of the shapes register")
 
 
+class EmptyListTests(unittest.TestCase):
+    """``x IS (y NOT IN ())``: SQLite 3.46 reads the empty list as the constant that it is (a test of truth, ``x IS TRUE``);
+    3.54 does so only where ``y`` holds no function call and otherwise evaluates ``y`` and compares ``x`` with it (measured:
+    ``5.0 IS (MIN(k) NOT IN ())`` is 1 on 3.46.1 and 0 on 3.54.1, ``5.0 IS (k NOT IN ())`` is 1 on both). The stored column
+    of a HAVING stands for an aggregate (a function call) of the original: found by the sixth review's generator
+    (seed 25152 of its ``inc`` mode, 3.54.1: the view had a row where the live view had none). A list whose operand is a call, or
+    may be one, is refused on every version, with the test of truth as the remedy, and one that is not is kept."""
+
+    SCHEMA = "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, g TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER);"
+    STATEMENTS = (
+        "SELECT 1", "INSERT INTO t VALUES (1, 5, '5')", "INSERT INTO t VALUES (2, 0, 'a')", "INSERT INTO t VALUES (3, NULL, NULL)",
+        "INSERT INTO u VALUES (1, 5)", "UPDATE t SET g = '0' WHERE id = 2", "INSERT INTO t VALUES (4, 1, '1')", "DELETE FROM t WHERE id = 1",
+        "INSERT INTO u VALUES (2, 0)", "UPDATE u SET k = 1 WHERE id = 1", "DELETE FROM t",
+    )
+    REFUSED = (  # (view, the test of truth its remedy names)
+        ("SELECT COUNT(*) AS n FROM t HAVING 5.0 IS (MIN(i) NOT IN ())", "5.0 IS TRUE"),
+        ("SELECT COUNT(*) AS n FROM t HAVING 1 IS (MAX(i) IN ())", "1 IS FALSE"),
+        ("SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (abs(g) NOT IN ())", "g IS TRUE"),
+        ("SELECT g, MAX(i) AS s FROM t GROUP BY g HAVING MAX(i) IS NOT (COUNT(*) NOT IN ())", "s IS NOT TRUE"),
+        ("SELECT g, MAX(i) AS s FROM t GROUP BY g HAVING MAX(i) IS NOT (COUNT(*) IN ())", "s IS NOT FALSE"),
+        ("SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (g LIKE 'a' NOT IN ())", "g IS TRUE"),
+        ("SELECT id, COUNT(*) OVER (PARTITION BY g IS (coalesce(i, 1) NOT IN ())) AS c FROM t", "g IS TRUE"),
+    )
+    KEPT = (
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (g NOT IN ())",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS NOT (g IN ())",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (g + 1 NOT IN ())",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (CAST(g AS TEXT) NOT IN ())",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING g IS (CASE WHEN g THEN 1 END IN ())",
+        # a key of the view is evaluated by the engine as written, in the trigger as in the original
+        "SELECT t.g IS (abs(t.i) NOT IN ()) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.i = u.k GROUP BY t.g IS (abs(t.i) NOT IN ())",
+        "SELECT g, COUNT(*) AS n FROM t GROUP BY g HAVING COUNT(*) IS (g || 'a' NOT IN ())",
+        "SELECT t.g IS (t.i NOT IN ()) AS k, COUNT(u.id) AS n FROM t LEFT JOIN u ON t.i = u.k GROUP BY t.g IS (t.i NOT IN ())",
+        "SELECT id, COUNT(*) OVER (PARTITION BY g IS (i NOT IN ())) AS c FROM t",
+    )
+
+    def test_a_list_whose_operand_may_hold_a_call_is_refused_with_the_test_of_truth_as_remedy(self) -> None:
+        for select, test_of_truth in self.REFUSED:
+            with self.subTest(select=select):
+                conn = sqlite3.connect(":memory:", isolation_level=None)
+                conn.executescript(self.SCHEMA)
+                with self.assertRaises(UnsupportedMaterializedViewError) as raised:
+                    MaterializedViewManager(conn, dialect=Dialect.SQLITE, accept_limitations=ACCEPT).register_view(
+                        view_sql=f"CREATE VIEW mv AS {select}"
+                    )
+                self.assertEqual(str(raised.exception).split("Remedy: write the test of truth, ", 1)[1], test_of_truth + ".")
+
+    def test_a_list_whose_operand_is_no_call_is_kept_and_exact(self) -> None:
+        for select in self.KEPT:
+            with self.subTest(select=select):
+                try:
+                    PointedTests.compare(self, self.SCHEMA, select, self.STATEMENTS)  # type: ignore[arg-type]
+                except UnsupportedMaterializedViewError as refusal:
+                    self.fail(f"refused: {refusal}")
+
+
 class ReaderProjectionTests(unittest.TestCase):
     """The reader view of a grouped view projects the store's columns: an aggregate under a CAST of any type name registers
     and equals the live view (sixth review: ``CAST(MAX(a) AS DATE)`` and nine other type names were refused when the

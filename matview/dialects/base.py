@@ -24,7 +24,14 @@ from ..engines import (
 )
 from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, ScopeResolver
 from ..sqlite_expression import UnfaithfulReading
-from ..sqlite_trigger_affinity import AffinityUnresolved, Carried, CarriedColumn, ExpressionTooLarge, exact_comparisons
+from ..sqlite_trigger_affinity import (
+    AffinityUnresolved,
+    Carried,
+    CarriedColumn,
+    EmptyListTest,
+    ExpressionTooLarge,
+    exact_comparisons,
+)
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
@@ -7869,6 +7876,13 @@ class DialectBaseMixin(MixinHost):
                 f"expression the engine evaluates. Remedy: write the grouping of the operators with parentheses, as in "
                 f"``(a = x) BETWEEN 0 AND 9`` (they change nothing for SQLite), or move the expression into a generated "
                 f"column, so that the comparison compares a column."
+            ) from exc
+        except EmptyListTest as exc:
+            raise UnsupportedMaterializedViewError(
+                f"View {self.logical_view_name!r}: the test {exc} of {what} is read as a test of truth by SQLite 3.46 and as "
+                f"a comparison with the value of the list's operand by SQLite 3.54 when that holds a function call (an "
+                f"aggregate is one), and the maintenance cannot tell which operand it reads. "
+                f"Remedy: write the test of truth, {exc.remedy}."
             ) from exc
         except AffinityUnresolved as exc:
             raise UnsupportedMaterializedViewError(

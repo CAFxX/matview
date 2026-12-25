@@ -6070,7 +6070,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-trigger-truth-test-converted-like-a-comparison',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if self._is_truth_test(node):\n            return node\n',
+        original='        if self._is_truth_test(node):\n            self._require_call_free_list_operand(node)\n            return node\n',
         replacement='',
         target_test='test_sqlite_trigger_affinity.TruthTestViewTests.test_every_column_against_every_spelling_of_a_test_of_truth',
     ),
@@ -6224,7 +6224,7 @@ MUTANTS = (
     Mutant(
         name='sqlite-truth-test-ignores-not-in-empty',
         source_path='matview/sqlite_trigger_affinity.py',
-        original='        if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):\n            right = right.this\n',
+        original='        if isinstance(right, sqlglot_exp.Not) and right.meta.get(POSTFIX_NOT):\n            return right.this, True\n',
         replacement='',
         target_test='test_sqlite_expression_fidelity.TruthTestOperandTests.test_a_test_of_truth_is_left_alone_and_a_comparison_with_the_same_value_is_converted',
     ),
@@ -6514,6 +6514,41 @@ MUTANTS = (
         original='condition, row_name=target_alias\n',
         replacement='condition\n',
         target_test='test_sqlite_trigger_affinity.JoinRemedyTests.test_a_remedy_names_the_written_table_and_is_exact',
+    ),
+    Mutant(
+        name='sqlite-empty-list-operand-with-a-call-is-a-test-of-truth',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='holds_call = any(not isinstance(inner, _CALL_FREE) for inner in operand.walk())',
+        replacement='holds_call = False',
+        target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_may_hold_a_call_is_refused_with_the_test_of_truth_as_remedy',
+    ),
+    Mutant(
+        name='sqlite-empty-list-operand-that-stands-for-an-expression-is-a-test-of-truth',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='found.collation is None for column in',
+        replacement='found.collation is False for column in',
+        target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_may_hold_a_call_is_refused_with_the_test_of_truth_as_remedy',
+    ),
+    Mutant(
+        name='sqlite-empty-list-remedy-tests-truth-of-a-list-that-is-false',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='        if not negated:  # ``y IN ()`` is false: the test is of falsehood\n',
+        replacement='        if False:  # ``y IN ()`` is false: the test is of falsehood\n',
+        target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_may_hold_a_call_is_refused_with_the_test_of_truth_as_remedy',
+    ),
+    Mutant(
+        name='sqlite-empty-list-remedy-forgets-is-not',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='"NOT TRUE" if isinstance(node, sqlglot_exp.NullSafeNEQ) else "TRUE"',
+        replacement='"TRUE"',
+        target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_may_hold_a_call_is_refused_with_the_test_of_truth_as_remedy',
+    ),
+    Mutant(
+        name='sqlite-empty-list-call-free-operand-is-refused-too',
+        source_path='matview/sqlite_trigger_affinity.py',
+        original='sqlglot_exp.Cast, sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Collate,',
+        replacement='sqlglot_exp.Case, sqlglot_exp.If, sqlglot_exp.Collate,',
+        target_test='test_sqlite_trigger_affinity.EmptyListTests.test_a_list_whose_operand_is_no_call_is_kept_and_exact',
     ),
 )
 
