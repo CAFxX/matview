@@ -6163,6 +6163,13 @@ MUTANTS = (
         replacement='    if not _read_by_the_statement_parser_as_no_expression(sql, Dialect.MYSQL):',
         target_test='test_statement_keyword_key_hold.SqliteHoldTests.test_a_collated_key_read_from_a_statement_word_is_held',
     ),
+    Mutant(
+        name='sqlite-key-held-although-the-statement-parser-reads-a-column',
+        source_path='matview/key_collation.py',
+        original='    if not _read_by_the_statement_parser_as_no_expression(sql, Dialect.SQLITE):\n        return key\n',
+        replacement='    if False:\n        return key\n',
+        target_test='test_statement_keyword_key_hold.SqliteHoldTests.test_a_word_that_the_statement_parser_reads_as_a_column_is_not_newly_admitted',
+    ),
 )
 
 

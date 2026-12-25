@@ -15,6 +15,9 @@ import uuid
 import warnings
 from typing import Any, Dict, List, Tuple
 
+import sqlglot
+from sqlglot import exp as sqlglot_exp
+
 from matview import MaterializedViewManager
 from matview.engines import Dialect, MaintenanceStrategy
 from matview.key_collation import KeyKind, classify_mysql_key, classify_sqlite_key
@@ -338,11 +341,21 @@ class SqliteHoldTests(unittest.TestCase):
                     self.assertEqual(self._key(padded, f"TEXT COLLATE {collation}").kind, KeyKind.UNKNOWN)
 
     def test_a_word_that_the_statement_parser_reads_as_a_column_is_not_newly_admitted(self) -> None:
-        """``start`` and ``end`` are columns to sqlglot's SQLite reader as they stand: the reader admits nothing
-        new there, so they are classified like any other column (and share its open P0)."""
-        for word in ("start", "end"):
-            with self.subTest(word=word):
-                self.assertEqual((self._key(word, "TEXT COLLATE NOCASE").kind, self._key(word, "TEXT COLLATE NOCASE").collation), (KeyKind.TEXT, "NOCASE"))
+        """A bare word is held only when the statement parser reads it as no expression (a command, a statement).
+        One it reads as a column is classified like any other column (and shares its open P0): the reader admits
+        nothing new there. Which words sqlglot reads as a column changes between its releases (``end`` is a column to
+        30.33 and ``COMMIT`` to 30.41), so the expectation is taken from sqlglot's own reading of each word, never
+        from a fixed list; the plain names fix the column side and ``begin`` the other on every release."""
+        reads_as_column = {}
+        for word in ("name", "total", "start", "end", "begin"):
+            reads_as_column[word] = isinstance(sqlglot.parse_one(word, read="sqlite"), sqlglot_exp.Column)
+        self.assertTrue(reads_as_column["name"] and reads_as_column["total"])
+        self.assertFalse(reads_as_column["begin"])
+        for word, is_column in reads_as_column.items():
+            with self.subTest(word=word, statement_parser_reads_a_column=is_column):
+                key = self._key(word, "TEXT COLLATE NOCASE")
+                expected = (KeyKind.TEXT, "NOCASE") if is_column else (KeyKind.UNKNOWN, None)
+                self.assertEqual((key.kind, key.collation), expected)
 
 
 class SqliteNativeHoldTests(unittest.TestCase):
