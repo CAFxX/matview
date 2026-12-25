@@ -1042,6 +1042,68 @@ class ResultColumnTests(unittest.TestCase):
                         fixture.close()
         self.assertEqual(len(refused) + len(registered), 24)
 
+    def test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists(self) -> None:
+        """``SELECT *`` over a ``USING`` or ``NATURAL`` join lists the merged column once, at the first table that has it,
+        and the later tables omit it (sixth review's NEW-2: the expansion listed it twice, so its columns did not line up
+        with the engine's, and a FULL JOIN of two affinities escaped the refusal of the merged column while a plain inner
+        join was refused). A view with ``*`` registers exactly when the view that lists those columns does, and equals the
+        live view when it does."""
+        pairs = (("INTEGER", "TEXT"), ("REAL", "INTEGER"), ("INTEGER", "INTEGER"), ("", "TEXT"))
+        joins = ("JOIN", "LEFT JOIN") + (("RIGHT JOIN", "FULL JOIN") if sqlite3.sqlite_version_info >= (3, 39, 0) else ())
+        values = (5, 5.0, "5", "x", None)
+        compared = {"registered": 0, "refused": 0}
+
+        def decide(select: str, schema: str) -> Optional[Fixture]:
+            try:
+                return Fixture(select, schema=schema, rows=[], refusal_ok=True)
+            except UnsupportedMaterializedViewError:
+                return None
+
+        def check(star: str, listed: str, schema: str, tables: Sequence[str]) -> None:
+            with self.subTest(select=star):
+                fixture, explicit = decide(star, schema), decide(listed, schema)
+                try:
+                    self.assertEqual(fixture is None, explicit is None, f"{star} is not decided as {listed} is")
+                    if fixture is None:
+                        compared["refused"] += 1
+                        return
+                    compared["registered"] += 1
+                    for n, value in enumerate(values, 1):
+                        for table in tables:
+                            fixture.conn.execute(f"INSERT INTO {table} ({table}id, p, {table}x) VALUES (?, ?, ?)", (n, value, n))
+                            self.assertEqual(fixture.differences(), [], f"{star}: after inserting {value!r} in {table}")
+                    fixture.conn.execute("UPDATE b SET p = 7 WHERE bid = 1")
+                    fixture.conn.execute(f"DELETE FROM {tables[0]} WHERE {tables[0]}id = 2")
+                    self.assertEqual(fixture.differences(), [], f"{star}: after update and delete")
+                finally:
+                    for opened in (fixture, explicit):
+                        if opened is not None:
+                            opened.close()
+
+        for first, second in pairs:
+            schema = (
+                f"CREATE TABLE a (aid INTEGER PRIMARY KEY, p {first}, ax); CREATE TABLE b (bid INTEGER PRIMARY KEY, p {second}, bx);"
+            )
+            for join in joins:
+                for how in ("USING (p)", ""):
+                    source = f"a {'NATURAL ' if not how else ''}{join} b {how}".replace("  ", " ")
+                    # (a qualified star next to another source is refused whatever the join: not part of this)
+                    check(f"SELECT * FROM {source}", f"SELECT aid, p, ax, bid, bx FROM {source}", schema, ("a", "b"))
+        schema = "".join(f"CREATE TABLE {t} ({t}id INTEGER PRIMARY KEY, p {kind}, {t}x);" for t, kind in zip("abc", ("INTEGER", "TEXT", "REAL")))
+        for join in joins:
+            for rest in (f"{join} b USING (p) {join} c USING (p)", f"{join} b USING (p) NATURAL {join} c", f"NATURAL {join} b NATURAL {join} c"):
+                check(f"SELECT * FROM a {rest}", f"SELECT aid, p, ax, bid, bx, cid, cx FROM a {rest}", schema, ("a", "b", "c"))
+        # a CTE or a derived table over the star (the outer ``*`` over it is refused for another reason, TODO.md)
+        schema = "CREATE TABLE a (aid INTEGER PRIMARY KEY, p TEXT, ax); CREATE TABLE b (bid INTEGER PRIMARY KEY, p INTEGER, bx);"
+        for join in joins:
+            for wrapper in (
+                "WITH q AS (SELECT {c} FROM a {j} b USING (p)) SELECT aid, p, ax, bid, bx FROM q",
+                "SELECT aid, p, ax, bid, bx FROM (SELECT {c} FROM a {j} b USING (p)) AS q",
+            ):
+                check(wrapper.format(j=join, c="*"), wrapper.format(j=join, c="aid, p, ax, bid, bx"), schema, ("a", "b"))
+        self.assertGreater(compared["registered"], 25, "the shapes must register, not only be refused")
+        self.assertGreater(compared["refused"], 5, "the shapes must include the merged columns of two affinities")
+
     def test_a_recursive_cte_has_the_leaves_of_its_arms_with_its_own_reference_as_the_ones_found_so_far(self) -> None:
         schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, parent INTEGER, g TEXT, i INTEGER);"
         rows = [(1, {"parent": None, "g": "5", "i": 5}), (2, {"parent": 1, "g": "a", "i": 7}), (3, {"parent": 2, "g": "05", "i": 5})]

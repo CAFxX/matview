@@ -249,16 +249,57 @@ class _Tracer:
         return names
 
     def _star_columns(self, arm: sqlglot_exp.Expr, star: sqlglot_exp.Expr, depth: int) -> Optional[List[Tuple[str, List[Leaf]]]]:
+        """The columns ``*`` (or ``t.*``) stands for. ``t.*`` is every column of ``t``. Bare ``*`` is every column of every
+        source, except that a column a ``USING`` or a ``NATURAL`` join merges is listed once, at the first source that has it
+        (the later sources omit it: ``selectExpander`` of SQLite), and behind a RIGHT or FULL JOIN its value is the COALESCE
+        of the sources, which ``_merge_leaves`` says as it does for the column named by its bare name."""
         qualifier = star.table.lower() if isinstance(star, sqlglot_exp.Column) and star.table else None
+        joins = arm.args.get("joins") or []
+        sources = self._sources(arm)
+        if qualifier is not None:
+            wanted = [source for source in sources if source.alias_or_name.lower() == qualifier]
+            provided = [self._source_columns(source, depth) for source in wanted]
+            return None if any(p is None for p in provided) else [column for p in provided for column in p or []]
+        every = [self._source_columns(source, depth) for source in sources]
+        if any(columns is None for columns in every):
+            return None
+        provided_by = [columns or [] for columns in every]
+        omitted = [self._omitted(index, joins, provided_by) for index in range(len(sources))]
         out: List[Tuple[str, List[Leaf]]] = []
-        for source in self._sources(arm):
-            if qualifier is not None and source.alias_or_name.lower() != qualifier:
-                continue
-            provided = self._source_columns(source, depth)
-            if provided is None:
-                return None
-            out.extend(provided)
+        for index, columns in enumerate(provided_by):
+            for name, leaves in columns:
+                if name in omitted[index]:
+                    continue
+                partners = [
+                    other for later in range(index + 1, len(sources)) if name in omitted[later]
+                    for other_name, other in provided_by[later] if other_name == name
+                ]
+                out.append((name, self._merge_leaves(arm, [leaves, *partners])))
         return out
+
+    @staticmethod
+    def _omitted(index: int, joins: Sequence[sqlglot_exp.Expr], provided_by: List[List[Tuple[str, List[Leaf]]]]) -> FrozenSet[str]:
+        """The names of the columns of source ``index`` that a bare ``*`` leaves out because the join of the source merges
+        them into those of the sources before it: the names of its ``USING`` and, for a ``NATURAL`` join, every name an
+        earlier source has. None for the first source."""
+        if index == 0:
+            return frozenset()
+        join = joins[index - 1]
+        names = {identifier.name.lower() for identifier in join.args.get("using") or []}
+        if (join.args.get("method") or "").upper() == "NATURAL":
+            names |= {name for earlier in provided_by[:index] for name, _ in earlier}
+        return frozenset(names & {name for name, _ in provided_by[index]})
+
+    @staticmethod
+    def _merge_leaves(arm: sqlglot_exp.Expr, candidates: List[List[Leaf]]) -> List[Leaf]:
+        """The leaves of a column that several sources have (a ``USING`` or ``NATURAL`` column) when ``candidates`` are the
+        leaves of each source. It is the column of the first source that has it, except behind a RIGHT or FULL JOIN, where
+        it is a COALESCE of them (SQLite 3.39 and later; the engine reports its type as that of the first on 3.54 and as none
+        on 3.46): every source counts then. Measured against the live view with INTEGER and TEXT columns joined by USING in
+        the four join kinds on 3.46.1 and 3.54.1 (a first-source-only reading diverged for FULL JOIN on 3.54.1)."""
+        if len(candidates) > 1 and any(join.args.get("side") in ("RIGHT", "FULL") for join in arm.args.get("joins") or []):
+            return [dataclasses.replace(leaf, merged=True) for leaves in candidates for leaf in leaves]
+        return list(candidates[0])
 
     def _arm(self, arm: sqlglot_exp.Expr, depth: int) -> List[List[Leaf]]:
         if not isinstance(arm, sqlglot_exp.Select):
@@ -315,13 +356,9 @@ class _Tracer:
             if not found and wanted in _ROWID_NAMES and self._is_base_table(source):
                 found = [[Leaf("BASE", "INTEGER")]]  # the implicit rowid of a table that has no column of that name
             candidates.extend(found)
-        # An unqualified column that more than one source has can only be a ``USING`` (or ``NATURAL``) column. It is the
-        # column of the first source that has it, except behind a RIGHT or FULL JOIN, where it is a COALESCE of them
-        # (SQLite 3.39 and later; the engine reports its type as that of the first on 3.54 and as none on 3.46): every
-        # source counts then. Measured against the live view with INTEGER and TEXT columns joined by USING in the four
-        # join kinds on 3.46.1 and 3.54.1 (a first-source-only reading diverged for FULL JOIN on 3.54.1).
-        if len(candidates) > 1 and any(join.args.get("side") in ("RIGHT", "FULL") for join in arm.args.get("joins") or []):
-            return [dataclasses.replace(leaf, merged=True) for leaves in candidates for leaf in leaves]
+        # An unqualified column that more than one source has can only be a ``USING`` (or ``NATURAL``) column
+        if len(candidates) > 1:
+            return self._merge_leaves(arm, candidates)
         return list(candidates[0]) if candidates else [_OTHER]
 
 

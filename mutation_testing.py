@@ -6389,6 +6389,34 @@ MUTANTS = (
         replacement='            sqlglot_exp.JSONExtractScalar(this=this, expression=self.dialect.to_json_path(operand))\n',
         target_test='test_sqlite_expression_fidelity.PrintedExpressionTests.test_the_right_operand_of_a_json_arrow_is_printed_as_written',
     ),
+    Mutant(
+        name='sqlite-star-lists-the-merged-column-of-every-source',
+        source_path='matview/sqlite_affinity.py',
+        original='        return frozenset(names & {name for name, _ in provided_by[index]})\n',
+        replacement='        return frozenset()\n',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists',
+    ),
+    Mutant(
+        name='sqlite-star-natural-join-merges-nothing',
+        source_path='matview/sqlite_affinity.py',
+        original='            names |= {name for earlier in provided_by[:index] for name, _ in earlier}\n',
+        replacement='            names |= set()\n',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists',
+    ),
+    Mutant(
+        name='sqlite-star-merged-column-ignores-the-later-sources',
+        source_path='matview/sqlite_affinity.py',
+        original='                    other for later in range(index + 1, len(sources)) if name in omitted[later]\n',
+        replacement='                    other for later in range(index + 1, len(sources)) if False\n',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists',
+    ),
+    Mutant(
+        name='sqlite-star-omits-the-column-of-the-first-source',
+        source_path='matview/sqlite_affinity.py',
+        original='        if index == 0:\n            return frozenset()\n        join = joins[index - 1]\n',
+        replacement='        join = joins[index - 1]\n',
+        target_test='test_sqlite_result_affinity.ResultColumnTests.test_a_star_over_a_using_or_natural_join_is_the_columns_it_lists',
+    ),
 )
 
 
