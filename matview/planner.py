@@ -4471,7 +4471,7 @@ class PlannerMixin(MixinHost):
                 if self.dialect == Dialect.MYSQL:
                     src = self._key_resolver_by_alias()(node)
                     if src is not None and type_head_word(src.data_type or "", Dialect.MYSQL) in _MYSQL_UNINDEXABLE_LOB_TYPES:
-                        return  # MySQL cannot index it (error 1170)
+                        return  # MySQL cannot index it (error 1170, 3152)
                 if alias and alias.lower() not in excluded_low and alias.lower() not in seen_low:
                     seen_low.add(alias.lower())
                     candidates.append(alias)
@@ -6298,10 +6298,10 @@ def _pg_key_bytes(data_type: str) -> Optional[int]:
 _MYSQL_INT_BYTES = {"TINYINT": 1, "SMALLINT": 2, "MEDIUMINT": 3, "INT": 4, "INTEGER": 4, "BIGINT": 8}
 _MYSQL_KEY_LIMIT_BYTES = 3072  # InnoDB DYNAMIC/COMPRESSED row formats
 _MYSQL_SIGN_WORDS = frozenset({"UNSIGNED", "SIGNED", "ZEROFILL"})
-# TEXT/BLOB columns have no index without a prefix length (error 1170), so an
-# auto-index candidate over one is left out.
+# TEXT/BLOB columns have no index without a prefix length (error 1170) and a MySQL JSON column has none at
+# all (error 3152: only a generated column over a JSON path), so an auto-index candidate over one is left out.
 _MYSQL_UNINDEXABLE_LOB_TYPES = frozenset({
-    "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB",
+    "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "JSON",
 })
 _MYSQL_COLLATED_TYPES = frozenset({
     "CHAR", "VARCHAR", "CHARACTER", "NCHAR", "NVARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT",

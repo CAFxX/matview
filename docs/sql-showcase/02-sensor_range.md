@@ -2218,27 +2218,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END; END IF;
 
@@ -2275,23 +2275,23 @@ CREATE TRIGGER __matview_trg_sensor_range__readings_ad AFTER DELETE
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
@@ -2368,31 +2368,31 @@ CREATE TRIGGER __matview_trg_sensor_range__readings_au AFTER UPDATE
                 AND OLD.sensor <=> NEW.sensor
             )
             AND (
-                CAST(OLD.value AS BINARY) <=> CAST(NEW.value AS BINARY)
-                AND OLD.value <=> NEW.value
+                CAST(OLD.`value` AS BINARY) <=> CAST(NEW.`value` AS BINARY)
+                AND OLD.`value` <=> NEW.`value`
             )
         )
     ) THEN UPDATE __matview_store_sensor_range
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
@@ -2403,27 +2403,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 DELETE FROM __matview_store_sensor_range
@@ -2471,7 +2471,7 @@ END;
 
 ```sql
 INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, highest)
-SELECT sensor, COUNT(*), COUNT(value), MIN(value), MAX(value)
+SELECT sensor, COUNT(*), COUNT(`value`), MIN(`value`), MAX(`value`)
 FROM readings
 GROUP BY sensor;
 ```
@@ -2533,27 +2533,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END; END IF;
 
@@ -2610,13 +2610,13 @@ CREATE TRIGGER __matview_trg_sensor_range__readings_ad AFTER DELETE
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -2638,10 +2638,10 @@ SET
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -2770,8 +2770,8 @@ CREATE TRIGGER __matview_trg_sensor_range__readings_au AFTER UPDATE
                 AND OLD.sensor <=> NEW.sensor
             )
             AND (
-                CAST(OLD.value AS BINARY) <=> CAST(NEW.value AS BINARY)
-                AND OLD.value <=> NEW.value
+                CAST(OLD.`value` AS BINARY) <=> CAST(NEW.`value` AS BINARY)
+                AND OLD.`value` <=> NEW.`value`
             )
         )
     ) THEN IF (
@@ -2790,13 +2790,13 @@ CREATE TRIGGER __matview_trg_sensor_range__readings_au AFTER UPDATE
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -2818,10 +2818,10 @@ SET
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -2861,27 +2861,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 
@@ -2999,9 +2999,9 @@ FROM (
     SELECT
         sensor AS sensor,
         COUNT(*) AS readings,
-        COUNT(value) AS valued,
-        MIN(value) AS lowest,
-        MAX(value) AS highest
+        COUNT(`value`) AS valued,
+        MIN(`value`) AS lowest,
+        MAX(`value`) AS highest
     FROM readings
     WHERE (id > __mv_cur_pk AND id <= __mv_top_pk)
     GROUP BY sensor
@@ -3132,27 +3132,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 
@@ -3199,23 +3199,23 @@ IF NOT (
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
@@ -3305,8 +3305,8 @@ IF NOT (
             AND OLD.sensor <=> NEW.sensor
         )
         AND (
-            CAST(OLD.value AS BINARY) <=> CAST(NEW.value AS BINARY)
-            AND OLD.value <=> NEW.value
+            CAST(OLD.`value` AS BINARY) <=> CAST(NEW.`value` AS BINARY)
+            AND OLD.`value` <=> NEW.`value`
         )
     )
 ) THEN IF (
@@ -3323,8 +3323,8 @@ IF NOT (
                         AND __mv_cur.sensor <=> OLD.sensor
                     )
                     AND (
-                        CAST(__mv_cur.value AS BINARY) <=> CAST(OLD.value AS BINARY)
-                        AND __mv_cur.value <=> OLD.value
+                        CAST(__mv_cur.`value` AS BINARY) <=> CAST(OLD.`value` AS BINARY)
+                        AND __mv_cur.`value` <=> OLD.`value`
                     ),
                     1,
                     0
@@ -3338,23 +3338,23 @@ IF NOT (
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE (readings.sensor) = (OLD.sensor) LOCK IN SHARE MODE
         )
@@ -3366,27 +3366,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 
@@ -3441,7 +3441,7 @@ END;
 
 ```sql
 INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, highest)
-SELECT sensor, COUNT(*), COUNT(value), MIN(value), MAX(value)
+SELECT sensor, COUNT(*), COUNT(`value`), MIN(`value`), MAX(`value`)
 FROM readings
 GROUP BY sensor;
 ```
@@ -3515,27 +3515,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 
@@ -3606,13 +3606,13 @@ IF NOT (
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -3634,10 +3634,10 @@ SET
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -3783,8 +3783,8 @@ IF NOT (
             AND OLD.sensor <=> NEW.sensor
         )
         AND (
-            CAST(OLD.value AS BINARY) <=> CAST(NEW.value AS BINARY)
-            AND OLD.value <=> NEW.value
+            CAST(OLD.`value` AS BINARY) <=> CAST(NEW.`value` AS BINARY)
+            AND OLD.`value` <=> NEW.`value`
         )
     )
 ) THEN IF (
@@ -3801,8 +3801,8 @@ IF NOT (
                         AND __mv_cur.sensor <=> OLD.sensor
                     )
                     AND (
-                        CAST(__mv_cur.value AS BINARY) <=> CAST(OLD.value AS BINARY)
-                        AND __mv_cur.value <=> OLD.value
+                        CAST(__mv_cur.`value` AS BINARY) <=> CAST(OLD.`value` AS BINARY)
+                        AND __mv_cur.`value` <=> OLD.`value`
                     ),
                     1,
                     0
@@ -3828,13 +3828,13 @@ IF NOT (
 SET
     readings = __matview_store_sensor_range.readings - 1,
     valued = __matview_store_sensor_range.valued - (
-        CASE WHEN (OLD.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (OLD.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.lowest >= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.lowest >= (OLD.`value`)
         THEN (
-            SELECT MIN(value)
+            SELECT MIN(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -3856,10 +3856,10 @@ SET
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (OLD.value) IS NOT NULL
-            AND __matview_store_sensor_range.highest <= (OLD.value)
+        WHEN (OLD.`value`) IS NOT NULL
+            AND __matview_store_sensor_range.highest <= (OLD.`value`)
         THEN (
-            SELECT MAX(value)
+            SELECT MAX(`value`)
             FROM readings
             WHERE
                 (readings.sensor) = (OLD.sensor)
@@ -3901,27 +3901,27 @@ INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, high
 VALUES (
     NEW.sensor,
     1,
-    (CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END),
-    (NEW.value),
-    (NEW.value)
+    (CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END),
+    (NEW.`value`),
+    (NEW.`value`)
 )
 ON DUPLICATE KEY UPDATE
     readings = __matview_store_sensor_range.readings + 1,
     valued = __matview_store_sensor_range.valued + (
-        CASE WHEN (NEW.value) IS NOT NULL THEN 1 ELSE 0 END
+        CASE WHEN (NEW.`value`) IS NOT NULL THEN 1 ELSE 0 END
     ),
     lowest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.lowest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.lowest
         WHEN __matview_store_sensor_range.lowest IS NULL
-            OR (NEW.value) < __matview_store_sensor_range.lowest
-        THEN (NEW.value)
+            OR (NEW.`value`) < __matview_store_sensor_range.lowest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.lowest
     END,
     highest = CASE
-        WHEN (NEW.value) IS NULL THEN __matview_store_sensor_range.highest
+        WHEN (NEW.`value`) IS NULL THEN __matview_store_sensor_range.highest
         WHEN __matview_store_sensor_range.highest IS NULL
-            OR (NEW.value) > __matview_store_sensor_range.highest
-        THEN (NEW.value)
+            OR (NEW.`value`) > __matview_store_sensor_range.highest
+        THEN (NEW.`value`)
         ELSE __matview_store_sensor_range.highest
     END;
 
@@ -4036,7 +4036,7 @@ FROM readings; IF __mv_min_pk IS NOT NULL AND __mv_max_pk IS NOT NULL THEN
 SET __mv_cur_pk = __mv_min_pk - 1; WHILE __mv_cur_pk < __mv_max_pk DO
 SET __mv_top_pk = LEAST(__mv_max_pk, __mv_cur_pk + __mv_batch_size);
 INSERT INTO __matview_store_sensor_range (sensor, readings, valued, lowest, highest)
-SELECT sensor, COUNT(*), COUNT(value), MIN(value), MAX(value)
+SELECT sensor, COUNT(*), COUNT(`value`), MIN(`value`), MAX(`value`)
 FROM readings
 WHERE (id > __mv_cur_pk AND id <= __mv_top_pk)
 GROUP BY sensor

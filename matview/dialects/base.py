@@ -26,6 +26,7 @@ from ..scope_resolver import BASE as SCOPE_BASE, CONFLICT as SCOPE_CONFLICT, Sco
 from ..logical_ir import ColumnDef, JoinSpec, SelectItem, TableSchema, ViewSpec
 from ..sql_frontend import (
     _find_top_level_token,
+    _is_keyword_token,
     _is_plain_ascii_identifier,
     _is_simple_column_expr,
     _is_untyped_null_expr,
@@ -36,6 +37,7 @@ from ..sql_frontend import (
     _split_top_level,
     _sqlite_type_affinity,
     _strip_outer_ident_quotes,
+    _tokenize_column_def,
     _tokenize_sql,
     _unquote_ident,
     _unwrap_outer_parens,
@@ -95,7 +97,12 @@ _PG_INTEGER_TYPE_NAMES = frozenset({
 })
 # Types a DISTINCT-aggregate value table cannot index (error 1170): its primary key
 # holds the value whole. (TEXT is stored as VARCHAR(191) there instead.)
-_MYSQL_UNINDEXABLE_ARGUMENT_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT"})
+# Key types the server cannot index, with the error it raises when the backing table's key is created.
+_MYSQL_UNINDEXABLE_KEY_TYPES = {"MEDIUMTEXT": 1170, "LONGTEXT": 1170, "JSON": 3152}
+_MYSQL_UNINDEXABLE_ARGUMENT_TYPES = {
+    **{lob: 1170 for lob in ("TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT")},
+    "JSON": 3152,
+}
 _MYSQL_INTEGER_TYPE_NAMES = frozenset({"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"})
 _MYSQL_NUMERIC_MODIFIERS = frozenset({(), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL")})
 
@@ -380,7 +387,7 @@ class DialectBaseMixin(MixinHost):
     ) -> Optional[Tuple[str, str, str, bool, str, List[Any]]]:
         """Parse one SQLite column definition into
         ``(raw_ident_sql, name, base_type, has_type_args, rest_sql, tail_tokens)``."""
-        toks = _tokenize_sql(line_s, read="sqlite")
+        toks = _tokenize_column_def(line_s, read="sqlite")
         if len(toks) < 2:
             return None
         first = toks[0]
@@ -416,7 +423,7 @@ class DialectBaseMixin(MixinHost):
     @staticmethod
     def _extract_table_pk_cols(line_s: str, *, dialect: Dialect) -> Optional[List[str]]:
         """If ``line_s`` is a table-level ``PRIMARY KEY (...)`` constraint, return its column names."""
-        toks = _tokenize_sql(line_s, read=_sqlglot_dialect(dialect))
+        toks = _tokenize_column_def(line_s, read=_sqlglot_dialect(dialect))
         if not toks:
             return None
         lp_idx: Optional[int] = None
@@ -481,7 +488,7 @@ class DialectBaseMixin(MixinHost):
             if pk_cols is not None:
                 pks = pk_cols
                 continue
-            toks = _tokenize_sql(line_s, read="sqlite")
+            toks = _tokenize_column_def(line_s, read="sqlite")
             if not toks:
                 continue
             if toks[0].token_type in cls._SQLITE_TABLE_CONSTRAINT_TOKENS or (
@@ -510,7 +517,7 @@ class DialectBaseMixin(MixinHost):
             if base in self._SQLITE_FIXED_TYPES:
                 width += 8
                 continue
-            rtoks = _tokenize_sql(rest, read="sqlite")
+            rtoks = _tokenize_column_def(rest, read="sqlite")
             if (
                 base in ("VARCHAR", "CHAR")
                 and len(rtoks) >= 2
@@ -576,7 +583,7 @@ class DialectBaseMixin(MixinHost):
             line_s = line.strip()
             parsed = self._sqlite_parse_col_def_line(line_s)
             if parsed is None:
-                toks = _tokenize_sql(line_s, read="sqlite")
+                toks = _tokenize_column_def(line_s, read="sqlite")
                 is_table_constraint = bool(toks) and (
                     toks[0].token_type in self._SQLITE_TABLE_CONSTRAINT_TOKENS
                     or (
@@ -679,7 +686,7 @@ class DialectBaseMixin(MixinHost):
                         pk_cols_lower.add(_unquote_ident(part, dialect=self.dialect).lower())
             normalized_defs: List[str] = []
             for line in col_defs_sql:
-                toks = _tokenize_sql(line, read="mysql")
+                toks = _tokenize_column_def(line, read="mysql")
                 if (
                     len(toks) >= 2
                     and toks[0].token_type not in self._SQLITE_TABLE_CONSTRAINT_TOKENS
@@ -687,8 +694,7 @@ class DialectBaseMixin(MixinHost):
                         toks[0].token_type == SQLGlotTokenType.IDENTIFIER
                         or toks[0].text.upper() not in self._SQLITE_TABLE_CONSTRAINT_WORDS
                     )
-                    and toks[1].token_type != SQLGlotTokenType.IDENTIFIER
-                    and toks[1].text.upper() == "TIMESTAMP"
+                    and _is_keyword_token(toks[1], "TIMESTAMP")
                 ):
                     fsp_s: Optional[str] = None
                     head_end = toks[1].end + 1
@@ -706,26 +712,19 @@ class DialectBaseMixin(MixinHost):
                     head = line[:head_end]
                     tail = line[head_end:]
                     is_generated = any(
-                        (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "GENERATED")
+                        _is_keyword_token(t, "GENERATED")
                         or (
                             i + 1 < len(tail_toks)
-                            and t.token_type != SQLGlotTokenType.IDENTIFIER
-                            and t.text.upper() == "AS"
+                            and _is_keyword_token(t, "AS")
                             and tail_toks[i + 1].token_type == SQLGlotTokenType.L_PAREN
                         )
                         for i, t in enumerate(tail_toks)
                     )
                     has_default = any(
-                        t.token_type == SQLGlotTokenType.DEFAULT
-                        or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "DEFAULT")
-                        for t in tail_toks
+                        t.token_type == SQLGlotTokenType.DEFAULT or _is_keyword_token(t, "DEFAULT") for t in tail_toks
                     )
                     has_on_update = any(
-                        i + 1 < len(tail_toks)
-                        and t.token_type != SQLGlotTokenType.IDENTIFIER
-                        and t.text.upper() == "ON"
-                        and tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER
-                        and tail_toks[i + 1].text.upper() == "UPDATE"
+                        i + 1 < len(tail_toks) and _is_keyword_token(t, "ON") and _is_keyword_token(tail_toks[i + 1], "UPDATE")
                         for i, t in enumerate(tail_toks)
                     )
                     if not is_generated and not has_default and not has_on_update:
@@ -739,8 +738,8 @@ class DialectBaseMixin(MixinHost):
                         not_null_pair: Optional[Tuple[Any, Any]] = None
                         for i in range(len(tail_toks) - 1):
                             if (
-                                (tail_toks[i].token_type == SQLGlotTokenType.NOT or (tail_toks[i].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i].text.upper() == "NOT"))
-                                and (tail_toks[i + 1].token_type == SQLGlotTokenType.NULL or (tail_toks[i + 1].token_type != SQLGlotTokenType.IDENTIFIER and tail_toks[i + 1].text.upper() == "NULL"))
+                                (tail_toks[i].token_type == SQLGlotTokenType.NOT or _is_keyword_token(tail_toks[i], "NOT"))
+                                and (tail_toks[i + 1].token_type == SQLGlotTokenType.NULL or _is_keyword_token(tail_toks[i + 1], "NULL"))
                             ):
                                 not_null_pair = (tail_toks[i], tail_toks[i + 1])
                                 break
@@ -750,9 +749,7 @@ class DialectBaseMixin(MixinHost):
                         elif is_pk_col:
                             line = f"{head} NOT NULL DEFAULT {cur_ts}{tail}"
                         elif not any(
-                            t.token_type == SQLGlotTokenType.NULL
-                            or (t.token_type != SQLGlotTokenType.IDENTIFIER and t.text.upper() == "NULL")
-                            for t in tail_toks
+                            t.token_type == SQLGlotTokenType.NULL or _is_keyword_token(t, "NULL") for t in tail_toks
                         ):
                             line = f"{head} NULL DEFAULT NULL{tail}"
                 normalized_defs.append(line)
@@ -6372,6 +6369,13 @@ class DialectBaseMixin(MixinHost):
                         return f"group key {g.strip()} is an expression ({src.raw_expr.strip()}) in a UNION ALL branch"
                     items.append((src.raw_expr, self._key_resolver_by_alias(bs), self._key_resolver_by_name([ts])))
                 positions.append((f"group key {g.strip()}", items))
+        if mode in ("single", "join"):
+            for it in self._working_select_items:
+                func = it.agg_func
+                if it.is_aggregate and func in (AggFunc.MIN, AggFunc.MAX) and func is not None and it.arg_expr:
+                    held = self._classify_key(it.arg_expr, proper)
+                    if held.held:
+                        return f"{func.value}({it.arg_expr.strip()}): {held.reason}"
         for label, items in positions:
             classes: List[key_collation.KeyClass] = []
             for expr, res_proper, res_name in items:
@@ -6392,7 +6396,8 @@ class DialectBaseMixin(MixinHost):
                         if key_col is not None and key_type in _MYSQL_UNINDEXABLE_ARGUMENT_TYPES:
                             return (
                                 f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
-                                "(error 1170), and the distinct values are stored in an indexed value table"
+                                f"(error {_MYSQL_UNINDEXABLE_ARGUMENT_TYPES[key_type]}), and the distinct values are "
+                                "stored in an indexed value table"
                             )
                     else:
                         binary_col = (
@@ -6404,10 +6409,11 @@ class DialectBaseMixin(MixinHost):
                                 f"({(binary_col.data_type or '').strip()}), and the key text cannot hold bytes that are "
                                 "not valid text (distinct values would share one key)"
                             )
-                        if key_col is not None and key_type in ("MEDIUMTEXT", "LONGTEXT"):
+                        if key_col is not None and key_type in _MYSQL_UNINDEXABLE_KEY_TYPES:
                             return (
                                 f"{label}: MySQL/MariaDB cannot index a {key_col.data_type.strip()} column "
-                                "(error 1170), and the group key is stored in an indexed backing column"
+                                f"(error {_MYSQL_UNINDEXABLE_KEY_TYPES[key_type]}), and the group key is stored in an "
+                                "indexed backing column"
                             )
                 if (cp.kind, cp.collation) != (cn.kind, cn.collation):
                     return f"{label}: a column name is declared differently by several tables of the view"
@@ -6529,63 +6535,19 @@ class DialectBaseMixin(MixinHost):
             return "BIGINT UNSIGNED"
         return arg_type
 
-    def _reads_recursive_cte(self, arg_expr: Optional[str]) -> bool:
-        """Whether a bare column argument is read from a recursive CTE.
-
-        MySQL 8.4/9.7 keep the column type for MIN/MAX over a recursive CTE's
-        column (TINYINT stays TINYINT), while a non-recursive CTE or derived
-        table sends BIGINT, even under the RECURSIVE keyword (measured
-        natively). The source is the column's qualifier, or the single FROM
-        source of the outer query when unqualified; a CTE is recursive when its
-        body references its own name.
-        """
-        if not arg_expr:
-            return False
-        try:
-            col_node = parse_sql_ast(arg_expr, dialect=self.dialect)
-        except sqlglot.errors.SqlglotError:
-            return False
-        if not isinstance(col_node, sqlglot_exp.Column) or not col_node.name or col_node.db:
-            return False
-        qual = col_node.table.lower() if col_node.table else ""
-        try:
-            q = parse_sql_ast(self.view.raw_select_sql, dialect=self.dialect)
-        except sqlglot.errors.SqlglotError:
-            return False
-        with_ = q.args.get("with") or q.args.get("with_")
-        if not isinstance(with_, sqlglot_exp.With) or not with_.args.get("recursive"):
-            return False
-        recursive = {
-            cte.alias_or_name.lower()
-            for cte in with_.expressions
-            if any(t.name.lower() == cte.alias_or_name.lower() for t in cte.this.find_all(sqlglot_exp.Table))
-        }
-        if not recursive:
-            return False
-        sources = {}
-        from_ = q.args.get("from") or q.args.get("from_")
-        tables = [from_.this] if from_ is not None else []
-        tables += [j.this for j in q.args.get("joins") or []]
-        for t in tables:
-            if isinstance(t, sqlglot_exp.Table):
-                sources[(t.alias_or_name or t.name).lower()] = t.name.lower()
-        if qual:
-            src = sources.get(qual)
-        elif len(sources) == 1:
-            src = next(iter(sources.values()))
-        else:
-            return False
-        return src in recursive
-
     def _reads_setop_cte_or_derived(self, arg_expr: Optional[str]) -> bool:
         """Whether a bare column argument is read from a set-operation CTE or
         derived table (`UNION [ALL]` / `INTERSECT` / `EXCEPT`).
 
-        Like recursive CTEs, MySQL 8.4/9.7 materialize set-operation CTEs and
-        derived tables into a temporary table holding the widened common column
-        type, so `MIN`/`MAX` over an integer column keeps that type (e.g. `INT`
-        stays `INT`, `SMALLINT + INT` stays `INT`) rather than widening to
-        `BIGINT` as single-SELECT non-recursive CTEs/derived tables do.
+        MySQL 8.4/9.7 materialize set-operation CTEs and derived tables into a
+        temporary table holding the widened common column type, so `MIN`/`MAX`
+        over an integer column keeps that type (e.g. `INT` stays `INT`,
+        `SMALLINT + INT` stays `INT`) rather than widening to `BIGINT` as
+        single-SELECT non-recursive CTEs/derived tables do. A recursive CTE is
+        one of them: its body is necessarily `anchor UNION [ALL] recursive`
+        (MySQL refuses one without the set operation), and `WITH RECURSIVE` over
+        a body that does not refer to itself is an ordinary CTE (measured
+        natively: BIGINT).
         """
         if not arg_expr:
             return False
@@ -7242,10 +7204,7 @@ class DialectBaseMixin(MixinHost):
         """
         if (self.raw_view.has_cte or self.raw_view.has_subquery_in_from) and not (
             self.dialect == Dialect.MYSQL
-            and (
-                self._reads_recursive_cte(arg_expr)
-                or self._reads_setop_cte_or_derived(arg_expr)
-            )
+            and self._reads_setop_cte_or_derived(arg_expr)
         ):
             arg_type = self._mysql_derived_minmax_type(arg_type)
         if self.dialect != Dialect.POSTGRES:
@@ -7319,8 +7278,8 @@ class DialectBaseMixin(MixinHost):
         top node is an operator of lower precedence (``NOT x IS NULL`` is ``NOT (x IS NULL)``, ``a OR b <=> c`` is
         ``a OR (b <=> c)``), or when sqlglot cannot read it; a column, literal or call is left as written."""
         try:
-            node = sqlglot.parse_one(expr, read=_sqlglot_dialect(self.dialect))
-        except sqlglot.errors.SqlglotError:
+            node = parse_sql_ast(expr, dialect=self.dialect)
+        except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError):
             return f"({expr})"
         return f"({expr})" if isinstance(node, (sqlglot_exp.Binary, sqlglot_exp.Unary, sqlglot_exp.Predicate)) else expr
 

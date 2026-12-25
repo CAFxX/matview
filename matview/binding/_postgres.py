@@ -13,6 +13,7 @@ relations of kind ``partition``: a write to a partition changes the view."""
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
@@ -719,10 +720,31 @@ def _server_identifier_spellings(
             cur.close()
 
 
+# ``max_identifier_length`` is fixed when the server is built (NAMEDATALEN) and cannot be set, so a connection
+# asks once: every registration reads it, and each read is a statement (three inside a savepoint).
+_MAX_IDENTIFIER_LENGTH: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+
+
 def _server_max_identifier_length(conn: Any) -> Optional[int]:
-    """Read ``max_identifier_length`` from the live PostgreSQL connection,
-    savepoint-protected when not autocommit; returns ``None`` on error."""
+    """The live PostgreSQL server's ``max_identifier_length``, read once per connection (savepoint-protected
+    when not autocommit); ``None`` when it cannot be read (not cached)."""
     raw = _common._innermost(conn)
+    try:
+        cached = _MAX_IDENTIFIER_LENGTH.get(raw)
+    except TypeError:  # a connection object that cannot be weakly referenced is asked every time
+        cached = None
+    if cached is not None:
+        return cached
+    length = _read_max_identifier_length(conn, raw)
+    if length is not None:
+        try:
+            _MAX_IDENTIFIER_LENGTH[raw] = length
+        except TypeError:
+            pass
+    return length
+
+
+def _read_max_identifier_length(conn: Any, raw: Any) -> Optional[int]:
     # An autocommit connection may still hold the caller's explicit BEGIN.
     guarded = getattr(raw, "autocommit", False) is not True or _common.dbapi_transaction_state(conn) is True
     with _common.restoring_idle_caller(conn):

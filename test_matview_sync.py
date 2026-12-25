@@ -7254,7 +7254,8 @@ class TestGeneratorAndManagerCodePaths(unittest.TestCase):
         self.assertEqual(mysql_triggers.count("SELECT AVG(WHOLE)"), 0)
         self.assertEqual(mysql_triggers.count("SELECT AVG(EXACT_VALUE)"), 0)
         self.assertIn("AS DECIMAL(65, 0)) /", mysql_single.reader_view_ddl.upper())
-        self.assertGreaterEqual(mysql_triggers.count("SELECT AVG(VALUE)"), 2)
+        # `value` is quoted: MariaDB rejects it as a bare name in some positions (reserved_words._MYSQL).
+        self.assertGreaterEqual(mysql_triggers.count("SELECT AVG(`VALUE`)"), 2)
 
         # MySQL BIT_* aggregates return unsigned 64-bit integers. The reader
         # view's neutral values must preserve that signedness; otherwise
