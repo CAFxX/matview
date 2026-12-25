@@ -104,6 +104,7 @@ The project lead is solely responsible for everything that lands on `master`, so
 - Other agents (including the scheduled maintainer) review such PRs, push touch-ups and post the review, then comment `READY-FOR-LEAD: <head SHA>` and stop. They never merge them.
 - They may merge PRs that change no production behaviour: docs, `TODO.md`/`TODO-DONE.md`, tests, `mutation_testing.py` additions, `periodic-reports/`, `docs/provenance/` and periodic TODO collections, with exact-head `CI success`.
 - A review of a production PR must carry evidence, not claims: for a refactor claimed behaviour-preserving, a differential corpus (at least 60 views/DDL shapes across all four engines, generated before and after, every difference classified) plus a property comparison of each rewritten helper old versus new; at least 10 faults injected into the changed functions, each failing a test (surviving non-equivalent faults are defects); for identifier or DDL-text changes, keyword-named-column and long-name/collision probes on the native engines; and every claim re-derived rather than taken from the PR text.
+- **Holds expire.** A `LEAD-HOLD` older than 72 h without `LEAD-RELEASE` is decided at the lead's next session: released into the next train, or closed as superseded with its residual recorded in `TODO.md`. Nobody pushes to a held PR's head; a held change is prepared on a side branch without CI and gets CI once, in its train (decision 0001). Evidence: 31 of 93 PR CI runs of 2026-12-18..25 ran on held branches.
 
 ## Provenance
 
