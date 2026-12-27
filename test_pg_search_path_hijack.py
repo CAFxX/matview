@@ -943,7 +943,9 @@ def test_pre16_createrole_can_grant_itself_schema_owner_membership_and_is_refuse
     become a schema owner's member and create objects in the schema."""
     if _server_version() >= 160000:
         pytest.skip("PostgreSQL 16 requires membership ADMIN OPTION")
-    _sql(admin, f"ALTER ROLE {_q(env.evil)} CREATEROLE", f"GRANT {_q(env.reg)} TO {_q(env.evil)}")
+    _sql(admin, f"ALTER SCHEMA {_q(env.ns)} OWNER TO {_q(env.group)}",
+         f"GRANT CREATE ON SCHEMA {_q(env.ns)} TO {_q(env.reg)}",
+         f"ALTER ROLE {_q(env.evil)} CREATEROLE", f"GRANT {_q(env.group)} TO {_q(env.evil)}")
     reg = env.connect(env.reg)
     try:
         _setup_table(env, reg)
