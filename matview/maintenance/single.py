@@ -4130,6 +4130,22 @@ class Tier1SingleMixin(MixinHost):
         ordered_updates = tier_1 + tier_2 + tier_3
 
         grp_pred = self._group_match_predicate_tier1(mv_table, record_prefix)
+        # On a source DELETE, remove a singleton group before applying the
+        # aggregate retraction. The UPDATE then affects no backing row, avoiding
+        # an UPDATE followed by DELETE of the same row. Keep this SQLite-only
+        # until the native server emitters have equivalent statement semantics.
+        # DISTINCT auxiliary state is deliberately excluded: its refcount must
+        # be retracted before the aggregate expressions can test last-value status.
+        if (
+            self.dialect == Dialect.SQLITE
+            and include_delete_zero_mv
+            and grp_exprs
+            and not distinct_aux_tables
+        ):
+            stmts.append(
+                f"DELETE FROM {mv_table}\n"
+                f"    WHERE ({grp_pred}) AND {mv_table}.{self._q(row_count_col)} = 1;"
+            )
         stmts.append(
             f"UPDATE {mv_table}\n"
             f"    SET {', '.join(ordered_updates)}\n"

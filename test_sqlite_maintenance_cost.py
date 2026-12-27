@@ -617,5 +617,35 @@ class SelfJoinGroupScopeTests(SqliteCostTestCase):
                 self.assert_view_matches(conn, "mv", view, "after the writes")
 
 
+class EmptyGroupRetractionCostTests(SqliteCostTestCase):
+    """A DELETE that empties a group must not UPDATE and then DELETE its store row."""
+
+    def test_deleting_a_singleton_group_writes_the_store_row_once(self) -> None:
+        view = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g"
+        conn = new_db(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER) STRICT;",
+            ("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 2, 30)",),
+        )
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+        before = conn.total_changes
+        steps = vm_steps(conn, "DELETE FROM t WHERE id = 1")
+        # One base-table DELETE and one backing-store DELETE; the old path
+        # performed a backing-store UPDATE followed by its DELETE.
+        self.assertEqual(conn.total_changes - before, 2)
+        self.assertLess(steps, 500)
+        self.assert_view_matches(conn, "mv", view, "singleton group removed")
+
+    def test_retracting_from_a_surviving_group_still_updates_it(self) -> None:
+        view = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g"
+        conn = new_db(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER) STRICT;",
+            ("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20)",),
+        )
+        MaterializedViewManager(conn).register_view(f"CREATE VIEW mv AS {view};")
+        before = conn.total_changes
+        conn.execute("DELETE FROM t WHERE id = 1")
+        self.assertGreater(conn.total_changes - before, 2)
+        self.assert_view_matches(conn, "mv", view, "surviving group retracted")
+
 if __name__ == "__main__":
     unittest.main()
