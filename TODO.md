@@ -1390,8 +1390,8 @@ Source: read-only audit of the generated DDL on all engines (2026-11-24; offline
 
 Open doubts from the README/GUIDE/CONTRIBUTING audit (verify each, then fix the document or the code):
 
-- [ ] **Run the Executable Documentation in Docs-Only PRs**:
-  - The `classify` step in `.github/workflows/ci.yml` treats `docs/internal-api.md` as docs-only, but `test_readme_examples.py` executes its Python examples, so a docs-only PR can skip them. Either run the docs test for every docs change or keep the executed documents out of the docs-only whitelist.
+- [ ] **Docs-only PRs skip other tests that read whitelisted documents**:
+  - The `classify` step in `.github/workflows/ci.yml` whitelists `TODO.md`, `TODO-DONE.md` and `CONTRIBUTING.md`, and the `docs-only` job runs only `scripts/sql_showcase.py --check` and `test_readme_examples.py`. Other tests read those files: `test_native_dml_interactions.py` `test_cells_are_well_formed` (TODO titles), `test_docker_test_env.py` `TodoCompletionValidationTests` (TODO-DONE.md) and `test_strength_reporting.py` (CONTRIBUTING.md). A docs-only PR that breaks one of them goes green and breaks master. Expected: the docs-only job runs every offline test that reads a whitelisted document (derived, not hand-listed; see ENG-CI-6), or those documents leave the whitelist.
 - [ ] **P2: the `sqlite3` stand-in of the README/GUIDE example runner cannot run a multi-statement trigger**:
   - Repro (reproduced on `master` 0ea9a65b): run `test_readme_examples.py -k test_shell_examples` with a `PATH` that has no `sqlite3` CLI (the sandbox of the audit had none). `GUIDE.md:1503` fails with `sqlite3.OperationalError: incomplete input`: the stand-in written by `_env` splits the script at every `;`, which cuts `CREATE TRIGGER ... BEGIN ...; END`.
   - Expected: the stand-in executes the script as the CLI does (split with `sqlite3.complete_statement`, or `executescript`), so the offline gate is green without the CLI. With the CLI present the test passes (13 subtests).

@@ -187,9 +187,11 @@ and in parallel with the matrix; it is not a required check yet (`TODO.md`,
   is the only required check; a `BLOCKED` merge state while it is pending is not
   a failure. A pull request that changes only whitelisted documentation files
   (for example `TODO.md`, `TODO-DONE.md`, `AGENTS.md`, `CONTRIBUTING.md`, anything under
-  `docs/`) skips the matrix, so on such a pull request the executable examples
-  of `CONTRIBUTING.md` and `docs/internal-api.md` are not run
-  (open: [Run the Executable Documentation in Docs-Only PRs](TODO.md));
+  `docs/`) skips the matrix; its `docs-only` job still checks the SQL showcase
+  pages and runs `test_readme_examples.py`, so the executable examples of
+  `CONTRIBUTING.md` and `docs/internal-api.md` are run, but other tests that
+  read those documents are not
+  (open: [Docs-only PRs skip other tests that read whitelisted documents](TODO.md));
   changes to `README.md` or `GUIDE.md` run the full gate because their examples
   and generated tables are tests.
   The authoritative whitelist is the `classify` job's `documentationPaths`.
