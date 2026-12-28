@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import re
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -23,6 +22,7 @@ from ..sql_frontend import (
     _set_operation_arm_tree,
     parse_sql_ast,
 )
+from ..sql_type_text import parse_type_text
 
 _PgRelCols = Optional[List[str]]
 _PgScopeStack = List[Tuple[Dict[str, _PgRelCols], Dict[str, bool]]]
@@ -76,14 +76,107 @@ _PG_ALWAYS_SESSION_OR_VOLATILE_FUNCS = frozenset({
     "UUIDV4", "UUIDV7", "PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL",
 })
 _PG_RELATIVE_TEMPORAL_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday", "allballs"})
-_PG_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:$|[T\s])")
-_PG_ISO_TIMESTAMPTZ_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?|[Zz])$"
-)
-_PG_TIME_PREFIX_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
-_PG_ISO_TIMETZ_RE = re.compile(
-    r"^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?|[Zz])$"
-)
+
+
+def _is_ascii_digits(s: str, min_len: int, max_len: Optional[int] = None) -> bool:
+    if len(s) < min_len or (max_len is not None and len(s) > max_len):
+        return False
+    return s.isascii() and s.isdigit()
+
+
+def _parse_iso_date_prefix(s: str) -> Optional[int]:
+    """Match ``^\\d{4}-\\d{2}-\\d{2}`` and return index 10 if valid."""
+    if (
+        len(s) >= 10
+        and s[4] == "-"
+        and s[7] == "-"
+        and _is_ascii_digits(s[:4], 4, 4)
+        and _is_ascii_digits(s[5:7], 2, 2)
+        and _is_ascii_digits(s[8:10], 2, 2)
+    ):
+        return 10
+    return None
+
+
+def _parse_time_core(s: str, pos: int) -> Optional[int]:
+    """Match ``\\d{1,2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?`` starting at ``pos``."""
+    n = len(s)
+    h_start = pos
+    while pos < n and s[pos].isascii() and s[pos].isdigit():
+        pos += 1
+    if not (1 <= pos - h_start <= 2) or pos >= n or s[pos] != ":":
+        return None
+    pos += 1
+    if pos + 2 > n or not _is_ascii_digits(s[pos : pos + 2], 2, 2):
+        return None
+    pos += 2
+    if pos < n and s[pos] == ":":
+        pos += 1
+        if pos + 2 > n or not _is_ascii_digits(s[pos : pos + 2], 2, 2):
+            return None
+        pos += 2
+        if pos < n and s[pos] == ".":
+            pos += 1
+            f_start = pos
+            while pos < n and s[pos].isascii() and s[pos].isdigit():
+                pos += 1
+            if pos == f_start:
+                return None
+    return pos
+
+
+def _parse_tz_suffix(s: str, pos: int) -> bool:
+    """Match ``\\s*(?:[+-]\\d{2}(?::?\\d{2}(?::?\\d{2})?)?|[Zz])$``."""
+    n = len(s)
+    while pos < n and s[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return False
+    if s[pos] in ("Z", "z"):
+        return pos + 1 == n
+    if s[pos] not in ("+", "-"):
+        return False
+    pos += 1
+    if pos + 2 > n or not _is_ascii_digits(s[pos : pos + 2], 2, 2):
+        return False
+    pos += 2
+    if pos == n:
+        return True
+    if s[pos] == ":":
+        pos += 1
+    if pos + 2 > n or not _is_ascii_digits(s[pos : pos + 2], 2, 2):
+        return False
+    pos += 2
+    if pos == n:
+        return True
+    if s[pos] == ":":
+        pos += 1
+    return pos + 2 == n and _is_ascii_digits(s[pos : pos + 2], 2, 2)
+
+
+def _match_pg_iso_date_prefix(s: str) -> bool:
+    end = _parse_iso_date_prefix(s)
+    if end is None:
+        return False
+    return end == len(s) or s[end] == "T" or s[end].isspace()
+
+
+def _match_pg_iso_timestamptz(s: str) -> bool:
+    end = _parse_iso_date_prefix(s)
+    if end is None or end >= len(s) or not (s[end] == "T" or s[end].isspace()):
+        return False
+    t_end = _parse_time_core(s, end + 1)
+    return t_end is not None and _parse_tz_suffix(s, t_end)
+
+
+def _match_pg_time_prefix(s: str) -> bool:
+    t_end = _parse_time_core(s, 0)
+    return t_end is not None and t_end == len(s)
+
+
+def _match_pg_iso_timetz(s: str) -> bool:
+    t_end = _parse_time_core(s, 0)
+    return t_end is not None and _parse_tz_suffix(s, t_end)
 
 _PgColTypes = Dict[str, Optional[str]]
 _PgTypeScope = Dict[str, _PgColTypes]
@@ -108,21 +201,22 @@ def _pg_normalize_type_str(dt_str: Optional[str]) -> Optional[str]:
     s = dt_str.strip()
     if not s:
         return None
-    s = re.sub(r'\s+COLLATE\s+(?:"[^"]*"|\S+)\s*$', "", s, flags=re.IGNORECASE).strip()
-    s = re.sub(r'^(?:"pg_catalog"|pg_catalog)\.', "", s, flags=re.IGNORECASE).strip()
-    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
-        s = s[1:-1].replace('""', '"').strip()
-    arr_depth = 0
-    while s.endswith("[]"):
+    tt = parse_type_text(s, Dialect.POSTGRES)
+    if tt is None:
+        return "OTHER"
+    arr_depth = tt.array_dims
+    head_words = list(tt.head_words)
+    if len(head_words) >= 2 and head_words[0].strip('"') == "PG_CATALOG" and tt.qualified:
+        head_words = head_words[1:]
+    head_words = [w[1:-1].replace('""', '"') if len(w) >= 2 and w[0] == '"' and w[-1] == '"' else w for w in head_words]
+    mods = list(tt.modifiers)
+    while mods and mods[-1] == "ARRAY":
         arr_depth += 1
-        s = s[:-2].strip()
-    while re.search(r"\bARRAY\s*$", s, flags=re.IGNORECASE):
+        mods.pop()
+    while head_words and head_words[-1] == "ARRAY" and len(head_words) > 1:
         arr_depth += 1
-        s = re.sub(r"\s*\bARRAY\s*$", "", s, flags=re.IGNORECASE).strip()
-    up = re.sub(r"\s+", " ", s.upper()).strip()
-    # Strip typmods like (3) or (10, 2) even before WITH/WITHOUT TIME ZONE.
-    up_no_mod = re.sub(r"\(\s*\d+(?:\s*,\s*\d+)?\s*\)", "", up)
-    up_no_mod = re.sub(r"\s+", " ", up_no_mod).strip()
+        head_words.pop()
+    up_no_mod = " ".join(head_words + mods).strip()
     base: Optional[str] = None
     if up_no_mod in ("TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"):
         base = "TIMESTAMPTZ"
@@ -201,15 +295,15 @@ def _pg_is_safe_temporal_literal(lit_text: str, dst_type: str) -> bool:
     if low in _PG_RELATIVE_TEMPORAL_LITERALS:
         return False
     if dst_type == "DATE":
-        return bool(_PG_ISO_DATE_PREFIX_RE.match(s))
+        return _match_pg_iso_date_prefix(s)
     if dst_type == "TIMESTAMP":
-        return bool(_PG_ISO_DATE_PREFIX_RE.match(s))
+        return _match_pg_iso_date_prefix(s)
     if dst_type == "TIMESTAMPTZ":
-        return bool(_PG_ISO_TIMESTAMPTZ_RE.match(s))
+        return _match_pg_iso_timestamptz(s)
     if dst_type == "TIME":
-        return bool(_PG_TIME_PREFIX_RE.match(s))
+        return _match_pg_time_prefix(s)
     if dst_type == "TIMETZ":
-        return bool(_PG_ISO_TIMETZ_RE.match(s))
+        return _match_pg_iso_timetz(s)
     if dst_type == "INTERVAL":
         return True
     return False
@@ -287,7 +381,8 @@ class PostgresDialectMixin(MixinHost):
             tag: str,
         ) -> Any:
             sel_sql = sel_node.sql(_sqlglot_dialect(self.dialect))
-            if with_prefix and not re.match(r"^\s*WITH\b", sel_sql, flags=re.IGNORECASE):
+            has_with = isinstance(sel_node.args.get("with_") or sel_node.args.get("with"), sqlglot_exp.With)
+            if with_prefix and not has_with:
                 sel_sql = f"{with_prefix}{sel_sql}"
             try:
                 arm_spec = _parse_single_create_view_stmt(

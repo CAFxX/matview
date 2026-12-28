@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -848,29 +847,38 @@ class MySQLDialectMixin(MixinHost):
         """
         source = self._lookup_source_col_def(item.arg_expr) if item.arg_expr else None
         source_type = source.data_type.strip().upper() if source else ""
+        src_tt = parse_type_text(source_type, Dialect.MYSQL) if source_type else None
+        src_words = set(src_tt.head_words) if src_tt is not None else set()
 
-        if re.search(r"\b(?:DECIMAL|NUMERIC|DEC|FIXED)\b", source_type):
+        if src_words & {"DECIMAL", "NUMERIC", "DEC", "FIXED"}:
             precision_scale = self._numeric_precision_scale_from_type(source_type)
             scale = precision_scale[1] if precision_scale else 0
             return min(30, scale + self.engine_version.mariadb_div_precision_increment)
 
-        if re.search(r"\b(?:TINYINT|SMALLINT|MEDIUMINT|INTEGER|INT|BIGINT|SERIAL)\b", source_type):
+        if src_words & {"TINYINT", "SMALLINT", "MEDIUMINT", "INTEGER", "INT", "BIGINT", "SERIAL"}:
             return min(30, self.engine_version.mariadb_div_precision_increment)
 
-        float_match = re.search(
-            r"\b(?:FLOAT|DOUBLE|REAL)\s*\(\s*\d+\s*,\s*(\d+)\s*\)",
-            source_type,
-        )
-        if float_match:
-            return min(int(float_match.group(1)) + 4, self.MARIADB_NOT_FIXED_DEC)
-        if any(token in source_type for token in ("FLOAT", "DOUBLE", "REAL")):
+        if src_tt is not None and (src_words & {"FLOAT", "DOUBLE", "REAL"}):
+            if src_tt.params is not None and len(src_tt.params) == 2 and src_tt.params_are_ints:
+                scale_d = src_tt.param_int(1)
+                if scale_d is not None:
+                    return min(scale_d + 4, self.MARIADB_NOT_FIXED_DEC)
             return self.MARIADB_NOT_FIXED_DEC
 
         exact_type = self._exact_numeric_precision_scale(item.arg_expr or "")
         if exact_type is not None:
             return min(30, exact_type[1] + self.engine_version.mariadb_div_precision_increment)
         inferred = self._infer_ast_expr_storage_type(item.arg_expr) if item.arg_expr else None
-        if inferred is not None and re.fullmatch(r"(?:DOUBLE(?: PRECISION)?|FLOAT|REAL)", inferred.strip().upper()):
+        inf_tt = parse_type_text(inferred, Dialect.MYSQL) if inferred is not None else None
+        if (
+            inf_tt is not None
+            and inf_tt.plain_head
+            and inf_tt.params is None
+            and not inf_tt.modifiers
+            and not inf_tt.array_dims
+            and inf_tt.collation is None
+            and inf_tt.head_words in (("DOUBLE",), ("DOUBLE", "PRECISION"), ("FLOAT",), ("REAL",))
+        ):
             return self.MARIADB_NOT_FIXED_DEC
         return self.MARIADB_UNKNOWN_DEC
 
@@ -936,7 +944,7 @@ class MySQLDialectMixin(MixinHost):
             or self.raw_view.has_compound_set_op
             or self.raw_view.has_window_func
         )
-        compact = lambda text: re.sub(r"\s+", "", text).upper()
+        compact = lambda text: "".join(ch for ch in text if not ch.isspace()).upper()
         reader_compact = compact(reader_view_ddl)
         top_items = list(root.expressions) if isinstance(root, sqlglot_exp.Select) else []
         issues: List[str] = []
@@ -1010,8 +1018,13 @@ class MySQLDialectMixin(MixinHost):
                 continue
             col = self._lookup_source_col_def(arg.sql(dialect="mysql"))
             arg_type = (col.data_type if col is not None else (self._infer_ast_expr_storage_type(arg.sql(dialect="mysql")) or "")).upper()
-            unsigned = "UNSIGNED" in arg_type
-            base = re.sub(r"\s*\(\d+\)", "", arg_type).replace(" UNSIGNED", "").replace(" ZEROFILL", "").strip()
+            arg_tt = parse_type_text(arg_type, Dialect.MYSQL) if arg_type else None
+            unsigned = bool(arg_tt is not None and "UNSIGNED" in arg_tt.words)
+            base = (
+                " ".join(w for w in arg_tt.words if w not in ("UNSIGNED", "ZEROFILL"))
+                if arg_tt is not None
+                else ""
+            )
             narrow = base in ("TINYINT", "SMALLINT", "MEDIUMINT", "YEAR", "BOOL", "BOOLEAN") or base.startswith("BIT")
             unknown = not base
             if mariadb:
