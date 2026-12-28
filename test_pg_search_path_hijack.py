@@ -935,3 +935,22 @@ def test_a_database_owner_other_than_the_registrar_can_create_in_public_and_is_n
                 _sql(owner, "CREATE FUNCTION public.lower(x varchar) RETURNS text LANGUAGE sql AS 'SELECT 1::text'")
         finally:
             owner.close()
+
+
+def test_pre16_createrole_can_grant_itself_schema_owner_membership_and_is_refused(env: Env, admin: Any) -> None:
+    """Before PostgreSQL 16, CREATEROLE can grant role membership without the
+    per-membership admin option. A login with that attribute can therefore
+    become a schema owner's member and create objects in the schema."""
+    if _server_version() >= 160000:
+        pytest.skip("PostgreSQL 16 requires membership ADMIN OPTION")
+    _sql(admin, f"ALTER SCHEMA {_q(env.ns)} OWNER TO {_q(env.group)}",
+         f"GRANT CREATE ON SCHEMA {_q(env.ns)} TO {_q(env.reg)}",
+         f"ALTER ROLE {_q(env.evil)} CREATEROLE", f"GRANT {_q(env.group)} TO {_q(env.evil)}")
+    reg = env.connect(env.reg)
+    try:
+        _setup_table(env, reg)
+        message = _refused(reg, FUNCTION_VIEW)
+        assert "can create objects in" in message and env.ns in message, message
+        assert env.evil in message, message
+    finally:
+        reg.close()
