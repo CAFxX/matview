@@ -3603,9 +3603,9 @@ MUTANTS = (
     ),
     Mutant(
         name="sqlite-rowid-only-update-not-maintained",
-        source_path="matview/dialects/emitters.py",
-        original="for key_col in [*(update_key_columns or ()), *named_rowids]:",
-        replacement="for key_col in update_key_columns or ():",
+        source_path="matview/maintenance/tier3.py",
+        original='            cols += [a for a in ("rowid", "_rowid_", "oid") if a not in by_lower][:1]',
+        replacement="            pass",
         target_test="test_sqlite_maintenance_cost.RowidReadByASubqueryTests.test_set_rowid_of_a_table_without_an_alias_column",
     ),
     Mutant(
@@ -5333,6 +5333,48 @@ MUTANTS = (
             '            continue\n'
         ),
         target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
+    ),
+    Mutant(
+        name="tier3-skips-scan-order-columns",
+        source_path="matview/maintenance/tier3.py",
+        original="                sqlite_scan_order_columns=self._tier3_scan_order_columns(ref_table),",
+        replacement="                sqlite_scan_order_columns=None,",
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
+    ),
+    Mutant(
+        name="tier3-scan-order-drops-index-columns",
+        source_path="matview/maintenance/tier3.py",
+        original="            cols += [col for entry in ix.columns for col in self._sqlite_index_entry_columns(entry, ts)]",
+        replacement="            pass",
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
+    ),
+    Mutant(
+        name="tier3-scan-order-drops-partial-where-columns",
+        source_path="matview/maintenance/tier3.py",
+        original="            if ix.where_clause:",
+        replacement="            if False:",
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
+    ),
+    Mutant(
+        name="tier3-scan-order-ignores-declared-rowid",
+        source_path="matview/maintenance/tier3.py",
+        original='            cols += [a for a in ("rowid", "_rowid_", "oid") if a not in by_lower][:1]',
+        replacement='            cols += ["rowid"]',
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
+    ),
+    Mutant(
+        name="tier3-scan-order-watches-order-insensitive-views",
+        source_path="matview/maintenance/tier3.py",
+        original="        if not self._tier3_needs_scan_order_watch():",
+        replacement="        if False:",
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
+    ),
+    Mutant(
+        name="emitters-refs-generated-skips-scan-order-cols",
+        source_path="matview/dialects/emitters.py",
+        original="            (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in restricted_cols",
+        replacement="            (cd := schema_cols_by_lower.get(c.lower())) is not None and cd.generated for c in ref_cols",
+        target_test="test_binding.OrderSensitiveFullRefreshUpdateTests.test_sqlite_tier3_scan_order_columns_guard_and_all_d1_repros",
     ),
 )
 
