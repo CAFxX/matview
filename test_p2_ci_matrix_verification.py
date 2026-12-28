@@ -2107,6 +2107,10 @@ def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str
                     if st.get("name") == "Require every CI gate job to succeed"), "")
     if '["classify", "docs-only", "lint"]' not in verdict:
         errors.append("lint must be required for documentation-only PRs")
+    docs_only = "\n".join(str(st.get("run", ""))
+                          for st in workflow["jobs"].get("docs-only", {}).get("steps", []))
+    if "python3 test_readme_examples.py" not in docs_only:
+        errors.append("documentation-only PRs must execute all documented examples")
     if '"classify", "lint", "sqlite"' not in verdict:
         errors.append("lint must be required for regular PRs")
     if "container" in job or "services" in job:
@@ -2166,6 +2170,11 @@ class TestLintJob(unittest.TestCase):
             step = next(st for st in gate["steps"] if st.get("name") == "Require every CI gate job to succeed")
             step["run"] = step["run"].replace('"lint", ', '')
         self.assertTrue(mutate(omit_lint_from_verdict))
+        def drop_docs_only_examples(j, w):
+            steps = w["jobs"]["docs-only"]["steps"]
+            steps[:] = [st for st in steps if "test_readme_examples.py" not in str(st.get("run", ""))]
+        self.assertEqual(mutate(drop_docs_only_examples),
+                         ["documentation-only PRs must execute all documented examples"])
         self.assertTrue(mutate(lambda j, w: j["env"].update(RUFF_VERSION="0.17")))
         self.assertTrue(mutate(lambda j, w: j["env"].update(GITLEAKS_SHA256="deadbeef")))
         self.assertTrue(mutate(lambda j, w: j.update(container="oxsecurity/megalinter:v10")))
