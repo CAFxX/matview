@@ -41,9 +41,11 @@ from ..sql_frontend import (
 
 class Tier2Mixin(MixinHost):
     def _can_push_down_group_filter_into_where(self) -> bool:
-        if not self.view.where_clause:
-            return True
-        return not _has_subquery_ast(self.view.where_clause, dialect=self.dialect)
+        # _inject_where_into_source_query uses top-level token scanning so
+        # pushing group-key predicates into an outer WHERE that contains
+        # subqueries (e.g. EXISTS / IN semi-joins) is safe and lets engines use
+        # the outer table's group-key index before evaluating the subquery.
+        return not self.view.has_compound_set_op
 
     def _inject_where_into_source_query(self, source_query_sql: str, extra_predicate: str) -> str:
         s = source_query_sql.strip().rstrip(";")
@@ -70,9 +72,9 @@ class Tier2Mixin(MixinHost):
             if tok_tail is not None:
                 existing_w = s[insert_pos : tok_tail.start].strip()
                 after = s[tok_tail.start :]
-                return f"{before}\nWHERE ({existing_w}) AND ({extra_predicate})\n{after}"
+                return f"{before}\nWHERE ({extra_predicate}) AND ({existing_w})\n{after}"
             existing_w = s[insert_pos:].strip()
-            return f"{before}\nWHERE ({existing_w}) AND ({extra_predicate})"
+            return f"{before}\nWHERE ({extra_predicate}) AND ({existing_w})"
         if tok_tail is not None:
             before = s[: tok_tail.start].rstrip()
             after = s[tok_tail.start :]
@@ -105,6 +107,266 @@ class Tier2Mixin(MixinHost):
                     if tbl.name:
                         subq_tables.add(tbl.name.lower())
         return subq_tables
+
+    def _tier2_semijoin_key_cols_for_table(
+        self,
+        base_t: str,
+        group_mv_cols: List[Tuple[str, str]],
+    ) -> Optional[List[Tuple[str, ...]]]:
+        """For a single-outer-table Tier 2 view whose ``WHERE`` references
+        subquery table ``base_t`` (distinct from the outer table), return the
+        list of column-name tuples on ``base_t`` that map 1:1 to
+        ``group_mv_cols``, or ``None`` if writes to ``base_t`` cannot be scoped
+        from the changed row alone.
+
+        Supported exact forms (every occurrence of ``base_t`` must match):
+        - ``[NOT] EXISTS (SELECT ... FROM base_t WHERE <conjuncts equating each
+          outer group key to a base_t column>)``
+        - ``outer.k IN (SELECT base_t.col FROM base_t ...)`` in positive
+          ``AND``/``OR`` context
+        - ``outer.k NOT IN (SELECT base_t.col FROM base_t ...)`` (or any
+          negated/3VL-sensitive ``IN``) only when BOTH ``outer.k`` and
+          ``base_t.col`` are declared ``NOT NULL`` (so neither NULL values nor
+          an empty ``base_t`` can flip unrelated groups).
+        """
+        if not group_mv_cols or len(self.view.joins) > 1 or not self.view.where_clause:
+            return None
+        base_low = base_t.lower()
+        outer_low = self.view.base_table.lower()
+        if base_low == outer_low:
+            return None
+        outer_ts = self._schemas_lower.get(outer_low)
+        sub_ts = self._schemas_lower.get(base_low)
+        if outer_ts is None or sub_ts is None:
+            return None
+
+        outer_aliases: Set[str] = {outer_low}
+        if self.view.joins and self.view.joins[0].alias:
+            outer_aliases.add(self.view.joins[0].alias.lower())
+
+        outer_cols_by_low: Dict[str, ColumnDef] = {c.lower(): cd for c, cd in outer_ts.columns.items()}
+        sub_cols_by_low: Dict[str, ColumnDef] = {c.lower(): cd for c, cd in sub_ts.columns.items()}
+
+        def _unwrap_parens(node: sqlglot_exp.Expr) -> sqlglot_exp.Expr:
+            while isinstance(node, sqlglot_exp.Paren):
+                node = node.this
+            return node
+
+        # Every group key must be a plain column of the outer table.
+        outer_group_cols: List[Tuple[str, ColumnDef]] = []
+        for g_expr, _mv_col in group_mv_cols:
+            try:
+                g_ast = _unwrap_parens(parse_sql_ast(g_expr, dialect=self.dialect))
+            except sqlglot.errors.SqlglotError:
+                return None
+            if not isinstance(g_ast, sqlglot_exp.Column):
+                return None
+            if g_ast.table and g_ast.table.lower() not in outer_aliases:
+                return None
+            c_low = g_ast.name.lower()
+            c_def = outer_cols_by_low.get(c_low)
+            if c_def is None:
+                return None
+            outer_group_cols.append((c_low, c_def))
+
+        # base_t must not appear in HAVING, SELECT expressions, or JOIN ON.
+        non_where_clauses: List[str] = []
+        if self.view.having_clause:
+            non_where_clauses.append(self.view.having_clause)
+        for it in self.view.select_items:
+            if it.raw_expr:
+                non_where_clauses.append(it.raw_expr)
+        for j in self.view.joins:
+            if j.on_condition:
+                non_where_clauses.append(j.on_condition)
+        for clause in non_where_clauses:
+            try:
+                c_ast = parse_sql_ast(clause, dialect=self.dialect)
+            except sqlglot.errors.SqlglotError:
+                return None
+            for tbl in c_ast.find_all(sqlglot_exp.Table):
+                if tbl.name and tbl.name.lower() == base_low:
+                    return None
+
+        try:
+            where_ast = parse_sql_ast(self.view.where_clause, dialect=self.dialect)
+        except sqlglot.errors.SqlglotError:
+            return None
+
+        matching_tables = [
+            tbl for tbl in where_ast.find_all(sqlglot_exp.Table)
+            if tbl.name and tbl.name.lower() == base_low
+        ]
+        if not matching_tables:
+            return None
+
+        def _is_sub_col(node: sqlglot_exp.Expr, sub_aliases: Set[str]) -> Optional[Tuple[str, ColumnDef]]:
+            n = _unwrap_parens(node)
+            if not isinstance(n, sqlglot_exp.Column):
+                return None
+            c_low = n.name.lower()
+            c_def = sub_cols_by_low.get(c_low)
+            if c_def is None:
+                return None
+            if n.table:
+                return (c_def.name, c_def) if n.table.lower() in sub_aliases else None
+            # Unqualified column inside subquery resolves to inner table first.
+            return (c_def.name, c_def)
+
+        def _is_outer_col(node: sqlglot_exp.Expr, sub_aliases: Set[str]) -> Optional[str]:
+            n = _unwrap_parens(node)
+            if not isinstance(n, sqlglot_exp.Column):
+                return None
+            c_low = n.name.lower()
+            if c_low not in outer_cols_by_low:
+                return None
+            if n.table:
+                t_low = n.table.lower()
+                if t_low in outer_aliases and t_low not in sub_aliases:
+                    return c_low
+                return None
+            # Unqualified column resolves to outer table only if not in inner table.
+            return None if c_low in sub_cols_by_low else c_low
+
+        def _collations_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:
+            return (a_def.collation or "").lower() == (b_def.collation or "").lower()
+
+        def _types_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:
+            a_ty = (a_def.data_type or "").strip().upper()
+            b_ty = (b_def.data_type or "").strip().upper()
+            return bool(a_ty) and a_ty == b_ty
+
+        def _flatten_and_conjuncts(node: sqlglot_exp.Expr) -> List[sqlglot_exp.Expr]:
+            n = _unwrap_parens(node)
+            if isinstance(n, sqlglot_exp.And):
+                return _flatten_and_conjuncts(n.this) + _flatten_and_conjuncts(n.expression)
+            return [n]
+
+        def _has_enclosing_query(node: sqlglot_exp.Expr) -> bool:
+            cur = node.parent
+            while cur is not None:
+                if isinstance(cur, (sqlglot_exp.Select, sqlglot_exp.Subquery)):
+                    return True
+                cur = cur.parent
+            return False
+
+        key_tuples: List[Tuple[str, ...]] = []
+        seen_tuples: Set[Tuple[str, ...]] = set()
+
+        for tbl in matching_tables:
+            # Must be the sole FROM table of its immediate enclosing SELECT.
+            from_node = tbl.parent
+            if not isinstance(from_node, sqlglot_exp.From):
+                return None
+            sub_select = from_node.parent
+            if not isinstance(sub_select, sqlglot_exp.Select):
+                return None
+            if (
+                sub_select.args.get("joins")
+                or sub_select.args.get("with_")
+                or sub_select.args.get("limit")
+                or sub_select.args.get("offset")
+                or sub_select.args.get("group")
+                or sub_select.args.get("having")
+                or sub_select.args.get("windows")
+                or sub_select.args.get("qualify")
+                or isinstance(sub_select.parent, sqlglot_exp.Union)
+            ):
+                return None
+            # No aggregates, window functions, or nested subqueries inside sub_select.
+            if any(sub_select.find_all(sqlglot_exp.AggFunc, sqlglot_exp.Window)):
+                return None
+            for nested in sub_select.find_all(sqlglot_exp.Select, sqlglot_exp.Subquery):
+                if nested is not sub_select:
+                    return None
+
+            alias_node = tbl.args.get("alias")
+            if isinstance(alias_node, sqlglot_exp.TableAlias) and alias_node.columns:
+                # Positional column-alias list (e.g. ``FROM b AS q(k, x)``) renames
+                # b's columns by position, so q.k is not necessarily b.k.
+                return None
+            sub_aliases: Set[str] = {base_low}
+            if tbl.alias:
+                sub_aliases.add(tbl.alias.lower())
+
+            # Unwrap optional Subquery wrapper around sub_select.
+            wrapper: sqlglot_exp.Expr = sub_select
+            if isinstance(wrapper.parent, sqlglot_exp.Subquery):
+                wrapper = wrapper.parent
+            parent = wrapper.parent
+
+            if isinstance(parent, sqlglot_exp.Exists):
+                if _has_enclosing_query(parent):
+                    return None
+                where_node = sub_select.args.get("where")
+                if where_node is None or where_node.this is None:
+                    return None
+                eq_map: Dict[str, Tuple[str, ColumnDef]] = {}
+                for conj in _flatten_and_conjuncts(where_node.this):
+                    if not isinstance(conj, (sqlglot_exp.EQ, sqlglot_exp.NullSafeEQ)):
+                        continue
+                    lhs_s = _is_sub_col(conj.this, sub_aliases)
+                    rhs_o = _is_outer_col(conj.expression, sub_aliases)
+                    if lhs_s is not None and rhs_o is not None:
+                        eq_map.setdefault(rhs_o, lhs_s)
+                        continue
+                    rhs_s = _is_sub_col(conj.expression, sub_aliases)
+                    lhs_o = _is_outer_col(conj.this, sub_aliases)
+                    if rhs_s is not None and lhs_o is not None:
+                        eq_map.setdefault(lhs_o, rhs_s)
+                matched: List[str] = []
+                for o_low, o_def in outer_group_cols:
+                    got = eq_map.get(o_low)
+                    if got is None:
+                        return None
+                    b_col_name, b_col_def = got
+                    if not _collations_match(o_def, b_col_def) or not _types_match(o_def, b_col_def):
+                        return None
+                    matched.append(b_col_name)
+                tup = tuple(matched)
+            elif isinstance(parent, sqlglot_exp.In) and parent.args.get("query") is wrapper:
+                if _has_enclosing_query(parent) or len(outer_group_cols) != 1:
+                    return None
+                o_low, o_def = outer_group_cols[0]
+                in_lhs = _unwrap_parens(parent.this)
+                if not isinstance(in_lhs, sqlglot_exp.Column):
+                    return None
+                if in_lhs.table and in_lhs.table.lower() not in outer_aliases:
+                    return None
+                if in_lhs.name.lower() != o_low:
+                    return None
+                if len(sub_select.expressions) != 1:
+                    return None
+                proj = sub_select.expressions[0]
+                if isinstance(proj, sqlglot_exp.Alias):
+                    proj = proj.this
+                got_b = _is_sub_col(proj, sub_aliases)
+                if got_b is None:
+                    return None
+                b_col_name, b_col_def = got_b
+                if not _collations_match(o_def, b_col_def) or not _types_match(o_def, b_col_def):
+                    return None
+                # Positive IN inside top-level AND/OR is immune to NULLs in b_col
+                # or empty b. Negated or 3VL-sensitive IN (NOT IN, CASE, IS, ...)
+                # requires BOTH outer.k and b.col to be NOT NULL.
+                is_pure_positive = True
+                anc = parent.parent
+                while anc is not None:
+                    if not isinstance(anc, (sqlglot_exp.And, sqlglot_exp.Or, sqlglot_exp.Paren)):
+                        is_pure_positive = False
+                        break
+                    anc = anc.parent
+                if not is_pure_positive and not (o_def.not_null and b_col_def.not_null):
+                    return None
+                tup = (b_col_name,)
+            else:
+                return None
+
+            if tup not in seen_tuples:
+                seen_tuples.add(tup)
+                key_tuples.append(tup)
+
+        return key_tuples or None
 
     def _tier2_ident_expr(
         self,
@@ -595,7 +857,31 @@ class Tier2Mixin(MixinHost):
             return None
 
         if len(self.view.joins) <= 1 and base_t.lower() != self.view.base_table.lower():
-            return None
+            semijoin_key_tuples = self._tier2_semijoin_key_cols_for_table(base_t, group_mv_cols)
+            if semijoin_key_tuples is None:
+                return None
+
+            def _sj_lhs_expr(g_expr: str, mv_col: str) -> str:
+                if lhs_table_alias:
+                    return f"{lhs_table_alias}.{self._q(mv_col)}"
+                if record_prefix in ("__mv_new_rows", "__mv_old_rows") and self.view.joins:
+                    outer_alias = self._q(self.view.joins[0].alias or self.view.base_table)
+                    return f"({self._rewrite_expr_for_record(g_expr, outer_alias)})"
+                return f"({g_expr})"
+
+            branch_preds: List[str] = []
+            for key_tuple in semijoin_key_tuples:
+                conds: List[str] = []
+                for (g_expr, mv_col), b_col in zip(group_mv_cols, key_tuple):
+                    rhs_e = f"{record_prefix}.{self._q(b_col)}"
+                    conds.append(
+                        self._null_safe_eq(_sj_lhs_expr(g_expr, mv_col), f"({rhs_e})", is_nullable=True)
+                    )
+                branch_preds.append(" AND ".join(conds))
+            pred_str = branch_preds[0] if len(branch_preds) == 1 else " OR ".join(f"({p})" for p in branch_preds)
+            if record_prefix in ("__mv_new_rows", "__mv_old_rows"):
+                return f"EXISTS (SELECT 1 FROM {record_prefix} WHERE {pred_str})"
+            return pred_str
         if base_t.lower() in self._tier2_subquery_tables():
             return None
 
@@ -1229,6 +1515,8 @@ class Tier2Mixin(MixinHost):
             upd_old_stmts = []
             upd_new_stmts = upd_coalesced_stmts
         else:
+            if self.dialect != Dialect.POSTGRES and base_t not in self._tier2_full_refresh_tables:
+                self._tier2_full_refresh_tables.append(base_t)
             ins_stmts = full_refresh
             del_stmts = full_refresh
             upd_old_stmts = []
@@ -1292,7 +1580,19 @@ class Tier2Mixin(MixinHost):
         if not group_mv_cols:
             return None
         if len(self.view.joins) <= 1 and base_t.lower() != self.view.base_table.lower():
-            return None
+            semijoin_key_tuples = self._tier2_semijoin_key_cols_for_table(base_t, group_mv_cols)
+            if semijoin_key_tuples is None:
+                return None
+            rec = "__mv_d"
+            signed_from = f"(\n        {signed_sql}\n        ) AS {rec}"
+            if len(semijoin_key_tuples) == 1:
+                return signed_from, [f"{rec}.{self._q(b_col)}" for b_col in semijoin_key_tuples[0]]
+            sj_branches = [
+                f"SELECT {', '.join(f'{rec}.{self._q(b_col)} AS __mv_k{i}' for i, b_col in enumerate(kt))} FROM {signed_from}"
+                for kt in semijoin_key_tuples
+            ]
+            sj_from = "(\n        " + "\n        UNION ALL\n        ".join(sj_branches) + "\n        ) AS __mv_kk"
+            return sj_from, [f"__mv_kk.__mv_k{i}" for i in range(len(group_mv_cols))]
         if base_t.lower() in self._tier2_subquery_tables():
             return None
         rec = "__mv_d"
@@ -1441,6 +1741,8 @@ class Tier2Mixin(MixinHost):
         else:
             src_lhs_push = [f"({g})" for g, _ in group_mv_cols]
         if can_push_down and src_lhs_push is None:
+            if base_t not in self._tier2_full_refresh_tables:
+                self._tier2_full_refresh_tables.append(base_t)
             return refresh
 
         key_uses_in = [
@@ -1450,6 +1752,8 @@ class Tier2Mixin(MixinHost):
 
         got = self._pg_group_scope_keys(base_t, group_mv_cols, signed_sql)
         if got is None:
+            if base_t not in self._tier2_full_refresh_tables:
+                self._tier2_full_refresh_tables.append(base_t)
             return refresh
         from_sql, keys = got
         n = len(keys)
@@ -1460,6 +1764,12 @@ class Tier2Mixin(MixinHost):
         any_null = " OR ".join(f"{k} IS NOT DISTINCT FROM NULL" for k in kcols)
         if len(self.view.joins) > 1:
             stmts = [self._pg_view_lock_stmt()]
+        elif base_t.lower() != self.view.base_table.lower():
+            # Subquery-table writes serialize against outer-table group buckets
+            # by locking all buckets 0..PG_GROUP_LOCK_BUCKETS in ascending
+            # order (safe even if outer and subquery keys have different SQL
+            # types), while still recomputing only the affected group(s) below.
+            stmts = [self._pg_view_lock_stmt(all_buckets=uses_group_buckets)]
         elif self._pg_group_keys_have_nondet_collation([g for g, _ in group_mv_cols]):
             # Under a nondeterministic collation, canonical key text differs for
             # equal spellings ('A' vs 'a'), whereas PostgreSQL's built-in
@@ -1648,6 +1958,7 @@ class Tier2Mixin(MixinHost):
         return f"{sql[: select.end + 1]} " + "\n, ".join(items) + f"\n{sql[end.start :]}"
 
     def _compile_tier2_group_scoped(self) -> MaterializedViewPlan:
+        self._tier2_full_refresh_tables = []
         if self.dialect == Dialect.MYSQL and any(
             "FULL" in j.join_type.upper() for j in self.view.joins
         ):

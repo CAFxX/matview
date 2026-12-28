@@ -2215,6 +2215,70 @@ MUTANTS = (
         ),
     ),
     Mutant(
+        name="tier2-semijoin-scope-disabled",
+        source_path="matview/maintenance/tier2.py",
+        original="        return key_tuples or None",
+        replacement="        return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_group_scoping_o1_and_exact"
+        ),
+    ),
+    Mutant(
+        name="tier2-semijoin-not-in-allows-nullable",
+        source_path="matview/maintenance/tier2.py",
+        original="                if not is_pure_positive and not (o_def.not_null and b_col_def.not_null):\n                    return None",
+        replacement="                if False and not is_pure_positive and not (o_def.not_null and b_col_def.not_null):\n                    return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
+        name="tier2-source-full-refresh-diagnostic-omitted",
+        source_path="matview/planner.py",
+        original=(
+            "        full_refresh_tables = tuple(\n"
+            '            t for t in getattr(self, "_tier2_full_refresh_tables", ()) if t.lower() not in excl\n'
+            "        )"
+        ),
+        replacement="        full_refresh_tables = ()",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
+        name="tier2-semijoin-ignores-type-affinity-mismatch",
+        source_path="matview/maintenance/tier2.py",
+        original="        def _types_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:\n            a_ty = (a_def.data_type or \"\").strip().upper()\n            b_ty = (b_def.data_type or \"\").strip().upper()\n            return bool(a_ty) and a_ty == b_ty",
+        replacement="        def _types_match(a_def: ColumnDef, b_def: ColumnDef) -> bool:\n            return True",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
+        name="tier2-semijoin-partial-multikey-accepted",
+        source_path="matview/maintenance/tier2.py",
+        original="                for o_low, o_def in outer_group_cols:\n                    got = eq_map.get(o_low)\n                    if got is None:\n                        return None",
+        replacement="                for o_low, o_def in outer_group_cols:\n                    got = eq_map.get(o_low)\n                    if got is None:\n                        if eq_map:\n                            got = next(iter(eq_map.values()))\n                        else:\n                            return None",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
+        name="tier2-semijoin-unqualified-inner-as-outer",
+        source_path="matview/maintenance/tier2.py",
+        original="            # Unqualified column resolves to outer table only if not in inner table.\n            return None if c_low in sub_cols_by_low else c_low",
+        replacement="            # Unqualified column resolves to outer table only if not in inner table.\n            return c_low",
+        target_test=(
+            "test_p2_window_partition_scoping.TestTier2SemiJoinGroupScoping."
+            "test_sqlite_semijoin_unsafe_shapes_fallback_and_announce"
+        ),
+    ),
+    Mutant(
         name="mysql-tier3-refresh-drops-locking-read",
         source_path="matview/maintenance/tier3.py",
         original="        refresh_query = self._mysql_apply_locking_read(raw_query)",
