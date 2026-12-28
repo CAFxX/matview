@@ -2090,6 +2090,32 @@ class TestWorkflowHygiene(unittest.TestCase):
         self.assertEqual(run("schedule", CI_DEFERRED_WEEKLY_CRON, dict(ok, **{"fuzz-stress": "failure"})), 1)
 
 
+def docs_only_examples_errors(docs_only: Dict[str, Any]) -> List[str]:
+    """The docs-only job must run the executable docs unconditionally and after setup.
+
+    Exactly one step runs exactly ``python3 test_readme_examples.py``; neither it
+    nor the job may be made non-fatal (``continue-on-error``) or conditional
+    (any step ``if``, or a job ``if`` other than the docs-only classification),
+    and it runs after the checkout and the dependency install it needs.
+    """
+    steps = docs_only.get("steps", [])
+    runs = [i for i, st in enumerate(steps)
+            if str(st.get("run", "")).strip() == "python3 test_readme_examples.py"]
+    if len(runs) != 1:
+        return ["documentation-only PRs must execute all documented examples"]
+    step = steps[runs[0]]
+    errors: List[str] = []
+    if "if" in step or "continue-on-error" in step or "continue-on-error" in docs_only:
+        errors.append("documented examples must be fatal and unconditional on documentation-only PRs")
+    if docs_only.get("if") != "needs.classify.outputs.docs_only == 'true'":
+        errors.append("the documentation-only job must run exactly when classify reports docs_only")
+    before = steps[:runs[0]]
+    if not any(str(st.get("uses", "")).startswith("actions/checkout@") for st in before) or \
+            not any("requirements.txt" in str(st.get("run", "")) for st in before):
+        errors.append("documented examples must run after checkout and dependency install")
+    return errors
+
+
 def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str]:
     """Contract of the required ``lint`` job: parallel, pinned plain tools, and gating."""
     errors: List[str] = []
@@ -2107,6 +2133,7 @@ def lint_job_errors(workflow: Dict[str, Any], requirements_dev: str) -> List[str
                     if st.get("name") == "Require every CI gate job to succeed"), "")
     if '["classify", "docs-only", "lint"]' not in verdict:
         errors.append("lint must be required for documentation-only PRs")
+    errors.extend(docs_only_examples_errors(workflow["jobs"].get("docs-only", {})))
     if '"classify", "lint", "sqlite"' not in verdict:
         errors.append("lint must be required for regular PRs")
     if "container" in job or "services" in job:
@@ -2166,6 +2193,38 @@ class TestLintJob(unittest.TestCase):
             step = next(st for st in gate["steps"] if st.get("name") == "Require every CI gate job to succeed")
             step["run"] = step["run"].replace('"lint", ', '')
         self.assertTrue(mutate(omit_lint_from_verdict))
+        def drop_docs_only_examples(j, w):
+            steps = w["jobs"]["docs-only"]["steps"]
+            steps[:] = [st for st in steps if "test_readme_examples.py" not in str(st.get("run", ""))]
+        self.assertEqual(mutate(drop_docs_only_examples),
+                         ["documentation-only PRs must execute all documented examples"])
+
+        def docs_only_step(w):
+            return next(st for st in w["jobs"]["docs-only"]["steps"]
+                        if "test_readme_examples.py" in str(st.get("run", "")))
+        fatal = ["documented examples must be fatal and unconditional on documentation-only PRs"]
+        for name, fn, expected in [
+            ("|| true", lambda j, w: docs_only_step(w).update(run="python3 test_readme_examples.py || true"),
+             ["documentation-only PRs must execute all documented examples"]),
+            ("echo", lambda j, w: docs_only_step(w).update(run="echo python3 test_readme_examples.py"),
+             ["documentation-only PRs must execute all documented examples"]),
+            ("one class", lambda j, w: docs_only_step(w).update(
+                run="python3 test_readme_examples.py ReadmeTests"),
+             ["documentation-only PRs must execute all documented examples"]),
+            ("duplicate", lambda j, w: w["jobs"]["docs-only"]["steps"].append(dict(docs_only_step(w))),
+             ["documentation-only PRs must execute all documented examples"]),
+            ("step continue-on-error", lambda j, w: docs_only_step(w).update({"continue-on-error": True}), fatal),
+            ("job continue-on-error", lambda j, w: w["jobs"]["docs-only"].update({"continue-on-error": True}),
+             fatal),
+            ("step if false", lambda j, w: docs_only_step(w).update({"if": "false"}), fatal),
+            ("job if false", lambda j, w: w["jobs"]["docs-only"].update({"if": "false"}),
+             ["the documentation-only job must run exactly when classify reports docs_only"]),
+            ("before install", lambda j, w: w["jobs"]["docs-only"]["steps"].insert(
+                0, w["jobs"]["docs-only"]["steps"].pop(w["jobs"]["docs-only"]["steps"].index(docs_only_step(w)))),
+             ["documented examples must run after checkout and dependency install"]),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(mutate(fn), expected)
         self.assertTrue(mutate(lambda j, w: j["env"].update(RUFF_VERSION="0.17")))
         self.assertTrue(mutate(lambda j, w: j["env"].update(GITLEAKS_SHA256="deadbeef")))
         self.assertTrue(mutate(lambda j, w: j.update(container="oxsecurity/megalinter:v10")))
