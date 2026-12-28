@@ -5334,6 +5334,39 @@ MUTANTS = (
         ),
         target_test="test_binding.WindowKeywordClauseTests.test_open_limit_flags_follow_the_backward_definition",
     ),
+    Mutant(
+        name="sqlite-binder-ignores-shadowing-temp-relations",
+        source_path="matview/binding/_sqlite.py",
+        original="    if shadowed:\n        return CannotBind(\n            BindFailure.SESSION_DEPENDENT,\n            f\"the registering session has temporary relations named {', '.join(shadowed)}, which would shadow \"\n            \"the source table(s) when installing triggers or reading the view\",\n        )",
+        replacement="    if False and shadowed:\n        return CannotBind(\n            BindFailure.SESSION_DEPENDENT,\n            f\"the registering session has temporary relations named {', '.join(shadowed)}, which would shadow \"\n            \"the source table(s) when installing triggers or reading the view\",\n        )",
+        target_test="test_binding.SQLiteCollationTests.test_temp_relation_shadowing_main_source_is_refused_as_session_dependent",
+    ),
+    Mutant(
+        name="sqlite-binder-temp-shadow-case-sensitive",
+        source_path="matview/binding/_sqlite.py",
+        original=(
+            "    shadowed = sorted(\n"
+            "        r.name\n"
+            "        for r in relations\n"
+            "        if r.is_base and session.temp_relations and _ascii_lower(r.name) in session.temp_relations\n"
+            "    )"
+        ),
+        replacement=(
+            "    shadowed = sorted(\n"
+            "        r.name\n"
+            "        for r in relations\n"
+            "        if r.is_base and session.temp_relations and r.name in session.temp_relations\n"
+            "    )"
+        ),
+        target_test="test_binding.SQLiteCollationTests.test_temp_relation_shadowing_main_source_is_refused_as_session_dependent",
+    ),
+    Mutant(
+        name="sqlite-binder-temp-shadow-unicode-lower",
+        source_path="matview/binding/_sqlite.py",
+        original="def _ascii_lower(name: str) -> str:\n    return name.translate(_ASCII_LOWER)",
+        replacement="def _ascii_lower(name: str) -> str:\n    return name.lower()",
+        target_test="test_binding.SQLiteCollationTests.test_temp_relation_shadowing_main_source_is_refused_as_session_dependent",
+    ),
 )
 
 
