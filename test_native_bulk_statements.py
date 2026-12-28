@@ -328,7 +328,9 @@ class Env:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.fetchall()
         self.product, self.version = self._server()
-        for ddl in schema_sql if schema_sql is not None else SCHEMA[self.family]:
+        schema_ddls = list(schema_sql if schema_sql is not None else SCHEMA[self.family])
+        self._has_partitioned_schema = any("PARTITION BY" in ddl.upper() for ddl in schema_ddls)
+        for ddl in schema_ddls:
             cur.execute(ddl)
         self.conn.commit()
         if seed:
@@ -431,7 +433,10 @@ class Env:
             assert set(codes) <= {"MYSQL_NO_TRUNCATE_TRIGGER", *accept_limitations}, (vd.name, codes)
             codes = [c for c in codes if c not in accept_limitations]
         if self.family == "mysql" and ignore_limitations is None:
-            assert codes == ["MYSQL_NO_TRUNCATE_TRIGGER"], (vd.name, codes)
+            if self._has_partitioned_schema:
+                assert set(codes) <= {"MYSQL_NO_TRUNCATE_TRIGGER", "MYSQL_PARTITIONED_SOURCE_NO_TRIGGER"} and "MYSQL_NO_TRUNCATE_TRIGGER" in codes, (vd.name, codes)
+            else:
+                assert codes == ["MYSQL_NO_TRUNCATE_TRIGGER"], (vd.name, codes)
             assert any(
                 issubclass(w.category, EngineLimitationWarning) and "MYSQL_NO_TRUNCATE_TRIGGER" in str(w.message)
                 for w in caught

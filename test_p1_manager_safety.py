@@ -2765,5 +2765,443 @@ class TestMultiEngineGeneratorUpgradeDrift(unittest.TestCase):
             raw_conn.close()
 
 
+class TestDriftSwapsAndPartitions(unittest.TestCase):
+    """SEM-F9 / CON-F13: drift detection across table swaps, trigger tampering,
+    and MySQL/MariaDB partitioned sources (explicit opt-in + partition maintenance)."""
+
+    def test_mysql_partitioned_source_refused_by_default_and_accepted_with_warning(self) -> None:
+        from matview import Dialect, EngineLimitationError, EngineLimitationWarning, generate_materialized_view
+        import warnings
+
+        ddl = (
+            "CREATE TABLE tp ("
+            "  id INT NOT NULL, g INT NOT NULL, v INT NOT NULL, PRIMARY KEY (id)"
+            ") PARTITION BY RANGE (id) ("
+            "  PARTITION p0 VALUES LESS THAN (100),"
+            "  PARTITION p1 VALUES LESS THAN (200)"
+            ");"
+        )
+        view_sql = "CREATE VIEW mv_tp AS SELECT g, SUM(v) AS s FROM tp GROUP BY g;"
+        with self.assertRaises(EngineLimitationError) as ctx_def:
+            generate_materialized_view(ddl, view_sql, dialect=Dialect.MYSQL)
+        msg = str(ctx_def.exception)
+        self.assertIn("MYSQL_PARTITIONED_SOURCE_NO_TRIGGER", msg)
+        self.assertIn("is partitioned", msg)
+        self.assertIn("bypass AFTER INSERT/UPDATE/DELETE triggers", msg)
+        self.assertIn("manager.repair_view()", msg)
+
+        # Accepted under ignore_limitations=True (same WARNING class as MYSQL_NO_TRUNCATE_TRIGGER)
+        # and when explicitly named in accept_limitations (with EngineLimitationWarning).
+        for kwargs in (
+            {"ignore_limitations": True},
+            {"accept_limitations": ["MYSQL_NO_TRUNCATE_TRIGGER", "MYSQL_PARTITIONED_SOURCE_NO_TRIGGER"]},
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                plan = generate_materialized_view(ddl, view_sql, dialect=Dialect.MYSQL, **kwargs)
+            self.assertEqual(plan.view_name, "mv_tp")
+            self.assertTrue(
+                any(
+                    issubclass(w.category, EngineLimitationWarning)
+                    and "MYSQL_PARTITIONED_SOURCE_NO_TRIGGER" in str(w.message)
+                    for w in caught
+                ),
+                f"Expected EngineLimitationWarning citing MYSQL_PARTITIONED_SOURCE_NO_TRIGGER, got {[str(w.message) for w in caught]}",
+            )
+
+    def test_sqlite_table_swap_and_trigger_tamper_drift_and_repair(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;")
+        conn.execute("CREATE TABLE t_new (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL) STRICT;")
+        conn.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20);")
+        conn.execute("INSERT INTO t_new VALUES (1, 1, 100), (2, 2, 200);")
+        conn.commit()
+
+        mgr = MaterializedViewManager(conn, dialect=Dialect.SQLITE)
+        mgr.register_view("CREATE VIEW mv_swap AS SELECT g, SUM(v) AS s FROM t GROUP BY g;")
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+
+        # 1. Table swap: triggers stay attached to t_old -> detected via M3's
+        #    _trigger_relation_mismatch (triggers_missing/triggers_orphaned) and
+        #    repair_view() rebuilds triggers onto the new table.
+        conn.execute("ALTER TABLE t RENAME TO t_old;")
+        conn.execute("ALTER TABLE t_new RENAME TO t;")
+        conn.commit()
+        self.assertIn(
+            mgr.check_schema_drift()["mv_swap"],
+            ("triggers_modified", "triggers_missing", "triggers_orphaned"),
+        )
+
+        # Even if _views_trigger_drift returned empty (as on MySQL RENAME swap where
+        # trigger bodies are unchanged), repair_view() must still consult M3's
+        # _trigger_relation_mismatch(plan) and rebuild rather than merely repopulate.
+        from unittest.mock import patch
+
+        with patch.object(mgr, "_views_trigger_drift", return_value={}):
+            repaired = mgr.repair_view("mv_swap")
+        self.assertEqual(repaired["mv_swap"], "rebuilt")
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+
+        # Writes to t_old must NOT affect mv_swap; writes to new t MUST.
+        conn.execute("INSERT INTO t_old VALUES (3, 1, 999);")
+        conn.execute("INSERT INTO t VALUES (3, 1, 50);")
+        conn.commit()
+        mv_rows = conn.execute("SELECT g, s FROM mv_swap ORDER BY g").fetchall()
+        live_rows = conn.execute("SELECT g, SUM(v) FROM t GROUP BY g ORDER BY g").fetchall()
+        self.assertEqual(mv_rows, live_rows)
+
+        # 2. Tamper with a maintenance trigger (recreate same name with no-op body).
+        cat = mgr.get_catalog()["mv_swap"]
+        trg = next(t for t in cat["trigger_names"] if "__t_ai" in t)
+        conn.execute(f'DROP TRIGGER "{trg}";')
+        conn.execute(f'CREATE TRIGGER "{trg}" AFTER INSERT ON t BEGIN SELECT 1; END;')
+        conn.commit()
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "triggers_modified")
+
+        mgr.repair_view("mv_swap")
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+
+        # 3. Narrow AFTER UPDATE OF g, v to AFTER UPDATE OF g -> triggers_modified.
+        au_trg = next(t for t in cat["trigger_names"] if "__t_au" in t)
+        au_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (au_trg,)
+        ).fetchone()[0]
+        self.assertIn("UPDATE OF", au_sql.upper())
+        narrowed = au_sql.replace("OF g, v", "OF g", 1)
+        self.assertNotEqual(narrowed, au_sql)
+        conn.execute(f'DROP TRIGGER "{au_trg}";')
+        conn.execute(narrowed)
+        conn.commit()
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "triggers_modified")
+
+        mgr.repair_view("mv_swap")
+        self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+        conn.execute("INSERT INTO t VALUES (4, 2, 25);")
+        conn.execute("UPDATE t SET v = v + 5 WHERE id = 4;")
+        conn.commit()
+        self.assertEqual(
+            conn.execute("SELECT g, s FROM mv_swap ORDER BY g").fetchall(),
+            conn.execute("SELECT g, SUM(v) FROM t GROUP BY g ORDER BY g").fetchall(),
+        )
+        conn.close()
+
+    def test_mysql_trigger_drift_offline_detects_tamper_and_partition_change(self) -> None:
+        from unittest.mock import patch
+        from matview.manager import MaterializedViewManager
+
+        mgr = object.__new__(MaterializedViewManager)
+        mgr.dialect = Dialect.MYSQL
+
+        ddl = "CREATE TRIGGER `__mv_trg_ai` AFTER INSERT ON `t` FOR EACH ROW BEGIN UPDATE `mv` SET s = s + NEW.v; END;"
+        catalog = {
+            "mv": {
+                "trigger_names": ["__mv_trg_ai"],
+                "trigger_ddls": [ddl],
+                "partitions": {
+                    "tables": {
+                        "t": {
+                            "partitions": [["p0", None, 1, "RANGE", "`id`", "100"]],
+                            "innodb": [["db/t#p#p0", 10, 20]],
+                        }
+                    }
+                },
+            }
+        }
+
+        class _DummyCur:
+            def execute(self, sql: str, params: Any = None) -> None:
+                self._sql = sql
+
+            def fetchone(self) -> Any:
+                return ("db",)
+
+            def fetchall(self) -> List[Any]:
+                return []
+
+        class _DummyCtx:
+            def __enter__(self) -> _DummyCur:
+                return _DummyCur()
+
+            def __exit__(self, *_a: object) -> bool:
+                return False
+
+        # Modified body on `t` -> triggers_modified.
+        with patch.object(mgr, "_cursor", return_value=_DummyCtx()), patch.object(
+            mgr,
+            "_catalog_select",
+            return_value=[("__mv_trg_ai", "AFTER", "INSERT", "BEGIN SET @x = 1; END")],
+        ):
+            self.assertEqual(mgr._mysql_trigger_drift(catalog), {"mv": "triggers_modified"})
+
+        # Changed InnoDB TABLE_ID (e.g. TRUNCATE/EXCHANGE PARTITION) -> partitions_changed.
+        with patch.object(mgr, "_cursor", return_value=_DummyCtx()), patch.object(
+            mgr,
+            "_catalog_select",
+            return_value=[("__mv_trg_ai", "AFTER", "INSERT", "BEGIN UPDATE `mv` SET s = s + NEW.v; END")],
+        ), patch.object(
+            mgr,
+            "_mysql_read_innodb_tables",
+            return_value=[("db/t#p#p0", 99, 20)],
+        ), patch.object(
+            mgr,
+            "_mysql_snapshot_partitions",
+            return_value={"tables": {"t": {"partitions": [["p0", None, 1, "RANGE", "`id`", "100"]], "innodb": [["db/t#p#p0", 99, 20]]}}},
+        ):
+            self.assertEqual(mgr._mysql_trigger_drift(catalog), {"mv": "partitions_changed"})
+
+    def test_native_mysql_table_swap_trigger_tamper_and_partition_drift(self) -> None:
+        dsn = os.environ.get("MYSQL_DSN")
+        if not dsn:
+            self.skipTest("MYSQL_DSN is not set; skipping native MySQL/MariaDB swap & partition drift test")
+
+        import uuid
+        import pymysql
+        from urllib.parse import urlparse
+        from matview import EngineLimitationError
+
+        parsed = urlparse(dsn)
+        conn = pymysql.connect(
+            host=parsed.hostname or "127.0.0.1",
+            port=parsed.port or 3306,
+            user=parsed.username or "root",
+            password=parsed.password or "",
+            database=parsed.path.lstrip("/"),
+            autocommit=True,
+        )
+        tok = uuid.uuid4().hex[:6]
+        t_cur = f"swp_{tok}"
+        t_old = f"swp_old_{tok}"
+        t_new = f"swp_new_{tok}"
+        v_swp = f"mv_swp_{tok}"
+        tp = f"tp_{tok}"
+        stg = f"stg_{tok}"
+        v_tp = f"mv_tp_{tok}"
+        try:
+            cur = conn.cursor()
+            cur.execute(f"CREATE TABLE {t_cur} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+            cur.execute(f"CREATE TABLE {t_new} (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+            cur.execute(f"INSERT INTO {t_cur} VALUES (1, 1, 10), (2, 1, 20)")
+            cur.execute(f"INSERT INTO {t_new} VALUES (1, 1, 100), (2, 2, 200)")
+            cur.execute(
+                f"CREATE TABLE {tp} (id INT NOT NULL, g INT NOT NULL, v INT NOT NULL, PRIMARY KEY (id)) "
+                f"PARTITION BY RANGE (id) ("
+                f"  PARTITION p0 VALUES LESS THAN (100),"
+                f"  PARTITION p1 VALUES LESS THAN (200),"
+                f"  PARTITION p2 VALUES LESS THAN (300)"
+                f")"
+            )
+            cur.execute(f"CREATE TABLE {stg} (id INT NOT NULL, g INT NOT NULL, v INT NOT NULL, PRIMARY KEY (id))")
+            cur.execute(f"INSERT INTO {tp} VALUES (1, 1, 10), (101, 2, 20), (201, 3, 30)")
+            cur.execute(f"INSERT INTO {stg} VALUES (2, 1, 99)")
+            conn.commit()
+
+            mgr = MaterializedViewManager(
+                conn,
+                dialect=Dialect.MYSQL,
+                object_prefix=f"__mv_s{tok}_",
+                accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER"],
+            )
+            mgr.register_view(f"CREATE VIEW {v_swp} AS SELECT g, SUM(v) AS s FROM {t_cur} GROUP BY g;")
+            self.assertEqual(mgr.check_schema_drift()[v_swp], "ok")
+
+            # 1. RENAME TABLE swap -> triggers stay on t_old -> detected via M3's
+            #    _trigger_relation_mismatch (triggers_missing/triggers_orphaned).
+            cur.execute(f"RENAME TABLE {t_cur} TO {t_old}, {t_new} TO {t_cur}")
+            conn.commit()
+            self.assertIn(mgr.check_schema_drift()[v_swp], ("triggers_missing", "triggers_orphaned"))
+            mgr.drop_view(v_swp)
+            mgr.register_view(f"CREATE VIEW {v_swp} AS SELECT g, SUM(v) AS s FROM {t_cur} GROUP BY g;")
+            self.assertEqual(mgr.check_schema_drift()[v_swp], "ok")
+
+            cur.execute(f"INSERT INTO {t_old} VALUES (3, 1, 999)")
+            cur.execute(f"INSERT INTO {t_cur} VALUES (3, 1, 50)")
+            conn.commit()
+            cur.execute(f"SELECT g, s FROM {v_swp} ORDER BY g")
+            mv_r = cur.fetchall()
+            cur.execute(f"SELECT g, SUM(v) FROM {t_cur} GROUP BY g ORDER BY g")
+            live_r = cur.fetchall()
+            self.assertEqual(mv_r, live_r)
+
+            # 2. Tamper trigger body on t_cur -> triggers_modified.
+            trg = mgr.get_catalog()[v_swp]["trigger_names"][0]
+            cur.execute(f"DROP TRIGGER `{trg}`")
+            cur.execute(f"CREATE TRIGGER `{trg}` AFTER INSERT ON `{t_cur}` FOR EACH ROW BEGIN SET @mv_noop = 1; END")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift()[v_swp], "triggers_modified")
+            mgr.drop_view(v_swp)
+            mgr.register_view(f"CREATE VIEW {v_swp} AS SELECT g, SUM(v) AS s FROM {t_cur} GROUP BY g;")
+            self.assertEqual(mgr.check_schema_drift()[v_swp], "ok")
+
+            # 3. Partitioned source refused without explicit MYSQL_PARTITIONED_SOURCE_NO_TRIGGER.
+            with self.assertRaises(EngineLimitationError) as ctx_p:
+                mgr.register_view(f"CREATE VIEW {v_tp} AS SELECT g, SUM(v) AS s FROM {tp} GROUP BY g;")
+            self.assertIn("MYSQL_PARTITIONED_SOURCE_NO_TRIGGER", str(ctx_p.exception))
+
+            mgr.register_view(
+                f"CREATE VIEW {v_tp} AS SELECT g, SUM(v) AS s FROM {tp} GROUP BY g;",
+                accept_limitations=["MYSQL_NO_TRUNCATE_TRIGGER", "MYSQL_PARTITIONED_SOURCE_NO_TRIGGER"],
+            )
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "ok")
+
+            # 3a. TRUNCATE PARTITION -> partitions_changed -> repair restores exactness.
+            cur.execute(f"ALTER TABLE {tp} TRUNCATE PARTITION p0")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "partitions_changed")
+            mgr.repair_view(v_tp)
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "ok")
+            cur.execute(f"SELECT g, s FROM {v_tp} ORDER BY g")
+            mv_p = cur.fetchall()
+            cur.execute(f"SELECT g, SUM(v) FROM {tp} GROUP BY g ORDER BY g")
+            self.assertEqual(mv_p, cur.fetchall())
+            conn.commit()
+
+            # 3b. EXCHANGE PARTITION -> partitions_changed -> repair restores exactness.
+            cur.execute(f"ALTER TABLE {tp} EXCHANGE PARTITION p0 WITH TABLE {stg}")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "partitions_changed")
+            mgr.repair_view(v_tp)
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "ok")
+            cur.execute(f"SELECT g, s FROM {v_tp} ORDER BY g")
+            mv_p2 = cur.fetchall()
+            cur.execute(f"SELECT g, SUM(v) FROM {tp} GROUP BY g ORDER BY g")
+            self.assertEqual(mv_p2, cur.fetchall())
+            conn.commit()
+
+            # 3c. DROP PARTITION -> partitions_changed -> repair restores exactness.
+            cur.execute(f"ALTER TABLE {tp} DROP PARTITION p1")
+            conn.commit()
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "partitions_changed")
+            mgr.repair_view(v_tp)
+            self.assertEqual(mgr.check_schema_drift()[v_tp], "ok")
+            cur.execute(f"SELECT g, s FROM {v_tp} ORDER BY g")
+            mv_p3 = cur.fetchall()
+            cur.execute(f"SELECT g, SUM(v) FROM {tp} GROUP BY g ORDER BY g")
+            self.assertEqual(mv_p3, cur.fetchall())
+            conn.commit()
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur = conn.cursor()
+            for obj in (v_swp, v_tp):
+                try:
+                    mgr_c = MaterializedViewManager(
+                        conn, dialect=Dialect.MYSQL, object_prefix=f"__mv_s{tok}_", ignore_limitations=True
+                    )
+                    if obj in mgr_c.get_catalog():
+                        mgr_c.drop_view(obj)
+                except Exception:
+                    pass
+            for tbl in (t_cur, t_old, t_new, tp, stg):
+                try:
+                    cur.execute(f"DROP TABLE IF EXISTS `{tbl}`")
+                except Exception:
+                    pass
+            conn.commit()
+            conn.close()
+
+    def test_native_postgres_table_swap_drift_and_repair(self) -> None:
+        dsn = os.environ.get("POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("POSTGRES_DSN is not set; skipping native PostgreSQL table swap drift test")
+
+        import uuid
+        import psycopg2
+
+        conn = psycopg2.connect(dsn)
+        tok = uuid.uuid4().hex[:6]
+        schema = f"swp_pg_{tok}"
+        try:
+            cur = conn.cursor()
+            cur.execute(f"CREATE SCHEMA {schema}; SET search_path TO {schema};")
+            cur.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);")
+            cur.execute("CREATE TABLE t_new (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);")
+            cur.execute("INSERT INTO t VALUES (1, 1, 10), (2, 1, 20);")
+            cur.execute("INSERT INTO t_new VALUES (1, 1, 100), (2, 2, 200);")
+            conn.commit()
+
+            mgr = MaterializedViewManager(conn, dialect=Dialect.POSTGRES)
+            mgr.register_view("CREATE VIEW mv_swap AS SELECT g, SUM(v) AS s FROM t GROUP BY g;")
+            self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+
+            cur.execute("ALTER TABLE t RENAME TO t_old;")
+            cur.execute("ALTER TABLE t_new RENAME TO t;")
+            conn.commit()
+            status = mgr.check_schema_drift()["mv_swap"]
+            self.assertNotEqual(status, "ok")
+
+            self.assertEqual(mgr.repair_view("mv_swap")["mv_swap"], "rebuilt")
+            self.assertEqual(mgr.check_schema_drift()["mv_swap"], "ok")
+
+            cur.execute("INSERT INTO t_old VALUES (3, 1, 999);")
+            cur.execute("INSERT INTO t VALUES (3, 1, 50);")
+            conn.commit()
+            cur.execute("SELECT g, s FROM mv_swap ORDER BY g;")
+            mv_r = cur.fetchall()
+            cur.execute("SELECT g, SUM(v) FROM t GROUP BY g ORDER BY g;")
+            self.assertEqual(mv_r, cur.fetchall())
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur = conn.cursor()
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
+            conn.commit()
+            conn.close()
+
+    def test_sqlite_join_trigger_moved_to_other_source_table_is_detected(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, w INTEGER NOT NULL)")
+            conn.execute("INSERT INTO a VALUES (1, 10, 5)")
+            conn.execute("INSERT INTO b VALUES (1, 10, 7)")
+            conn.commit()
+            mgr = MaterializedViewManager(conn)
+            plan = mgr.register_view(
+                "CREATE VIEW mv_j AS SELECT a.k, COUNT(*) AS c FROM a JOIN b ON a.k = b.k GROUP BY a.k"
+            )
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "ok")
+
+            # Find a's AFTER INSERT trigger and recreate it on b instead.
+            row = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND lower(tbl_name)='a' "
+                "AND upper(sql) LIKE '%AFTER INSERT%'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            trg_name, trg_sql = row
+            conn.execute(f'DROP TRIGGER "{trg_name}"')
+            conn.execute(
+                f'CREATE TRIGGER "{trg_name}" AFTER INSERT ON b BEGIN SELECT 1; END'
+            )
+            conn.commit()
+
+            # Both a and b still carry other recorded triggers, so relation-set
+            # checks alone cannot detect this; per-trigger table assignment must.
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "triggers_modified")
+            self.assertEqual(mgr.repair_view("mv_j")["mv_j"], "rebuilt")
+            self.assertEqual(mgr.check_schema_drift()["mv_j"], "ok")
+
+            conn.execute("INSERT INTO a VALUES (2, 10, 20)")
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT k, c FROM mv_j").fetchall(), [(10, 2)])
+            _ = plan
+        finally:
+            conn.close()
+
+    def test_mysql_innodb_ident_encoding_and_case_sensitive_trigger_tokens(self) -> None:
+        self.assertEqual(MaterializedViewManager._mysql_encode_innodb_ident("sales-data"), "sales@002ddata")
+        self.assertEqual(MaterializedViewManager._mysql_encode_innodb_ident("plain_123"), "plain_123")
+        t1 = MaterializedViewManager._normalize_trigger_body_tokens(
+            "BEGIN UPDATE `__matview_mv` SET x = 1; END", Dialect.MYSQL
+        )
+        t2 = MaterializedViewManager._normalize_trigger_body_tokens(
+            "BEGIN UPDATE `__MATVIEW_MV` SET x = 1; END", Dialect.MYSQL
+        )
+        self.assertNotEqual(t1, t2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

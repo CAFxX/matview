@@ -481,16 +481,27 @@ run it with writes to the source tables stopped. Remaining known exclusions:
 - `check_schema_drift()` (`--check-drift`) compares each registered view with
   the live schema: `ok`, `drifted`, `invalid`, `backfill_incomplete`, or
   `triggers_missing`, `triggers_disabled` (PostgreSQL `ALTER TABLE ... DISABLE
-  TRIGGER`), `triggers_modified` (PostgreSQL maintenance/helper function body,
-  `search_path`, or trigger definition altered out of band),
+  TRIGGER`), `triggers_modified` (maintenance/helper function body,
+  `search_path`, or trigger definition altered out of band on PostgreSQL,
+  SQLite, or MySQL/MariaDB),
   `triggers_out_of_order` (SQLite: a user trigger created after registration
   that writes a source table or uses `RAISE(FAIL)`/`RAISE(IGNORE)` fires before
   the maintenance trigger, because SQLite fires the newest trigger first),
   `triggers_orphaned` when maintenance triggers are gone, disabled, modified,
-  preceded or on a detached partition, or `partitions_changed` when a
-  PostgreSQL source table's partition tree changed out of band (e.g. `DROP` of
-  a partition, `DETACH` followed by `DROP`, or partition rename/bound change;
-  `repair_view()` rebuilds them). SQLite reports `unique_index_added` when a
+  preceded or attached to a renamed/detached table or partition, or
+  `partitions_changed` ("may be stale") when a PostgreSQL or MySQL/MariaDB
+  source table's partition tree or partition identities changed out of band
+  (e.g. `DROP` or `DETACH` followed by `DROP` of a partition, partition
+  rename/bound change on PostgreSQL, or `DROP`/`TRUNCATE`/`EXCHANGE` of a
+  partition and data-preserving rebuilds such as
+  `ADD`/`REORGANIZE`/`REBUILD`/`OPTIMIZE PARTITION`, `OPTIMIZE TABLE`,
+  `ALTER ... ENGINE=InnoDB`, or `REMOVE PARTITIONING` on MySQL/MariaDB (note:
+  `REMOVE PARTITIONING` on a keyless MariaDB source changes the view signature
+  and reports `drifted`, requiring `drop_view()` then `register_view()`); on
+  MySQL/MariaDB, `TRUNCATE`/`EXCHANGE PARTITION` identity tracking requires
+  global `PROCESS` privilege to read `information_schema.INNODB_TABLES`—if
+  `PROCESS` is granted after registration, run an authorized `repair_view()`
+  to capture the identity baseline; `repair_view()` rebuilds/repopulates them). SQLite reports `unique_index_added` when a
   unique index was added to a source table after registration: the view is
   drifted and its UPDATE writer guard does not cover the new unique columns
   until `repair_view()` (or `apply_schema_ddl()`, which creates the index and
