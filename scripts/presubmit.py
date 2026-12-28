@@ -62,7 +62,7 @@ REQUIRED_CHECK_NAME = "CI success"
 # Fast-tier policy (not CI-derived): test files that always run in the fast
 # tier regardless of which paths changed.  Each must still be a step of the
 # CI sqlite job, otherwise planning fails.
-FAST_CORE_TESTS = ("test_sqlite_runtime_boundaries.py",)
+FAST_CORE_TESTS = ("tests/test_sqlite_runtime_boundaries.py",)
 FAST_PREFLIGHT_INDEX = 900  # synthetic fast-tier step; never part of a CI-equivalence claim
 # The fast tier also runs the pool of this job (the matching matrix cell), after
 # the sqlite job's own steps: CI splits it off only for runner time.
@@ -1321,7 +1321,7 @@ def affected_tests(test_files: Sequence[str], changed: Sequence[str], classifier
     relevant = [p for p in changed if not classifier.is_docs_path(p)]
     if not relevant:
         return set(), "no non-documentation changes"
-    others = [p for p in relevant if not (p.endswith(".py") and "/" not in p)]
+    others = [p for p in relevant if not (p.endswith(".py") and ("/" not in p or p in tests))]
     if others:
         return tests, f"non-top-level-python change(s) {others[:3]} -> all tests"
     affected_modules = {Path(p).stem for p in relevant if p not in tests}

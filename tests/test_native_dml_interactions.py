@@ -2412,7 +2412,7 @@ def render_matrix() -> str:
 
 
 def _readme_block() -> str:
-    text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md"), encoding="utf-8").read()
+    text = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "GUIDE.md"), encoding="utf-8").read()
     assert README_BEGIN in text and README_END in text, "GUIDE.md lacks the generated DML matrix markers"
     return text.split(README_BEGIN, 1)[1].split(README_END, 1)[0].strip("\n")
 
@@ -2424,7 +2424,7 @@ def test_readme_matrix_is_current() -> None:
 
 
 def test_cells_are_well_formed() -> None:
-    todo = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "TODO.md"), encoding="utf-8").read()
+    todo = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "TODO.md"), encoding="utf-8").read()
     ids = [c.id for c in CELLS]
     assert len(ids) == len(set(ids)), "duplicate cell ids"
     for c in CELLS:

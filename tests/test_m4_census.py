@@ -38,7 +38,7 @@ from matview import Dialect, MaterializedViewManager
 from matview.engines import MaintenanceStrategy
 from test_native_bulk_statements import Env, ViewDef, _params, make_env  # noqa: F401  (make_env is a fixture)
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_DIR = ROOT / "fixtures" / "m4_census"
 STRATEGIES = census.strategy_order()
 RANK = {name: i for i, name in enumerate(STRATEGIES)}
@@ -448,7 +448,7 @@ def test_golden_is_canonical_complete_and_consistent_with_the_ci_task_layout(gol
             module, _, args = origin.partition(" ")
             assert module in census.CORPUS_MODULES, (key, origin)
             # a shard of test_matview_sync is a task of some CI pool: else the golden is never compared on it
-            assert not args or f'python3 {module}.py {args}"' in ci_text, (key, origin)
+            assert not args or f'python3 tests/{module}.py {args}"' in ci_text, (key, origin)
     # a native target is recorded for the product the golden is named for
     assert any(not e["target"].endswith("-offline") and e["target"].startswith(golden.stem) for e in entries.values())
 
@@ -518,10 +518,11 @@ def test_a_mutant_run_never_records_into_the_census(tmp_path: Path, monkeypatch:
         tmp_path,
         ["-c", "import os, sys; print(os.environ.get('MATVIEW_CENSUS_DIR'), os.environ.get('PYTHONPATH'), any('census_site' in str(getattr(m, '__file__', '')) for m in sys.modules.values()))"],
     )
-    assert out.stdout.strip() == f"None {other} False", out.stdout
+    expected_pp = os.pathsep.join([str(tmp_path), str(tmp_path / "tests"), other])
+    assert out.stdout.strip() == f"None {expected_pp} False", out.stdout
     monkeypatch.setenv("PYTHONPATH", site)
     out = mutation_testing._run(tmp_path, ["-c", "import os; print(os.environ.get('PYTHONPATH'))"])
-    assert out.stdout.strip() == "None"
+    assert out.stdout.strip() == os.pathsep.join([str(tmp_path), str(tmp_path / "tests")])
 
 
 # ---------------------------------------------------------------------------

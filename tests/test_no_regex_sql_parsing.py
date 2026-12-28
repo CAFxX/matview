@@ -50,7 +50,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "matview"
 
 STANDING_ORDER = (

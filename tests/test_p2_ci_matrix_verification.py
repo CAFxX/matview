@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CI_DEFERRED_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci-deferred.yml"
 
@@ -934,7 +934,7 @@ class TestFuzzFailureReport(unittest.TestCase):
         self.assertIn("MV mismatch \\| on v1 line2", md)
         self.assertIn("POSTGRES_DSN=pg://x MATVIEW_FUZZ_SCALE=2 MATVIEW_FUZZ_SCENARIOS=3 "
                       "MATVIEW_FUZZ_VIEWS_PER_SCHEMA=70 MATVIEW_FUZZ_MUTATIONS=60 MATVIEW_FUZZ_SEEDS=222 "
-                      "python3 test_matview_sync.py --fuzz", md)
+                      "python3 tests/test_matview_sync.py --fuzz", md)
         self.assertEqual(md.count("MATVIEW_FUZZ_SEEDS=222 "), 1)
         self.assertIn("https://run", md)
 
@@ -1065,7 +1065,7 @@ def unexecuted_test_files(workflows: Dict[str, Dict[str, Any]], root: Path = REP
         for step in job.get("steps") or [] if isinstance(step, dict)
     )
     missing = []
-    for path in sorted([*root.glob("test_*.py"), *root.glob("scripts/test_*.py")]):
+    for path in sorted([*root.glob("test_*.py"), *root.glob("tests/test_*.py"), *root.glob("scripts/test_*.py")]):
         rel = path.relative_to(root).as_posix()
         module = rel[:-3].replace("/", ".")
         if not re.search(rf"(?<![\w/.-]){re.escape(rel)}\b|-m unittest\b[^\n]*\b{re.escape(module)}\b", commands):
@@ -1078,9 +1078,9 @@ def unexecuted_test_files(workflows: Dict[str, Dict[str, Any]], root: Path = REP
 # a live database connection).
 LIVE_JOB_NON_LIVE_MODULES: Dict[str, str] = {
     "scripts/test_presubmit.py": "verifies presubmit/workflow commands without opening live DB connections",
-    "test_oracle_adversarial_boundaries.py": "patches SQLITE_COMPAT_ENGINE in-process with unittest.mock",
-    "test_p2_ci_matrix_verification.py": "validates workflow definitions and env-var names statically",
-    "test_readme_examples.py": "validates README links, snippets, and workflow consistency",
+    "tests/test_oracle_adversarial_boundaries.py": "patches SQLITE_COMPAT_ENGINE in-process with unittest.mock",
+    "tests/test_p2_ci_matrix_verification.py": "validates workflow definitions and env-var names statically",
+    "tests/test_readme_examples.py": "validates README links, snippets, and workflow consistency",
 }
 
 
@@ -1248,7 +1248,7 @@ def live_job_module_errors(
 
     mysql_modules: set[str] = set()
     mariadb_modules: set[str] = set()
-    for path in sorted([*root.glob("test_*.py"), *root.glob("scripts/test_*.py")]):
+    for path in sorted([*root.glob("test_*.py"), *root.glob("tests/test_*.py"), *root.glob("scripts/test_*.py")]):
         rel = path.relative_to(root).as_posix()
         if _module_in_commands(rel, my_cmds):
             mysql_modules.add(rel)
@@ -1284,41 +1284,41 @@ def live_job_module_errors(
 # PostgreSQL-only ones; the other gate jobs are listed explicitly. Removing a
 # line here removes coverage: justify it in the pull request.
 SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({
-    "test_pg_logical_subscription.py", "test_pg_row_level_security.py", "test_pg_search_path_hijack.py",
-    "test_pg_statement_maintenance.py",
-    "test_registration_concurrent_writers.py",  # native engines only
+    "tests/test_pg_logical_subscription.py", "tests/test_pg_row_level_security.py", "tests/test_pg_search_path_hijack.py",
+    "tests/test_pg_statement_maintenance.py",
+    "tests/test_registration_concurrent_writers.py",  # native engines only
 })
 _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
-    test_avg_concurrent_maintenance test_bound_sql test_bulk_changes_safety test_comparison_class test_concurrent_backfill test_drop_view
-    test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_mariadb_correlated_subquery_cache test_mariadb_fresh_refresh
-    test_mariadb_lob_trigger_rows
-    test_mysql_reader_view_guard test_mysql_storage_and_session_dependence test_matview_sync test_minmax_group_arg_index test_native_bulk_statements test_native_dml_interactions test_native_function_classification
-    test_mysql_stored_function_dependencies
-    test_binding test_engine_dependencies test_m4_census test_native_result_types test_native_statistical_aggregates test_p1_engine_codegen test_p1_manager_safety
-    test_p1_sqlalchemy_integration test_p2_index_intelligence test_p2_window_partition_scoping
-    test_pgmy_exact_float_aggregates test_query_ast_materialization test_registration_concurrent_writers test_registration_lifecycle
-    test_registration_replacement test_unrecognized_aggregates verify_engine_matrix
+    tests/test_avg_concurrent_maintenance tests/test_bound_sql tests/test_bulk_changes_safety tests/test_comparison_class tests/test_concurrent_backfill tests/test_drop_view
+    tests/test_float_refresh_fail_closed tests/test_generated_code_environment tests/test_group_key_collation tests/test_mariadb_correlated_subquery_cache tests/test_mariadb_fresh_refresh
+    tests/test_mariadb_lob_trigger_rows
+    tests/test_mysql_reader_view_guard tests/test_mysql_storage_and_session_dependence tests/test_matview_sync tests/test_minmax_group_arg_index tests/test_native_bulk_statements tests/test_native_dml_interactions tests/test_native_function_classification
+    tests/test_mysql_stored_function_dependencies
+    tests/test_binding tests/test_engine_dependencies tests/test_m4_census tests/test_native_result_types tests/test_native_statistical_aggregates tests/test_p1_engine_codegen tests/test_p1_manager_safety
+    tests/test_p1_sqlalchemy_integration tests/test_p2_index_intelligence tests/test_p2_window_partition_scoping
+    tests/test_pgmy_exact_float_aggregates tests/test_query_ast_materialization tests/test_registration_concurrent_writers tests/test_registration_lifecycle
+    tests/test_registration_replacement tests/test_unrecognized_aggregates verify_engine_matrix
 """.split())
 GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
     "sqlite-mutation": frozenset({"mutation_testing"}),
     "sqlite-compat": frozenset(
-        "test_matview_sync test_p1_manager_safety test_registration_lifecycle "
-        "test_sqlite_distinct_filtered_aggregates".split()),
+        "tests/test_matview_sync tests/test_p1_manager_safety tests/test_registration_lifecycle "
+        "tests/test_sqlite_distinct_filtered_aggregates".split()),
     "postgres": frozenset("""
-        test_avg_concurrent_maintenance test_bound_sql test_bulk_changes_safety test_concurrent_backfill test_drop_view
-        test_float_refresh_fail_closed test_generated_code_environment test_matview_sync test_minmax_group_arg_index
-        test_binding test_engine_dependencies test_m4_census test_native_bulk_statements test_native_dml_interactions test_native_function_classification test_native_result_types
-        test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
-        test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration
-        test_p2_index_intelligence test_p2_window_partition_scoping test_pg_logical_subscription
-        test_pg_row_level_security test_pg_search_path_hijack test_pg_select_list_srf test_pg_statement_maintenance test_pgmy_exact_float_aggregates test_query_ast_materialization
-        test_registration_concurrent_writers test_registration_lifecycle test_registration_replacement test_unrecognized_aggregates
+        tests/test_avg_concurrent_maintenance tests/test_bound_sql tests/test_bulk_changes_safety tests/test_concurrent_backfill tests/test_drop_view
+        tests/test_float_refresh_fail_closed tests/test_generated_code_environment tests/test_matview_sync tests/test_minmax_group_arg_index
+        tests/test_binding tests/test_engine_dependencies tests/test_m4_census tests/test_native_bulk_statements tests/test_native_dml_interactions tests/test_native_function_classification tests/test_native_result_types
+        tests/test_native_statistical_aggregates tests/test_p0_pk_swap_and_collation tests/test_p1_engine_codegen
+        tests/test_p1_manager_safety tests/test_p1_pg_transition_vectorization tests/test_p1_sqlalchemy_integration
+        tests/test_p2_index_intelligence tests/test_p2_window_partition_scoping tests/test_pg_logical_subscription
+        tests/test_pg_row_level_security tests/test_pg_search_path_hijack tests/test_pg_select_list_srf tests/test_pg_statement_maintenance tests/test_pgmy_exact_float_aggregates tests/test_query_ast_materialization
+        tests/test_registration_concurrent_writers tests/test_registration_lifecycle tests/test_registration_replacement tests/test_unrecognized_aggregates
         verify_engine_matrix
     """.split()),
-    "mysql": _MYSQL_FAMILY_JOB_PROGRAMS | {"test_p1_manager_safety"},
+    "mysql": _MYSQL_FAMILY_JOB_PROGRAMS | {"tests/test_p1_manager_safety"},
     "mysql-compat": _MYSQL_FAMILY_JOB_PROGRAMS,
 }
-_PROGRAM_RE = re.compile(r"(?<![\w/.-])((?:scripts/)?(?:test_\w+|mutation_testing|verify_engine_matrix))\.py\b")
+_PROGRAM_RE = re.compile(r"(?<![\w/.-])((?:(?:scripts|tests)/)?(?:test_\w+|mutation_testing|verify_engine_matrix))\.py\b")
 _UNITTEST_RE = re.compile(r"-m unittest(?:\s+-v)?\s+(test_\w+)")
 
 
@@ -1330,7 +1330,7 @@ def job_programs(workflow: Dict[str, Any], job_id: str) -> frozenset:
 
 def gate_job_inventory_errors(workflows: Dict[str, Dict[str, Any]], root: Path = REPO_ROOT) -> List[str]:
     ci = workflows.get("ci.yml") or {}
-    every = {p.relative_to(root).as_posix() for p in [*root.glob("test_*.py"), *root.glob("scripts/test_*.py")]}
+    every = {p.relative_to(root).as_posix() for p in [*root.glob("test_*.py"), *root.glob("tests/test_*.py"), *root.glob("scripts/test_*.py")]}
     expected = dict(GATE_JOB_PROGRAMS)
     expected["sqlite"] = frozenset(f[:-3] for f in every - SQLITE_JOB_EXCLUDED_TEST_FILES)
     errors: List[str] = []
@@ -1799,6 +1799,13 @@ class TestWorkflowHygiene(unittest.TestCase):
             errors = mysql_server_errors(wf)
             self.assertTrue(any(expected in e for e in errors), (lost, errors))
 
+    def test_no_root_test_files(self) -> None:
+        self.assertEqual(
+            sorted(p.name for p in REPO_ROOT.glob("test_*.py")),
+            [],
+            "Test modules belong under tests/, not at the repository root",
+        )
+
     def test_every_test_file_is_executed_by_a_workflow(self) -> None:
         self.assertEqual(unexecuted_test_files(self.workflows), [])
 
@@ -1824,8 +1831,8 @@ class TestWorkflowHygiene(unittest.TestCase):
         for st in wfs["ci.yml"]["jobs"]["postgres"]["steps"]:
             if "run" in st:
                 st["run"] = str(st["run"]).replace(
-                    '--task "python3 test_p0_pk_swap_and_collation.py"',
-                    '# --task "python3 test_p0_pk_swap_and_collation.py"',
+                    '--task "python3 tests/test_p0_pk_swap_and_collation.py"',
+                    '# --task "python3 tests/test_p0_pk_swap_and_collation.py"',
                 )
         for st in wfs["ci.yml"]["jobs"]["mysql-compat"]["steps"]:
             if "run" in st:
@@ -1904,7 +1911,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         steps = self.workflows["ci.yml"]["jobs"]["sqlite"]["steps"]
         runs = [str(st.get("run", "")) for st in steps]
         pool = next(i for i, r in enumerate(runs) if "scripts/ci_parallel.py" in r)
-        for meta in ("pyright", "python3 test_no_regex_sql_parsing.py", "python3 test_p2_ci_matrix_verification.py",
+        for meta in ("pyright", "python3 tests/test_no_regex_sql_parsing.py", "python3 tests/test_p2_ci_matrix_verification.py",
                      "python3 scripts/test_presubmit.py", "python3 scripts/test_ci_retry.py"):
             first = next((i for i, r in enumerate(runs) if r.strip() == meta), None)
             self.assertIsNotNone(first, f"sqlite job has no step running {meta!r}")
@@ -1981,7 +1988,7 @@ class TestWorkflowHygiene(unittest.TestCase):
         self.assertEqual(part_split_errors(self.workflows["ci.yml"]), [])
         wf = copy.deepcopy(self.workflows["ci.yml"])
         suites, modules = [s for s in wf["jobs"]["mysql-compat"]["steps"] if "ci_parallel.py" in str(s.get("run"))]
-        modules["run"] += ' \\\n --task "python3 test_matview_sync.py --suites 1"'
+        modules["run"] += ' \\\n --task "python3 tests/test_matview_sync.py --suites 1"'
         del suites["if"]
         errors = part_split_errors(wf)
         self.assertTrue(any("listed twice" in e and "--suites 1" in e for e in errors), errors)
@@ -2006,7 +2013,7 @@ class TestWorkflowHygiene(unittest.TestCase):
             run = "python3 scripts/ci_parallel.py --jobs 2 " + " ".join(f'--task "{c}"' for c in commands)
             return {"ci.yml": {"jobs": {"j": {"steps": [{"run": run}]}}}}
 
-        module = "test_pg_statement_maintenance.py"
+        module = "tests/test_pg_statement_maintenance.py"
         name = "group_lock_table_stays_bounded"
         ok = wf(f"pytest {module} -k '{name}'", f"pytest {module} -k 'not ({name})'")
         self.assertEqual(pytest_selection_errors(ok), [])

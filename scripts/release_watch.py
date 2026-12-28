@@ -347,6 +347,7 @@ def highest_tested(tags: Iterable[str], length: int) -> Optional[Series]:
 
 def tested_docker_series() -> Dict[str, Series]:
     """Highest upstream series of each Docker family in the workflows' matrices (generated-table machinery)."""
+    sys.path.insert(0, str(ROOT / "tests"))
     sys.path.insert(0, str(ROOT))
     import test_readme_examples as tables
 

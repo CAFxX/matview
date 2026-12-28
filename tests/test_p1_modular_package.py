@@ -190,7 +190,7 @@ for module_name in module_names:
 for name in matview.__all__:
     assert getattr(facade, name) is getattr(matview, name), name
 """
-        repo_root = Path(__file__).resolve().parent
+        repo_root = Path(__file__).resolve().parent.parent
         for order in ("facade-first", "package-first"):
             with self.subTest(import_order=order):
                 result = subprocess.run(

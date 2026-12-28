@@ -652,7 +652,7 @@ def verify_ci_and_docs_consistency(repo_root: Optional[Path | str] = None) -> Li
        documented.
     """
     if repo_root is None:
-        repo_root = Path(__file__).resolve().parent
+        repo_root = Path(__file__).resolve().parent.parent
     else:
         repo_root = Path(repo_root).resolve()
 
@@ -944,7 +944,7 @@ class TestStrengthReportMetrics(unittest.TestCase):
 def _copy_docs(dest: Path, edit: Callable[[str], str] = lambda text: text) -> None:
     """Copy README.md, GUIDE.md and CONTRIBUTING.md into ``dest`` through ``edit``."""
     for name in ("README.md", "GUIDE.md", "CONTRIBUTING.md"):
-        src = Path(__file__).resolve().parent / name
+        src = Path(__file__).resolve().parent.parent / name
         (dest / name).write_text(edit(src.read_text(encoding="utf-8")), encoding="utf-8")
 
 
@@ -962,8 +962,8 @@ class TestCIAndDocsConsistency(unittest.TestCase):
             # Create minimal matching repo
             wf_dir = tmppath / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
-            ci_src = Path(__file__).resolve().parent / ".github" / "workflows" / "ci.yml"
-            ci_def_src = Path(__file__).resolve().parent / ".github" / "workflows" / "ci-deferred.yml"
+            ci_src = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+            ci_def_src = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci-deferred.yml"
             (wf_dir / "ci.yml").write_text(ci_src.read_text(encoding="utf-8"))
             (wf_dir / "ci-deferred.yml").write_text(ci_def_src.read_text(encoding="utf-8"))
 
@@ -980,8 +980,8 @@ class TestCIAndDocsConsistency(unittest.TestCase):
             tmppath = Path(tmpdir)
             wf_dir = tmppath / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
-            ci_src = Path(__file__).resolve().parent / ".github" / "workflows" / "ci.yml"
-            ci_def_src = Path(__file__).resolve().parent / ".github" / "workflows" / "ci-deferred.yml"
+            ci_src = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+            ci_def_src = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci-deferred.yml"
             (wf_dir / "ci.yml").write_text(ci_src.read_text(encoding="utf-8"))
             (wf_dir / "ci-deferred.yml").write_text(ci_def_src.read_text(encoding="utf-8"))
 
@@ -999,13 +999,13 @@ class TestCIAndDocsConsistency(unittest.TestCase):
 
     def test_stdlib_yaml_parser_parses_ci_workflows(self) -> None:
         """Directly verify stdlib YAML parser against repo workflows without pyyaml."""
-        ci_path = Path(__file__).resolve().parent / ".github" / "workflows" / "ci.yml"
+        ci_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
         ci_parsed = _stdlib_yaml_parse(ci_path.read_text(encoding="utf-8"))
         self.assertIn("jobs", ci_parsed)
         self.assertIn("ci-success", ci_parsed["jobs"])
         self.assertEqual(ci_parsed["jobs"]["sqlite"]["strategy"]["matrix"]["python-version"], ["3.11", "3.15"])
 
-        ci_def_path = Path(__file__).resolve().parent / ".github" / "workflows" / "ci-deferred.yml"
+        ci_def_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci-deferred.yml"
         ci_def_parsed = _stdlib_yaml_parse(ci_def_path.read_text(encoding="utf-8"))
         self.assertIn("jobs", ci_def_parsed)
         self.assertEqual(ci_def_parsed["jobs"]["python-deferred"]["strategy"]["matrix"]["python-version"], ["3.13", "3.14"])

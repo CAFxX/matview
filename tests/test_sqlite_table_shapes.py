@@ -135,7 +135,7 @@ class SqliteTableShapeTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        repo = Path(__file__).resolve().parent
+        repo = Path(__file__).resolve().parent.parent
         for decl in ("UUID4", "my_type"):
             with self.subTest(decl=decl), tempfile.TemporaryDirectory() as d:
                 db = Path(d) / "t.db"
