@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -31,7 +30,8 @@ from .manager import (
     generate_materialized_view,
     generate_materialized_views,
 )
-from .sql_frontend import parse_table_schema
+from sqlglot import TokenType as SQLGlotTokenType
+from .sql_frontend import _tokenize_sql, parse_table_schema
 from .sql_layout import SqlLayoutError, layout_sql
 
 # Exit codes besides 0 (success), 1 (drift/changes found) and 2 (usage,
@@ -329,12 +329,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args.drop = command == "drop"
 
     def _read_sql_arg(val: str) -> str:
-        if "\n" not in val and not re.match(r"^\s*CREATE\b", val, flags=re.IGNORECASE):
+        if "\n" not in val:
             try:
-                with open(val, "r", encoding="utf-8") as fh:
-                    return fh.read()
-            except OSError:
-                pass
+                toks = _tokenize_sql(val)
+            except Exception:
+                toks = []
+            if not toks or toks[0].token_type != SQLGlotTokenType.CREATE:
+                try:
+                    with open(val, "r", encoding="utf-8") as fh:
+                        return fh.read()
+                except OSError:
+                    pass
         return val
 
     try:

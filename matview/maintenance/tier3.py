@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, List, Optional, Set, Tuple
 
 from sqlglot import exp as sqlglot_exp
+from sqlglot import TokenType as SQLGlotTokenType
 
 from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
@@ -27,6 +27,7 @@ from ..sql_frontend import (
     _extract_set_op_branches_from_ast,
     _set_operation_arm_tree,
     _parse_single_create_view_stmt,
+    _tokenize_sql,
     _unwrap_outer_parens,
     parse_sql_ast,
 )
@@ -76,14 +77,29 @@ class Tier3Mixin(MixinHost):
             expanded_bs: List[ViewSpec] = []
             for bi, b_sql in enumerate(b_sqls):
                 b_raw = b_sql.strip()
+                sg_d = _sqlglot_dialect(self.dialect)
                 if bi > 0:
                     # The token splitter leaves a set-operator quantifier (``EXCEPT ALL``,
                     # ``INTERSECT DISTINCT``, ``UNION DISTINCT``) at the head of the next arm.
                     # Only the arm's column types matter here (ops are not consulted), so drop it.
-                    b_raw = re.sub(r"^(?:ALL|DISTINCT)\s+(?=\(|SELECT\b|WITH\b|VALUES\b|TABLE\b)", "", b_raw, flags=re.IGNORECASE)
+                    b_toks = _tokenize_sql(b_raw, read=sg_d)
+                    if (
+                        len(b_toks) >= 2
+                        and b_toks[0].token_type in (SQLGlotTokenType.ALL, SQLGlotTokenType.DISTINCT)
+                        and b_toks[1].token_type in (
+                            SQLGlotTokenType.L_PAREN,
+                            SQLGlotTokenType.SELECT,
+                            SQLGlotTokenType.WITH,
+                            SQLGlotTokenType.VALUES,
+                            SQLGlotTokenType.TABLE,
+                        )
+                    ):
+                        b_raw = b_raw[b_toks[1].start:]
                 b_clean = _unwrap_outer_parens(b_raw, dialect=self.dialect)
-                if with_prefix and not re.match(r"^\s*WITH\b", b_clean, flags=re.IGNORECASE):
-                    b_clean = f"{with_prefix}{b_clean}"
+                if with_prefix:
+                    clean_toks = _tokenize_sql(b_clean, read=sg_d)
+                    if not clean_toks or clean_toks[0].token_type != SQLGlotTokenType.WITH:
+                        b_clean = f"{with_prefix}{b_clean}"
                 bs = _parse_single_create_view_stmt(
                     f"CREATE VIEW __t3_set_b_{bi} AS {b_clean}",
                     known_tables=known_t,
@@ -253,10 +269,16 @@ class Tier3Mixin(MixinHost):
         raw_query = self._mysql_inject_big_result_if_needed(raw_query)
         q_user_columns = [self._q(c) for c in user_columns]
         cols_csv = ", ".join(q_user_columns)
-        has_unexpanded_star = any(
-            it.raw_expr.strip() == "*" or it.raw_expr.strip().endswith(".*")
-            for it in self.view.select_items
-        )
+        def _is_star_item(item_expr: str) -> bool:
+            try:
+                node = parse_sql_ast(item_expr, dialect=self.dialect)
+            except Exception:
+                return False
+            return isinstance(node, sqlglot_exp.Star) or (
+                isinstance(node, sqlglot_exp.Column) and isinstance(node.this, sqlglot_exp.Star)
+            )
+
+        has_unexpanded_star = any(_is_star_item(it.raw_expr) for it in self.view.select_items)
         pg_alias_list = (
             f" ({cols_csv})"
             if self.dialect == Dialect.POSTGRES and not has_unexpanded_star

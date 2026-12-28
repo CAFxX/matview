@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -37,6 +36,7 @@ from ..sql_frontend import (
     _unquote_ident,
     parse_sql_ast,
 )
+from ..sql_type_text import parse_type_text
 
 
 class Tier2Mixin(MixinHost):
@@ -164,14 +164,10 @@ class Tier2Mixin(MixinHost):
         if self.dialect != Dialect.POSTGRES or col_def is None:
             return sqlglot_exp.Null()
         dt = self._normalize_dialect_type(col_def.data_type).strip()
-        m_coll = re.search(
-            r"(\s+COLLATE\s+(?:(?:\"[^\"]+\"|\S+)\.)?(?:\"[^\"]+\"|\S+))\s*$",
-            dt,
-            re.IGNORECASE,
-        )
-        if m_coll:
-            base_dt = dt[: m_coll.start()].strip()
-            coll_tail = m_coll.group(1)
+        tt = parse_type_text(dt, Dialect.POSTGRES)
+        if tt is not None and tt.collation is not None:
+            base_dt = tt.without_collation.strip()
+            coll_tail = f" COLLATE {tt.collation}"
         else:
             base_dt = dt
             coll_tail = ""

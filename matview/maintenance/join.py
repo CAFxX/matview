@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import sqlglot
@@ -13,6 +12,7 @@ from sqlglot import TokenType as SQLGlotTokenType
 
 from ..bound_sql import Slot, bound_sql
 from .._host import MixinHost
+from ..dialects.emitters import _build_backing_col_map
 from ..dialects.pg_statement import (
     SIGN,
     PgAggregateSpec,
@@ -40,12 +40,26 @@ from ..sql_frontend import (
     _tokenize_sql,
     parse_sql_ast,
 )
+from ..sql_type_text import parse_type_text
 
 
-_JOIN_INTEGER_COL_TYPE_RE = re.compile(
-    r"^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|INT2|INT4|INT8)(?:\s*\(\s*\d+\s*\))?(?:\s+UNSIGNED)?(?:\s+ZEROFILL)?$",
-    re.IGNORECASE,
+_JOIN_INTEGER_TYPE_HEADS = frozenset(
+    {"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "INT2", "INT4", "INT8"}
 )
+
+
+def _is_join_integer_col_type(data_type: str, dialect: Dialect) -> bool:
+    tt = parse_type_text(data_type, dialect)
+    if tt is None or not tt.plain_head or not tt.head_words:
+        return False
+    if tt.head_words[0] not in _JOIN_INTEGER_TYPE_HEADS:
+        return False
+    if tt.array_dims or tt.collation is not None:
+        return False
+    if tt.params is not None and not (len(tt.params) == 1 and tt.param_int(0) is not None):
+        return False
+    tail = tuple(tt.head_words[1:]) + tuple(tt.modifiers)
+    return tail in ((), ("UNSIGNED",), ("ZEROFILL",), ("UNSIGNED", "ZEROFILL"))
 
 
 class Tier1JoinMixin(MixinHost):
@@ -172,8 +186,8 @@ class Tier1JoinMixin(MixinHost):
                             pk_cd is not None
                             and pk_cd.primary_key
                             and src_cd is not None
-                            and _JOIN_INTEGER_COL_TYPE_RE.fullmatch(pk_cd.data_type.strip())
-                            and _JOIN_INTEGER_COL_TYPE_RE.fullmatch(src_cd.data_type.strip())
+                            and _is_join_integer_col_type(pk_cd.data_type, self.dialect)
+                            and _is_join_integer_col_type(src_cd.data_type, self.dialect)
                         ):
                             matched_pks.add(l_col)
                     elif r_tbl == other_al_low and l_tbl == firing_al_low:
@@ -183,8 +197,8 @@ class Tier1JoinMixin(MixinHost):
                             pk_cd is not None
                             and pk_cd.primary_key
                             and src_cd is not None
-                            and _JOIN_INTEGER_COL_TYPE_RE.fullmatch(pk_cd.data_type.strip())
-                            and _JOIN_INTEGER_COL_TYPE_RE.fullmatch(src_cd.data_type.strip())
+                            and _is_join_integer_col_type(pk_cd.data_type, self.dialect)
+                            and _is_join_integer_col_type(src_cd.data_type, self.dialect)
                         ):
                             matched_pks.add(r_col)
 
@@ -512,17 +526,9 @@ class Tier1JoinMixin(MixinHost):
             is_backing_store=True,
         )
 
-        stored_work_aliases_lower = {it.alias.lower() for it in work_items if it.alias}
-        backing_col_map = {
-            u_col: re.sub(
-                r'\s+AS\s+(?:"(?:""|[^"])+"|`(?:``|[^`])+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*$',
-                "",
-                expr_s,
-                flags=re.IGNORECASE,
-            )
-            for u_col, expr_s in self._compound_reader_exprs.items()
-            if expr_s != u_col and ("__mv_elem_" in expr_s or u_col.lower() not in stored_work_aliases_lower)
-        }
+        backing_col_map = _build_backing_col_map(
+            self._compound_reader_exprs, work_items, self.dialect
+        )
         can_pg15_unique_nnd = (
             bool(grp_exprs)
             and has_nullable_grp
@@ -1347,21 +1353,36 @@ class Tier1JoinMixin(MixinHost):
         def _substitute_delta_refs(
             assignments: Sequence[str], col_expr_map: Dict[str, str]
         ) -> List[str]:
-            sorted_cols = sorted(col_expr_map.keys(), key=len, reverse=True)
+            sg_d = _sqlglot_dialect(self.dialect)
+            unquoted_map: Dict[str, str] = {}
+            for qc, rep_val in col_expr_map.items():
+                qc_toks = _tokenize_sql(qc, read=sg_d)
+                key = qc_toks[0].text if len(qc_toks) == 1 else qc
+                unquoted_map[key] = f"({rep_val})"
             out_a: List[str] = []
             for stmt_a in assignments:
-                cur = stmt_a
-                for qc in sorted_cols:
-                    expr_rep = f"({col_expr_map[qc]})"
-                    if qc and (qc[0] in ('"', "`", "[")):
-                        cur = cur.replace(f"__mv_delta.{qc}", expr_rep)
+                toks = _tokenize_sql(stmt_a, read=sg_d)
+                parts: List[str] = []
+                cursor = 0
+                idx = 0
+                n_toks = len(toks)
+                while idx < n_toks:
+                    if (
+                        idx + 2 < n_toks
+                        and toks[idx].token_type != SQLGlotTokenType.STRING
+                        and toks[idx].text == "__mv_delta"
+                        and toks[idx + 1].token_type == SQLGlotTokenType.DOT
+                        and toks[idx + 2].token_type != SQLGlotTokenType.STRING
+                        and toks[idx + 2].text in unquoted_map
+                    ):
+                        parts.append(stmt_a[cursor : toks[idx].start])
+                        parts.append(unquoted_map[toks[idx + 2].text])
+                        cursor = toks[idx + 2].end + 1
+                        idx += 3
                     else:
-                        cur = re.sub(
-                            rf"\b__mv_delta\.{re.escape(qc)}\b",
-                            lambda _m, rep=expr_rep: rep,
-                            cur,
-                        )
-                out_a.append(cur)
+                        idx += 1
+                parts.append(stmt_a[cursor:])
+                out_a.append("".join(parts))
             return out_a
 
         # SQLite: the AFTER UPDATE/DELETE triggers of a source whose cascading
