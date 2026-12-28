@@ -1290,7 +1290,7 @@ SQLITE_JOB_EXCLUDED_TEST_FILES = frozenset({
 })
 _MYSQL_FAMILY_JOB_PROGRAMS = frozenset("""
     test_avg_concurrent_maintenance test_bound_sql test_bulk_changes_safety test_comparison_class test_concurrent_backfill test_drop_view
-    test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_mariadb_correlated_subquery_cache test_mariadb_fresh_refresh
+    test_float_refresh_fail_closed test_generated_code_environment test_group_key_collation test_keyword_column_names test_keyword_group_keys test_statement_keyword_key_hold test_mariadb_correlated_subquery_cache test_mariadb_fresh_refresh
     test_mariadb_lob_trigger_rows
     test_mysql_reader_view_guard test_mysql_storage_and_session_dependence test_matview_sync test_minmax_group_arg_index test_native_bulk_statements test_native_dml_interactions test_native_function_classification
     test_mysql_stored_function_dependencies
@@ -1306,7 +1306,7 @@ GATE_JOB_PROGRAMS: Dict[str, frozenset] = {
         "test_sqlite_distinct_filtered_aggregates".split()),
     "postgres": frozenset("""
         test_avg_concurrent_maintenance test_bound_sql test_bulk_changes_safety test_concurrent_backfill test_drop_view
-        test_float_refresh_fail_closed test_generated_code_environment test_matview_sync test_minmax_group_arg_index
+        test_float_refresh_fail_closed test_generated_code_environment test_keyword_column_names test_matview_sync test_minmax_group_arg_index
         test_binding test_engine_dependencies test_m4_census test_native_bulk_statements test_native_dml_interactions test_native_function_classification test_native_result_types
         test_native_statistical_aggregates test_p0_pk_swap_and_collation test_p1_engine_codegen
         test_p1_manager_safety test_p1_pg_transition_vectorization test_p1_sqlalchemy_integration

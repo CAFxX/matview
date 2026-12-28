@@ -25,6 +25,7 @@ from .engines import (
     _sqlglot_dialect,
 )
 from .aggregate_semantics import is_sqlite_scalar_minmax_node, known_aggregate_names
+from .reserved_words import BARE_UNSAFE_NAMES
 from .logical_ir import (
     ColumnDef,
     JoinSpec,
@@ -164,6 +165,16 @@ def _heredoc_tokenizer(sg_read: str) -> Any:
     return tokenizer_cls(dialect=sg_read)
 
 
+def _tokenize_column_def(sql: str, read: Union[str, Dialect, EngineSubdialect, EngineVersion, None] = "sqlite") -> List[Any]:
+    """Tokens of one column definition (``name type constraint...``) or table constraint line.
+
+    A column definition is a fragment, never a statement, so the dialect's command keywords do not apply: a
+    column named ``execute``, ``prepare``, ``call`` or ``optimize`` is a name, and its type and constraints are
+    still tokens (read as a statement, sqlglot turns the rest of the line into one string).
+    """
+    return _tokenize_sql(sql, read=read, commands=False)
+
+
 def _dollar_quote_spans(sql: str, sg_read: str) -> List[Tuple[int, int]]:
     """Half-open source spans of the ``$tag$...$tag$`` literals in `sql`, located by sqlglot."""
     try:
@@ -226,14 +237,14 @@ def _tokenize_sql(
         if not commands:
             return _command_free_tokenize(text, sg_read)
         toks = sqlglot.tokenize(text, read=sg_read)
-        # sqlglot's SQLite/MySQL tokenizers treat leading `REPLACE` as a command
-        # and swallow `(...)` into a single fake STRING token; re-tokenize
-        # function-call fragments like `replace(s, 'a', 'z')` without commands.
+        # sqlglot's tokenizers treat a leading command word (`REPLACE`, `EXECUTE`, `PREPARE`, ...) as a whole
+        # statement and swallow the rest into one fake STRING token. `replace(s, 'a', 'z')` and `execute.k + 1`
+        # (a table alias named like a command) are expressions: tokenize them without commands.
         if (
             len(toks) == 2
-            and toks[0].token_type == SQLGlotTokenType.REPLACE
+            and toks[0].token_type in sqlglot.Dialect.get_or_raise(sg_read).tokenizer_class.COMMANDS
             and toks[1].token_type == SQLGlotTokenType.STRING
-            and toks[1].text.lstrip().startswith("(")
+            and toks[1].text.lstrip()[:1] in ("(", ".")
         ):
             return _command_free_tokenize(text, sg_read)
         return toks
@@ -486,6 +497,173 @@ class SQLSelectAST:
     sqlglot_ast: Optional[sqlglot_exp.Expr] = None
 
 
+def _parse_bare_word(word: str, sg_dialect: str) -> sqlglot_exp.Expr:
+    """A fragment that is one bare word, read in expression position and never as a statement.
+
+    As a statement a keyword-like word is not what it means in an expression: ``start`` is ``START TRANSACTION``,
+    ``cache`` is ``CACHE TABLE``, ``execute`` and ``fetch`` are commands. The keyword values and niladic functions
+    the dialect defines (``NULL``, ``TRUE``, ``CURRENT_DATE``) parse as themselves; every other word is a column
+    reference, including the words the dialect's parser refuses in expression position (``charset``, ``force``).
+    """
+    try:
+        statements = sqlglot.parse(f"SELECT {word}", read=sg_dialect)
+    except sqlglot.errors.SqlglotError:
+        return sqlglot_exp.column(word)
+    if len(statements) == 1 and isinstance(statements[0], sqlglot_exp.Select):
+        projections = statements[0].expressions
+        if len(projections) == 1 and isinstance(projections[0], (sqlglot_exp.Null, sqlglot_exp.Boolean, sqlglot_exp.Func)):
+            return projections[0]
+    return sqlglot_exp.column(word)
+
+
+_STATEMENT_WORDS: Dict[str, FrozenSet[str]] = {}
+
+
+def _statement_words(sg_dialect: str) -> FrozenSet[str]:
+    """The words the dialect's parser reads as the start of a statement (``start``, ``cache``, ``merge``,
+    ``truncate``, ``execute``, ...), taken from sqlglot's own parser and tokenizer tables."""
+    words = _STATEMENT_WORDS.get(sg_dialect)
+    if words is None:
+        dialect = sqlglot.Dialect.get_or_raise(sg_dialect)
+        parser_types = set(dialect.parser_class.STATEMENT_PARSERS)
+        tokenizer = dialect.tokenizer_class
+        words = frozenset(
+            word.lower()
+            for word, token_type in tokenizer.KEYWORDS.items()
+            if word.isidentifier() and (token_type in parser_types or token_type in tokenizer.COMMANDS)
+        )
+        _STATEMENT_WORDS[sg_dialect] = words
+    return words
+
+
+def _is_bare_word(sql: str, token: Any) -> bool:
+    """True for a token written as a plain word: not quoted, not a string or a number."""
+    return token.text.isidentifier() and sql[token.start : token.end + 1] == token.text and token.token_type not in (
+        SQLGlotTokenType.IDENTIFIER,
+        SQLGlotTokenType.STRING,
+        SQLGlotTokenType.NUMBER,
+    )
+
+
+def _quote_keywords_next_to_dots(sql: str, tokens: Sequence[Any], dialect: Dialect, *, every_word: bool = False) -> str:
+    """`sql` with every keyword written next to a dot quoted (``charset.k`` -> ``"charset".k``; PostgreSQL folds
+    the word first, as it folds an unquoted name). A word next to a dot is a qualifier or a column name in every
+    dialect, whatever else it means, yet sqlglot's parsers refuse a keyword there; the quoted text names the same
+    columns. `tokens` is the tokenization of `sql`; `sql` itself when no keyword is next to a dot.
+    A word the tokenizer reads as a plain name can still be a keyword to the parser (``sql_no_cache``, a MySQL
+    SELECT modifier): ``every_word`` quotes those too."""
+    sg_dialect = _sqlglot_dialect(dialect)
+    spans: List[Tuple[int, int, str]] = []
+    for index, token in enumerate(tokens):
+        if (token.token_type == SQLGlotTokenType.VAR and not every_word) or not _is_bare_word(sql, token):
+            continue
+        before = tokens[index - 1].token_type == SQLGlotTokenType.DOT if index else False
+        # ``NOT .5``: a dot followed by a number is the start of a numeric literal (``.5``), not a qualifier dot.
+        after = (
+            index + 1 < len(tokens)
+            and tokens[index + 1].token_type == SQLGlotTokenType.DOT
+            and not (index + 2 < len(tokens) and tokens[index + 2].token_type == SQLGlotTokenType.NUMBER)
+        )
+        if before or after:
+            name = ascii_fold(token.text) if dialect == Dialect.POSTGRES else token.text
+            spans.append((token.start, token.end + 1, sqlglot_exp.to_identifier(name, quoted=True).sql(dialect=sg_dialect)))
+    for start, end, quoted in reversed(spans):
+        sql = sql[:start] + quoted + sql[end:]
+    return sql
+
+
+def parse_sql_expression_fragment(sql: str, dialect: Dialect, *, every_word: bool = False) -> Optional[sqlglot_exp.Expr]:
+    """An expression fragment read in expression position, where statement-level parsing would misread it;
+    None when the fragment needs no such reading (parse it as usual).
+
+    Two things go wrong when a fragment cut out of a SELECT is parsed as if it were a statement. A word the
+    parser reads as the start of a statement (``start``, ``cache``, ``merge``, ``truncate``, ``execute``:
+    `_statement_words`) is a statement, not the column it names (``start.k``, ``start + 1``). And a word
+    next to a dot is a qualifier or a column in every dialect, whatever else it means (``charset.k``,
+    ``db.glob``), yet the parser refuses a keyword there. So a fragment that starts with a statement word, or has
+    a keyword next to a dot, is parsed as the one projection of ``SELECT <fragment>``, the position it came
+    from, with each keyword next to a dot quoted (in PostgreSQL after its own case folding): the AST names the
+    same columns, with those identifiers marked as quoted.
+
+    ``every_word`` quotes every word next to a dot, not only the ones the tokenizer marks as keywords: a word the
+    tokenizer reads as a plain name can still be a keyword to the parser (``connect_by_root.k``: a prefix operator
+    there), which `parse_sql_ast` finds out by the parser refusing the fragment.
+    """
+    sg_dialect = _sqlglot_dialect(dialect)
+    try:
+        tokens = _tokenize_column_def(sql, read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if not tokens:
+        return None
+    quoted_text = _quote_keywords_next_to_dots(sql, tokens, dialect, every_word=every_word)
+    starts_statement = _is_bare_word(sql, tokens[0]) and tokens[0].text.lower() in _statement_words(sg_dialect)
+    if quoted_text == sql and not starts_statement:
+        return None
+    projection = _read_as_projection(quoted_text, sg_dialect)
+    if projection is None or (starts_statement and isinstance(projection, sqlglot_exp.Alias)):
+        return None
+    return projection
+
+
+def _read_as_projection(text: str, sg_dialect: str) -> Optional[sqlglot_exp.Expr]:
+    """`text` read as the one projection of ``SELECT <text>``, the position an expression fragment was cut out
+    of; None when it is not exactly one expression there (several projections, a clause, an unparsed command)."""
+    try:
+        wrapped = sqlglot.parse(f"SELECT {text}", read=sg_dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if len(wrapped) != 1 or not isinstance(wrapped[0], sqlglot_exp.Select):
+        return None
+    select = wrapped[0]
+    projections = select.expressions
+    if (
+        {key for key, value in select.args.items() if value is not None} == {"expressions"}
+        and len(projections) == 1
+        and select.find(sqlglot_exp.Command) is None
+    ):
+        return projections[0]
+    return None
+
+
+def parseable_statement_text(sql: str, dialect: Dialect) -> str:
+    """The text of a statement as the rest of the pipeline reads it: `sql` itself, unless sqlglot cannot read it
+    only because a keyword is written next to a dot (``... FROM t AS glob GROUP BY glob.k``), in which case the
+    same statement with those keywords quoted (`_quote_keywords_next_to_dots`). Every later parse of the text,
+    wherever it happens, then reads what the server reads."""
+    try:
+        if sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect)).find(sqlglot_exp.Command) is None:
+            return sql
+    except sqlglot.errors.SqlglotError:
+        pass
+    try:
+        tokens = _tokenize_column_def(sql, read=dialect)
+        for every_word in (False, True):
+            quoted = _quote_keywords_next_to_dots(sql, tokens, dialect, every_word=every_word)
+            if quoted != sql and sqlglot.parse_one(quoted, read=_sqlglot_dialect(dialect)).find(sqlglot_exp.Command) is None:
+                return quoted
+    except sqlglot.errors.SqlglotError:
+        pass
+    return sql
+
+
+def _read_with_the_first_word_quoted(sql: str, dialect: Dialect) -> Optional[sqlglot_exp.Expr]:
+    """`sql` read as one projection with its first word quoted, for a fragment that begins with a word the parser
+    cannot place (``if > 1``, ``if AND k``: ``IF`` is a function name to it, with no argument list here). The
+    statement-level parse of such text is an unparsed Command, so the first word names a column, as it does
+    anywhere in an expression. A result with an alias is no expression (``if foo``)."""
+    try:
+        tokens = _tokenize_column_def(sql, read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return None
+    if not tokens or not _is_bare_word(sql, tokens[0]):
+        return None
+    first = tokens[0]
+    quoted = sqlglot_exp.to_identifier(first.text, quoted=True).sql(dialect=_sqlglot_dialect(dialect))
+    projection = _read_as_projection(sql[: first.start] + quoted + sql[first.end + 1 :], _sqlglot_dialect(dialect))
+    return None if isinstance(projection, sqlglot_exp.Alias) else projection
+
+
 def parse_sql_ast(
     sql: str,
     dialect: Dialect = Dialect.SQLITE,
@@ -494,10 +672,14 @@ def parse_sql_ast(
 ) -> sqlglot_exp.Expr:
     """Parses a SQL expression or statement into a `sqlglot.exp.Expr` AST.
 
+    A fragment that is one bare word is read in expression position (`_parse_bare_word`): ``start`` and
+    ``cache`` name columns, they do not begin a statement.
+
     Expression fragments that begin with a statement keyword (for example
     ``replace(s, 'a', 'b')``, which sqlglot parses as a ``REPLACE INTO``
-    ``Command`` at statement level) are re-parsed in expression position via
-    ``SELECT <sql>`` before checking for unparsed ``Command`` nodes.
+    ``Command`` at statement level) are read in expression position (`parse_sql_expression_fragment`),
+    and so is any fragment that the statement-level parse turns into a ``Command`` (`_read_as_projection`),
+    before the remaining ``Command`` nodes are refused.
 
     Unless ``allow_command=True`` (used only when scanning schema DDL for
     ``CREATE TABLE`` / ``CREATE INDEX`` statements while skipping unrelated DDL
@@ -505,26 +687,30 @@ def parse_sql_ast(
     ``sqlglot.exp.Command`` fallback with ``UnsupportedMaterializedViewError``.
     """
     sg_d = _sqlglot_dialect(dialect)
-    ast = sqlglot.parse_one(sql, read=sg_d)
+    if not allow_command:
+        fragment = parse_sql_expression_fragment(sql, dialect)
+        if fragment is not None:
+            return fragment
+        if sql.strip().isidentifier():
+            return _parse_bare_word(sql.strip(), sg_d)
+    try:
+        ast = sqlglot.parse_one(sql, read=sg_d)
+    except sqlglot.errors.ParseError:
+        # The parser refuses a fragment that has a word it takes for a keyword written next to a dot, though the
+        # tokenizer reads it as a name (`parse_sql_expression_fragment`, ``every_word``).
+        fragment = None if allow_command else parse_sql_expression_fragment(sql, dialect, every_word=True)
+        if fragment is None:
+            raise
+        return fragment
     if not allow_command:
         if isinstance(ast, sqlglot_exp.Command):
-            # A fragment that is one bare word is a column reference, even when
-            # the word also starts a statement (SQLite's unreserved ``fetch``).
-            if sql.strip().isidentifier():
-                return sqlglot_exp.column(sql.strip())
-            try:
-                wrapped_stmts = sqlglot.parse(f"SELECT {sql}", read=sg_d)
-            except sqlglot.errors.SqlglotError:
-                wrapped_stmts = []
-            if len(wrapped_stmts) == 1 and isinstance(wrapped_stmts[0], sqlglot_exp.Select):
-                wrapped = wrapped_stmts[0]
-                non_empty_args = {k for k, v in wrapped.args.items() if v is not None}
-                if (
-                    non_empty_args == {"expressions"}
-                    and len(wrapped.expressions) == 1
-                    and wrapped.find(sqlglot_exp.Command) is None
-                ):
-                    return wrapped.expressions[0]
+            # Read as a statement, a fragment can begin an unparsed command (``if.k``, ``if + 1``: ``IF`` is
+            # a function name to the parser); as the projection it was cut out of, it is an expression.
+            projection = _read_as_projection(sql, sg_d)
+            if projection is None:
+                projection = _read_with_the_first_word_quoted(sql, dialect)
+            if projection is not None:
+                return projection
         cmd = ast if isinstance(ast, sqlglot_exp.Command) else ast.find(sqlglot_exp.Command)
         if cmd is not None:
             raise UnsupportedMaterializedViewError(
@@ -705,6 +891,7 @@ def _identifier_needs_quotes(raw: str, dialect: Dialect) -> bool:
     """
     return (
         raw.upper() in _SQL_RESERVED_KEYWORDS
+        or raw.lower() in BARE_UNSAFE_NAMES.get(dialect.value, ())
         or not _is_plain_ascii_identifier(raw)
         or (dialect == Dialect.POSTGRES and _has_ascii_upper(raw))
     )
@@ -1592,10 +1779,14 @@ def _split_top_level(
     sep: str = ",",
     dialect: Dialect = Dialect.SQLITE,
 ) -> List[str]:
-    """Splits a SQL fragment at top-level separators outside parentheses and literals via `sqlglot.tokenize`."""
+    """Splits a SQL fragment at top-level separators outside parentheses and literals via `sqlglot.tokenize`.
+
+    Only a script (``;``) holds statements, whose leading command keywords the tokenizer must see; a list of
+    expressions or a dotted name is read without them, so that an item that starts with a word like ``call``
+    or ``start`` is not taken for a command that swallows the rest of the list."""
     if not text:
         return []
-    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect))
+    toks = _tokenize_sql(text, read=_sqlglot_dialect(dialect), commands=sep == ";")
     if not toks:
         return [text.strip()] if text.strip() else []
     parts: List[str] = []
@@ -3380,7 +3571,9 @@ def _parse_select_item(
     if isinstance(proj_ast, sqlglot_exp.Alias):
         alias = proj_ast.alias
         inner_node = proj_ast.this
-        toks = _tokenize_sql(s, read=sg_d)
+        # An expression fragment: a leading command word (``execute AS x``) is the name it is, not a statement
+        # that swallows the rest of the text (which cut the alias off the expression: ``execute AS``).
+        toks = _tokenize_sql(s, read=sg_d, commands=False)
         if len(toks) >= 2 and toks[-2].token_type == SQLGlotTokenType.ALIAS:
             expr = s[: toks[-2].start].strip()
         elif len(toks) >= 2:
@@ -4390,6 +4583,7 @@ def _parse_single_create_view_stmt(
     clean = _strip_sql_comments(stmt_sql, dialect=dialect).strip().rstrip(";").strip()
     if dialect == Dialect.POSTGRES:
         clean = fold_postgres_unquoted_identifiers(clean)
+    clean = parseable_statement_text(clean, dialect)
     _refuse_pg_join_using_alias(clean, dialect)
     _refuse_pg_numeric_underscores(clean, dialect)
     try:
@@ -4661,6 +4855,33 @@ def _parse_single_create_view_stmt(
     )
 
 
+def create_view_names(sql: str, dialect: Dialect) -> List[str]:
+    """The name each ``CREATE VIEW`` statement of a script gives its view, in order, read the way
+    `parse_view_definitions` reads it (comments stripped, PostgreSQL unquoted names folded, a schema
+    qualifier dropped). Statements that are not a CREATE VIEW are skipped; they are refused later, by the
+    parse of the whole script."""
+    clean = _strip_sql_comments(sql, dialect=dialect).strip()
+    names: List[str] = []
+    for stmt in _split_top_level(clean, ";", dialect=dialect):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        if dialect == Dialect.POSTGRES:
+            stmt = fold_postgres_unquoted_identifiers(stmt)
+        stmt = parseable_statement_text(stmt, dialect)
+        try:
+            ast = parse_sql_ast(stmt, dialect=dialect, allow_command=True)
+        except sqlglot.errors.SqlglotError:
+            continue
+        if isinstance(ast, sqlglot_exp.Create) and (ast.kind or "").upper() == "VIEW":
+            target = ast.this
+            if isinstance(target, sqlglot_exp.Schema):
+                target = target.this
+            if isinstance(target, sqlglot_exp.Table) and target.name:
+                names.append(target.name)
+    return names
+
+
 def parse_view_definitions(
     view_sql_or_list: Sequence[ViewSpec | str] | ViewSpec | str,
     known_tables: Optional[Set[str]] = None,
@@ -4739,7 +4960,7 @@ def _parse_view_definitions(
         if not stmts:
             raise ValueError(f"Invalid CREATE VIEW syntax: {item!r}")
         for st in stmts:
-            st_ast = parse_sql_ast(st, dialect=dialect)
+            st_ast = parse_sql_ast(parseable_statement_text(st, dialect), dialect=dialect)
             if isinstance(st_ast, sqlglot_exp.Create) and (st_ast.kind or "").upper() == "VIEW":
                 initial_specs.append(
                     _parse_single_create_view_stmt(

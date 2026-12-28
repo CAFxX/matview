@@ -313,6 +313,157 @@ class SqlBigResultHint(unittest.TestCase):
             with self.subTest(select=select):
                 self.assertGreater(self._assert_hint_follows_select(select), 0)
 
+    def _hint_tokens(self, select: str) -> list:
+        """Per generated statement that holds the hint keyword: the (keyword before, keyword after) pairs."""
+        from sqlglot import TokenType, tokenize
+
+        out = []
+        for _field, sql in self._statements(select):
+            tokens = tokenize(sql, read="mysql")
+            for i, token in enumerate(tokens):
+                if len(tokens) > 1 and token.token_type != TokenType.IDENTIFIER and token.text.upper() == "SQL_BIG_RESULT":
+                    out.append(
+                        (
+                            tokens[i - 1].text.upper(),
+                            tokens[i + 1].text.upper() if i + 1 < len(tokens) else "",
+                        )
+                    )
+        return out
+
+    def test_a_hint_the_view_already_carries_is_not_doubled(self) -> None:
+        pairs = self._hint_tokens("SELECT SQL_BIG_RESULT g, MIN(ts) AS m FROM t GROUP BY g")
+        self.assertTrue(pairs)
+        for before, after in pairs:
+            self.assertEqual(before, "SELECT")
+            self.assertNotEqual(after, "SQL_BIG_RESULT", "the keyword is written once")
+
+    def test_a_column_spelled_like_the_hint_does_not_stand_in_for_it(self) -> None:
+        schema = "CREATE TABLE t (id INT PRIMARY KEY, `sql_big_result` INT, ts TIMESTAMP NULL);"
+        # a window function keeps the view's own text in the statements (the hint is spliced into that text)
+        select = (
+            "SELECT `sql_big_result`, MIN(ts) AS m, ROW_NUMBER() OVER (ORDER BY `sql_big_result`) AS r "
+            "FROM t GROUP BY `sql_big_result`"
+        )
+        saved, SqlBigResultHint._SCHEMA = SqlBigResultHint._SCHEMA, schema
+        try:
+            pairs = self._hint_tokens(select)
+        finally:
+            SqlBigResultHint._SCHEMA = saved
+        self.assertTrue(pairs, "the quoted column is a column: the view still needs the hint")
+        for before, _after in pairs:
+            self.assertEqual(before, "SELECT")
+
+
+class MinMaxColumnTypeBySource(unittest.TestCase):
+    """The type of a stored MIN/MAX on MySQL: the column's own type when the value is read straight from the table
+    or from a recursive CTE / set-operation CTE or derived table, BIGINT (the widened type) from a single-SELECT
+    CTE or derived table and from an expression. Measured natively (test_native_result_types.py); this pins that
+    the planner picks the measured type from the view text."""
+
+    _SCHEMA = (
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, a TINYINT, z TINYINT);"
+        "CREATE TABLE u (id INT PRIMARY KEY, g INT, a TINYINT);"
+    )
+    _REC = "WITH RECURSIVE c(g, a, z) AS (SELECT g, a, z FROM t UNION ALL SELECT g, a, z FROM c WHERE a < 0) "
+    _SET = "WITH c AS (SELECT g, a, a AS z FROM t UNION ALL SELECT g, a, a FROM u) "
+
+    CASES = (
+        ("table", "SELECT g, MIN(a) AS m FROM t GROUP BY g", "TINYINT"),
+        ("single-select cte", "WITH c AS (SELECT g, a FROM t) SELECT g, MIN(a) AS m FROM c GROUP BY g", "BIGINT"),
+        ("single-select derived", "SELECT d.g, MIN(d.a) AS m FROM (SELECT g, a FROM t) d GROUP BY d.g", "BIGINT"),
+        ("recursive cte", _REC + "SELECT g, MIN(a) AS m FROM c GROUP BY g", "TINYINT"),
+        ("recursive cte, qualified", _REC + "SELECT c.g, MIN(c.a) AS m FROM c GROUP BY c.g", "TINYINT"),
+        ("recursive cte, quoted", _REC + "SELECT c.g, MIN(`c`.`a`) AS m FROM c GROUP BY c.g", "TINYINT"),
+        ("recursive cte, aliased", _REC + "SELECT x.g, MIN(x.a) AS m FROM c x GROUP BY x.g", "TINYINT"),
+        ("recursive cte, joined, qualified", _REC + "SELECT c.g, MIN(c.a) AS m FROM c JOIN u ON c.g = u.g GROUP BY c.g", "TINYINT"),
+        ("recursive keyword, not recursive", "WITH RECURSIVE c(g, a) AS (SELECT g, a FROM t) SELECT g, MIN(a) AS m FROM c GROUP BY g", "BIGINT"),
+        ("recursive cte, expression", _REC + "SELECT g, MIN(a + 0) AS m FROM c GROUP BY g", "BIGINT"),
+        ("set-operation cte", _SET + "SELECT g, MIN(a) AS m FROM c GROUP BY g", "TINYINT"),
+        ("set-operation cte, qualified", _SET + "SELECT c.g, MIN(c.a) AS m FROM c GROUP BY c.g", "TINYINT"),
+        ("set-operation cte, joined", _SET + "SELECT c.g, MIN(c.a) AS m FROM c JOIN t ON c.g = t.g GROUP BY c.g", "TINYINT"),
+        ("set-operation derived", "SELECT d.g, MIN(d.a) AS m FROM (SELECT g, a FROM t UNION ALL SELECT g, a FROM u) d GROUP BY d.g", "TINYINT"),
+        ("set-operation derived, unqualified", "SELECT g, MIN(a) AS m FROM (SELECT g, a FROM t UNION ALL SELECT g, a FROM u) d GROUP BY g", "TINYINT"),
+        ("set-operation derived, parenthesised", "SELECT d.g, MIN(d.a) AS m FROM ((SELECT g, a FROM t UNION ALL SELECT g, a FROM u)) d GROUP BY d.g", "TINYINT"),
+    )
+
+    def test_the_stored_type_follows_the_source_of_the_value(self) -> None:
+        import sqlglot
+
+        for label, select, expected in self.CASES:
+            with self.subTest(label), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                plan = generate_materialized_view(
+                    self._SCHEMA, f"CREATE VIEW mv AS {select}", dialect="mysql:8.4", ignore_limitations=True
+                )
+                ddl = sqlglot.parse_one(plan.backing_table_ddl, read="mysql")
+                kinds = [cd.args["kind"].sql("mysql") for cd in ddl.find_all(sqlglot.exp.ColumnDef) if cd.name == "m"]
+                self.assertEqual(kinds, [expected])
+
+
+class GroupKeyColumnCollation(unittest.TestCase):
+    """The stored column of a character group key compares like the key does in the original view: it is declared
+    with the character set and collation of the column the key derives from, and with none of its own when the
+    key is not character data or derives from no single column."""
+
+    _SCHEMAS = {
+        "mysql:8.4": (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, a VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,"
+            " b CHAR(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci, c TINYTEXT COLLATE utf8mb4_0900_as_cs,"
+            " d VARCHAR(10) COLLATE utf8mb4_bin, e VARBINARY(10), f VARCHAR(10), n INT);"
+        ),
+        "mariadb:11.4": (
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, a VARCHAR(20) COLLATE utf8mb4_general_ci,"
+            " b CHAR(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci, c TINYTEXT COLLATE utf8mb4_unicode_ci,"
+            " d VARCHAR(10) COLLATE utf8mb4_bin, e VARBINARY(10), f VARCHAR(10), n INT);"
+        ),
+    }
+
+    def _key_column(self, dialect: str, key: str) -> str:
+        import sqlglot
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plan = generate_materialized_view(
+                self._SCHEMAS[dialect],
+                f"CREATE VIEW mv AS SELECT {key} AS k, COUNT(*) AS cnt FROM t GROUP BY {key}",
+                dialect=dialect,
+                ignore_limitations=True,
+            )
+        ddl = sqlglot.parse_one(plan.backing_table_ddl, read="mysql")
+        (column,) = [cd for cd in ddl.find_all(sqlglot.exp.ColumnDef) if cd.name == "k"]
+        return column.sql("mysql")
+
+    def test_a_character_key_keeps_the_collation_of_its_column(self) -> None:
+        for dialect, a_coll, c_coll in (
+            ("mysql:8.4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs"),
+            ("mariadb:11.4", "utf8mb4_general_ci", "utf8mb4_unicode_ci"),
+        ):
+            expected = {
+                "a": f"k VARCHAR(20) CHARACTER SET utf8mb4 COLLATE {a_coll}",
+                "b": "k CHAR(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+                "c": f"k TINYTEXT CHARACTER SET utf8mb4 COLLATE {c_coll}",
+                "d": "k VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                "UPPER(a)": f"k VARCHAR(191) CHARACTER SET utf8mb4 COLLATE {a_coll}",
+                f"CASE WHEN g > 1 THEN a ELSE 'z' END": f"k VARCHAR(191) CHARACTER SET utf8mb4 COLLATE {a_coll}",
+                "a COLLATE utf8mb4_bin": "k VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            }
+            for key, want in expected.items():
+                with self.subTest(dialect=dialect, key=key):
+                    self.assertEqual(self._key_column(dialect, key), want)
+
+    def test_a_key_that_is_not_character_data_or_derives_from_no_column_has_no_collation_of_its_own(self) -> None:
+        for dialect in self._SCHEMAS:
+            expected = {
+                "e": "k VARBINARY(10)",
+                "f": "k VARCHAR(10)",
+                "n": "k INT",
+                "n + 1": "k BIGINT",
+                "'x'": "k VARCHAR(191)",
+            }
+            for key, want in expected.items():
+                with self.subTest(dialect=dialect, key=key):
+                    self.assertEqual(self._key_column(dialect, key), want)
+
 
 if __name__ == "__main__":
     unittest.main()

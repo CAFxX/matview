@@ -80,6 +80,8 @@ from .sql_frontend import (
     _strip_sql_comments,
     build_alter_rename_table_sql,
     build_drop_sql,
+    create_view_names,
+    parseable_statement_text,
     parse_plain_views,
     parse_sql_ast,
     parse_table_schema,
@@ -211,6 +213,25 @@ from .sql_frontend import (
 #     rowid, primary key or an indexed column reaches the trigger of a
 #     SUM/TOTAL/AVG view (it reorders the native scan).
 MATVIEW_GENERATOR_VERSION = "41"
+
+
+def _view_name_collision(canonical: str, first: str, second: str, registered: bool = False) -> ViewNameCollisionError:
+    """The refusal for two different requested view names that PostgreSQL truncates to ``canonical``:
+    ``first`` and ``second`` are both asked for in one call, or (``registered``) ``first`` is the name the
+    registered view was requested by and ``second`` is another name for it."""
+    limit = len(canonical.encode("utf-8"))
+    if registered:
+        return ViewNameCollisionError(
+            f"the view {canonical!r} is registered, requested as {first!r}; {second!r} is a different name that "
+            f"PostgreSQL truncates to the same {limit} bytes (max_identifier_length), so it is not accepted for "
+            f"that view (registering it would silently replace the view). Name the view by {first!r} (or by "
+            f"{canonical!r} to drop or repair it); to register {second!r} as another view, drop_view({first!r}) first."
+        )
+    return ViewNameCollisionError(
+        f"the view names {first!r} and {second!r} are different, but PostgreSQL truncates an identifier to "
+        f"{limit} bytes (max_identifier_length) and both become {canonical!r}: they would be one view, the "
+        f"later silently replacing the earlier. Give them names that differ within their first {limit} bytes."
+    )
 
 
 def _definition_digest(select_sql: str, dialect: Dialect = Dialect.SQLITE) -> str:
@@ -469,6 +490,16 @@ class UnsafeReplacementError(RuntimeError):
     """
 
 
+class ViewNameCollisionError(ValueError):
+    """Two different names given to views are one name on the server.
+
+    PostgreSQL silently truncates an identifier longer than ``max_identifier_length`` (63 bytes by default).
+    Two requested view names that differ only past that point name one view: registering the second would
+    replace the first without a word. The registration, or the lifecycle call that names a view by an
+    over-long spelling other than the one it was registered under, is refused before anything changes.
+    """
+
+
 class DriftAfterDdlError(RuntimeError):
     """``apply_schema_ddl()`` applied (and committed) the DDL, but registered views are still drifted.
 
@@ -561,6 +592,21 @@ def _manager_read_operation(fn: Callable[..., Any]) -> Callable[..., Any]:
                 self._rollback()
 
     return wrapper
+
+
+def truncate_pg_identifiers_of_script(conn: Any, script: str) -> str:
+    """`script` with the identifiers the PostgreSQL server would truncate truncated, or `script` itself when
+    there are none. Each statement is read the way registration reads it (`parseable_statement_text`: a keyword
+    written as an alias is a name there), or a view that uses one would be left untruncated and registered
+    under its requested name."""
+    rewritten: List[str] = []
+    changed = False
+    for statement in _split_top_level(script, ";", dialect=Dialect.POSTGRES):
+        read = parseable_statement_text(statement, Dialect.POSTGRES)
+        truncated = binding.pg_canonicalize_overlong_identifiers(conn, read)
+        changed = changed or truncated != read
+        rewritten.append(truncated)
+    return "; ".join(rewritten) if changed else script
 
 
 class MaterializedViewManager:
@@ -1137,7 +1183,8 @@ class MaterializedViewManager:
                         backfill_owner VARCHAR(64) DEFAULT NULL,
                         accepted_limitations_json TEXT DEFAULT NULL,
                         partitions_json TEXT DEFAULT NULL,
-                        session_pins_json TEXT DEFAULT NULL
+                        session_pins_json TEXT DEFAULT NULL,
+                        requested_name TEXT DEFAULT NULL
                     ){" ENGINE=InnoDB" if self.dialect == Dialect.MYSQL else ""};
                     """
                 )
@@ -1161,7 +1208,7 @@ class MaterializedViewManager:
         "view_name", "view_sql", "strategy", "signature_hash", "backing_table", "aux_tables_json",
         "trigger_names_json", "function_names_json", "trigger_ddls_json", "backfill_cursor_pk",
         "backfill_max_pk", "backfill_active", "backfill_owner", "accepted_limitations_json", "partitions_json",
-        "session_pins_json",
+        "session_pins_json", "requested_name",
     )
 
     def _commit(self) -> None:
@@ -1273,6 +1320,9 @@ class MaterializedViewManager:
         if self.dialect == Dialect.POSTGRES and conn is not None:
             trunc = binding.pg_canonicalize_identifier(conn, name)
             if trunc != name and trunc in catalog:
+                recorded = catalog[trunc].get("requested_name") or trunc
+                if recorded != name:
+                    raise _view_name_collision(trunc, recorded, name, registered=True)
                 return trunc
         return name
 
@@ -1454,7 +1504,10 @@ class MaterializedViewManager:
         if not catalog:
             return
         try:
-            status = self.sync_views([entry["view_sql"] for entry in catalog.values()])
+            status = self.sync_views(
+                [entry["view_sql"] for entry in catalog.values()],
+                requested_names=self._catalog_requested_names(catalog),
+            )
         except UnsafeReplacementError as exc:
             # MySQL/MariaDB: a view the DDL did not touch is drifted by an earlier out-of-band change.
             raise DriftAfterDdlError(
@@ -1601,7 +1654,7 @@ class MaterializedViewManager:
                 f"SELECT view_name, view_sql, strategy, signature_hash, backing_table, "
                 f"aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json, "
                 f"backfill_cursor_pk, backfill_max_pk, backfill_active, "
-                f"accepted_limitations_json, partitions_json, session_pins_json "
+                f"accepted_limitations_json, partitions_json, session_pins_json, requested_name "
                 f"FROM {self.catalog_table}{lock_clause}",
             )
             if rows is None:
@@ -1661,6 +1714,8 @@ class MaterializedViewManager:
                 "backfill_cursor_pk": row[9],
                 "backfill_max_pk": row[10],
                 "backfill_active": int(row[11]) if row[11] is not None else 0,
+                # The over-long spelling PostgreSQL truncated to `view_name` when the view was registered.
+                "requested_name": row[15],
             }
             # Limitation codes overridden when the view was installed, bound
             # to the definition they were accepted for. A record that does not
@@ -3449,6 +3504,7 @@ class MaterializedViewManager:
         effective_strict: bool = False,
         compiled_plan: Optional[MaterializedViewPlan] = None,
         accept_limitations: Optional[Sequence[str]] = None,
+        requested_name: Optional[str] = None,
     ) -> MaterializedViewPlan:
         if self.dialect == Dialect.POSTGRES and dbapi_transaction_state(self.conn) is False:
             # A later view of a multi-view call (the previous one committed):
@@ -3456,6 +3512,10 @@ class MaterializedViewManager:
             # _lock_catalog_for_change).
             self._lock_catalog_for_change()
         catalog = self.get_catalog()
+        # Asked again here, under the catalog lock and from the catalog just read: another session may have
+        # registered a view of the same truncated name since the up-front check of this call (see
+        # _refuse_renamed_views), and a view of a multi-view call is registered in its own transaction.
+        self._refuse_renamed_view(v_spec.view_name, catalog.get(v_spec.view_name), requested_name)
         if compiled_plan is not None:
             plan = compiled_plan
         else:
@@ -3471,6 +3531,8 @@ class MaterializedViewManager:
         sig = self._compute_signature(plan, schemas)
 
         existing = catalog.get(plan.view_name)
+        # The name the view is recorded as requested by: kept across a rebuild that names it no other way.
+        requested_name = requested_name or (existing or {}).get("requested_name") or plan.view_name
         if existing and existing["signature_hash"] == sig and not force_rebuild:
             if self._is_backfill_incomplete(existing):
                 # Re-registering must not silently adopt an interrupted,
@@ -3540,7 +3602,7 @@ class MaterializedViewManager:
                         view_name, view_sql, strategy, signature_hash, backing_table,
                         aux_tables_json, trigger_names_json, function_names_json, trigger_ddls_json,
                         backfill_cursor_pk, backfill_max_pk, backfill_active,
-                        accepted_limitations_json, partitions_json, session_pins_json
+                        accepted_limitations_json, partitions_json, session_pins_json, requested_name
                     ) VALUES (""", Slot.EVERY, """)
                     """)
                 accepted_lim_json = json.dumps({
@@ -3568,6 +3630,7 @@ class MaterializedViewManager:
                         accepted_lim_json,
                         parts_json,
                         json.dumps({"pins": plan.view_spec.session_pins, "strict_dml": plan.view_spec.strict_dml}),
+                        requested_name if requested_name != plan.view_name else None,
                     )
 
                 if existing and atomic_replacement:
@@ -3727,6 +3790,102 @@ class MaterializedViewManager:
             attempt += 1
             self._backfill_sleep(self._backfill_retry_delay(attempt))
 
+    def _truncate_pg_identifiers(
+        self,
+        view_sql: ViewSpec | str | Sequence[ViewSpec | str],
+        requested_names: Optional[Mapping[str, str]],
+    ) -> Tuple[ViewSpec | str | Sequence[ViewSpec | str], Dict[str, str]]:
+        """``view_sql`` with every identifier the server would truncate truncated, and the requested name of
+        every view that is registered under a name other than the one it was requested by (truncated view name
+        -> requested name; ``requested_names`` seeds it). Two different requested names that truncate to one
+        view in the same call are refused."""
+        requested = dict(requested_names or {})
+        if self.dialect != Dialect.POSTGRES or isinstance(view_sql, ViewSpec):
+            return view_sql, requested
+        items = [view_sql] if isinstance(view_sql, str) else list(view_sql)
+        canonical = [truncate_pg_identifiers_of_script(self.conn, item) if isinstance(item, str) else item for item in items]
+        out = canonical[0] if isinstance(view_sql, str) else canonical
+        if canonical == items:
+            return out, requested
+        # Something was truncated: read the name of every view of the script, truncated or not (a view
+        # already named by the truncated spelling is another name for the same view).
+        for before, after in zip(items, canonical):
+            if not (isinstance(before, str) and isinstance(after, str)):
+                continue
+            asked_names = create_view_names(before, self.dialect)
+            truncated_names = create_view_names(after, self.dialect)
+            if len(asked_names) != len(truncated_names):
+                continue
+            for asked, truncated in zip(asked_names, truncated_names):
+                if requested.setdefault(truncated, asked) != asked:
+                    raise _view_name_collision(truncated, requested[truncated], asked)
+        return out, requested
+
+    def _parse_requested_views(
+        self,
+        view_sql: ViewSpec | str | Sequence[ViewSpec | str],
+        requested_names: Optional[Mapping[str, str]],
+        *,
+        schemas: Mapping[str, TableSchema],
+        catalog: Dict[str, Dict[str, Any]],
+        indexes: Optional[Sequence[ViewIndexSpec | str | Sequence[str] | Dict[str, Any]]],
+        plain_views: Optional[Mapping[str, str]],
+        current_schema: Optional[str],
+    ) -> Tuple[List[ViewSpec], Dict[str, str]]:
+        """The views of a call, with the names the server would truncate truncated (PostgreSQL) and the name each
+        was requested by, refused before anything is registered when two names of the call, or a name and a
+        registered view, are different names for one truncated name."""
+        definitions, requested = self._truncate_pg_identifiers(view_sql, requested_names)
+        specs = parse_view_definitions(
+            definitions,
+            known_tables={k.lower() for k in schemas},
+            indexes=indexes,
+            dialect=self.dialect,
+            plain_views=plain_views,
+            current_schema=current_schema,
+            schemas=schemas,
+        )
+        self._refuse_renamed_views(specs, catalog, requested)
+        return specs, requested
+
+    @staticmethod
+    def _catalog_requested_names(catalog: Mapping[str, Mapping[str, Any]]) -> Dict[str, str]:
+        """Registered view -> the name it was requested by, for the views that are registered under another
+        name (PostgreSQL truncates an over-long name)."""
+        return {name: entry["requested_name"] for name, entry in catalog.items() if entry.get("requested_name")}
+
+    def _rebuild_registered_view(self, view_name: str, entry: Dict[str, Any]) -> None:
+        """Registers the stored definition of a registered view again, under the name it was requested by
+        (the stored text carries the truncated name, which `_refuse_renamed_view` would refuse as another
+        name for the view)."""
+        self.register_view(
+            entry["view_sql"],
+            populate=True,
+            force_rebuild=True,
+            ignore_limitations=self.ignore_limitations,
+            accept_limitations=self._stored_accept(entry),
+            requested_names=self._catalog_requested_names({view_name: entry}) or None,
+        )
+
+    def _refuse_renamed_view(
+        self, view_name: str, registered: Optional[Mapping[str, Any]], requested_name: Optional[str]
+    ) -> None:
+        """PostgreSQL: a view that is registered already is addressed by the name it was requested by (the
+        truncated name when it was requested by that); another spelling of its truncated name is another name."""
+        if self.dialect != Dialect.POSTGRES or registered is None:
+            return
+        recorded = registered.get("requested_name") or view_name
+        asked = requested_name or view_name
+        if recorded != asked:
+            raise _view_name_collision(view_name, recorded, asked, registered=True)
+
+    def _refuse_renamed_views(
+        self, specs: Sequence[ViewSpec], catalog: Dict[str, Dict[str, Any]], requested: Mapping[str, str]
+    ) -> None:
+        """`_refuse_renamed_view` for every view of a call, before anything is registered."""
+        for vs in specs:
+            self._refuse_renamed_view(vs.view_name, catalog.get(vs.view_name), requested.get(vs.view_name))
+
     @_manager_owned_operation("register_view")
     def register_view(
         self,
@@ -3741,6 +3900,7 @@ class MaterializedViewManager:
         indexes: Optional[Sequence[ViewIndexSpec | str | Sequence[str] | Dict[str, Any]]] = None,
         strict: Optional[bool] = None,
         accept_limitations: Optional[Sequence[str]] = None,
+        requested_names: Optional[Mapping[str, str]] = None,
     ) -> MaterializedViewPlan:
         """
         Safely installs or updates one or more materialized views on the connected database.
@@ -3752,6 +3912,13 @@ class MaterializedViewManager:
         None, the manager's ``accept_limitations`` plus the codes stored with
         an installed view of the same name apply. The overridden codes are
         stored with the view.
+
+        PostgreSQL truncates an identifier longer than ``max_identifier_length`` (63 bytes by default). A
+        view whose name was truncated is recorded under the truncated name together with the name it was
+        requested by (``requested_name`` in the catalog); a different requested name that truncates to the
+        same view raises ``ViewNameCollisionError`` instead of replacing it. ``requested_names`` maps a
+        truncated view name to the requested name it is registered under, for a caller that re-registers a
+        view from its stored (already truncated) definition.
         """
         effective_ignore = (
             self.ignore_limitations if ignore_limitations is None else ignore_limitations
@@ -3763,24 +3930,14 @@ class MaterializedViewManager:
             extra_schema_sql=schema_sql,
             exclude_views=list(catalog_for_pv.keys()),
         )
-        if self.dialect == Dialect.POSTGRES:
-            if isinstance(view_sql, str):
-                view_sql = binding.pg_canonicalize_overlong_identifiers(self.conn, view_sql)
-            elif not isinstance(view_sql, ViewSpec):
-                view_sql = [
-                    binding.pg_canonicalize_overlong_identifiers(self.conn, item)
-                    if isinstance(item, str)
-                    else item
-                    for item in view_sql
-                ]
-        specs = parse_view_definitions(
+        specs, requested = self._parse_requested_views(
             view_sql,
-            known_tables={k.lower() for k in schemas},
+            requested_names,
+            schemas=schemas,
+            catalog=catalog_for_pv,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
         sub_plans: List[MaterializedViewPlan] = []
         for vs in specs:
@@ -3796,6 +3953,7 @@ class MaterializedViewManager:
                     effective_ignore=effective_ignore,
                     effective_strict=effective_strict,
                     accept_limitations=accept_limitations,
+                    requested_name=requested.get(vs.view_name),
                 )
             )
         if len(sub_plans) == 1:
@@ -3846,6 +4004,7 @@ class MaterializedViewManager:
         indexes: Optional[Sequence[ViewIndexSpec | str | Sequence[str] | Dict[str, Any]]] = None,
         strict: Optional[bool] = None,
         accept_limitations: Optional[Sequence[str]] = None,
+        requested_names: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
         """
         Declaratively synchronizes a collection of materialized view definitions against
@@ -3881,16 +4040,15 @@ class MaterializedViewManager:
         status: Dict[str, str] = {}
         desired_names: Set[str] = set()
 
-        all_specs = parse_view_definitions(
+        all_specs, requested = self._parse_requested_views(
             view_sqls,
-            known_tables={k.lower() for k in schemas},
+            requested_names,
+            schemas=schemas,
+            catalog=catalog,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
-
         planned: List[Tuple[Any, MaterializedViewPlan, str]] = []
         for v_spec in all_specs:
             plan = self._compile_view(
@@ -3936,6 +4094,7 @@ class MaterializedViewManager:
                     effective_ignore=effective_ignore,
                     effective_strict=effective_strict,
                     compiled_plan=plan,
+                    requested_name=requested.get(v_name),
                 )
                 status[v_name] = "created"
             elif catalog[v_name]["signature_hash"] != sig:
@@ -3950,6 +4109,7 @@ class MaterializedViewManager:
                     effective_ignore=effective_ignore,
                     effective_strict=effective_strict,
                     compiled_plan=plan,
+                    requested_name=requested.get(v_name),
                 )
                 status[v_name] = "updated"
             elif (drift := self._trigger_drift_of(v_name, plan, trigger_drift)) is not None:
@@ -5132,13 +5292,7 @@ class MaterializedViewManager:
             if rebuild_on_schema_drift and (sig != entry["signature_hash"] or has_trigger_drift):
                 # Rebuilt under exactly the acceptance stored with the view
                 # (never a blanket override of per-code limitations).
-                self.register_view(
-                    entry["view_sql"],
-                    populate=True,
-                    force_rebuild=True,
-                    ignore_limitations=self.ignore_limitations,
-                    accept_limitations=self._stored_accept(entry),
-                )
+                self._rebuild_registered_view(v_name, entry)
                 results[v_name] = "rebuilt"
             else:
                 self._repair_view_contents(plan, v_name, schemas=schemas)
@@ -6061,18 +6215,21 @@ class MaterializedViewManager:
         else:
             specs_input = view_sqls
 
+        # The names the server would truncate are truncated as registration truncates them, so a view that is
+        # registered under its requested over-long name compares equal to itself (and another name for the
+        # same truncated name is refused, as registration refuses it).
         plain_views, cur_schema = self._fetch_plain_views(
             extra_schema_sql=schema_sql,
             exclude_views=list(catalog.keys()),
         )
-        all_specs = parse_view_definitions(
+        all_specs, _ = self._parse_requested_views(
             specs_input,
-            known_tables={k.lower() for k in schemas},
+            self._catalog_requested_names(catalog) if view_sqls is None else None,
+            schemas=schemas,
+            catalog=catalog,
             indexes=indexes,
-            dialect=self.dialect,
             plain_views=plain_views,
             current_schema=cur_schema,
-            schemas=schemas,
         )
 
         compiled_plans: List[MaterializedViewPlan] = []
@@ -6919,9 +7076,7 @@ def generate_materialized_view(
                     object_prefix=object_prefix,
                 )
             if eff_dialect == Dialect.POSTGRES and isinstance(view_sql_or_spec, str):
-                view_sql_or_spec = binding.pg_canonicalize_overlong_identifiers(
-                    schema_sql_or_dict, view_sql_or_spec
-                )
+                view_sql_or_spec = truncate_pg_identifiers_of_script(schema_sql_or_dict, view_sql_or_spec)
         else:
             schemas = dict(schema_sql_or_dict)
 

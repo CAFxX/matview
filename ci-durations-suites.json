@@ -1,0 +1,7 @@
+{
+ "python3 test_matview_sync.py --suites 1": 532.0,
+ "python3 test_matview_sync.py --suites 12 --seed-shard 0/2": 266.6,
+ "python3 test_matview_sync.py --suites 12 --seed-shard 1/2": 285.2,
+ "python3 test_matview_sync.py --suites 2-8": 723.1,
+ "python3 test_matview_sync.py --suites 9-11,13,unit": 355.3
+}

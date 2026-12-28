@@ -31,13 +31,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Callable, Optional
 
 import sqlglot
 import sqlglot.errors
 from sqlglot import exp as E
 
-from .engines import Dialect, _sqlglot_dialect
+from .engines import Dialect, UnsupportedMaterializedViewError, _sqlglot_dialect
+from .sql_frontend import parse_sql_ast
 from .logical_ir import ColumnDef
 from .sql_type_text import parse_type_text, type_head_word
 
@@ -63,6 +65,9 @@ class KeyClass:
     # Set when the expression references a column that is not a declared base
     # table column (hidden/internal column or derived-table column).
     missing_column: bool = False
+    # Set when the key is UNKNOWN only because it was held back (`_held_back_newly_admitted_key`), not
+    # because its collation cannot be derived.
+    held: bool = False
 
     @property
     def known(self) -> bool:
@@ -98,15 +103,89 @@ def _child_expressions(node: E.Expr):
         yield child
 
 
+@lru_cache(maxsize=4096)
+def _read_by_the_statement_parser_as_no_expression(sql: str, dialect: Dialect) -> bool:
+    """Whether sqlglot's statement-level reading of ``sql`` (``sqlglot.parse_one``, the only reading before
+    `parse_sql_expression_fragment` existed) is no expression: an unparsed Command (``start``, ``cache``,
+    ``REPLACE(...)``, ``if + 1``), a statement such as ``START TRANSACTION``, or an error. Such a key was refused
+    or kept on the full refresh before the fragment reader admitted it; ``UPPER(NEW.start)`` and ``t.start`` were
+    always read as expressions."""
+    try:
+        return not isinstance(sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect)), E.Condition)
+    except sqlglot.errors.SqlglotError:
+        return True
+
+
+# Column types whose values are numbers, truth values or temporal values: no character collation is involved.
+_MYSQL_NUMBER_OR_TEMPORAL_TYPES = frozenset(
+    "TINYINT SMALLINT MEDIUMINT INT INTEGER BIGINT DECIMAL DEC NUMERIC FIXED FLOAT DOUBLE REAL BIT BOOL BOOLEAN "
+    "YEAR DATE TIME DATETIME TIMESTAMP".split()
+)
+
+
+def _mysql_carries_no_collation(node: E.Expr, resolve: ColumnResolver) -> bool:
+    """True when the value of ``node`` is, by its own top node, a number, a truth value, a temporal value or
+    bytes, whatever its operands are; False when it may be character-valued under a collation: a string
+    function over anything (``REPLACE`` of a number, an ENUM, a SET or a JSON value is a string), a
+    character, ENUM, SET or JSON column, ``||`` (a string concatenation under ``PIPES_AS_CONCAT``), and any
+    node this does not know. The answer is derived from the node and the resolved column type, never from a
+    function's name."""
+    node = node.unnest()
+    if isinstance(node, E.Column):
+        col = resolve(node)
+        if col is None:
+            return False
+        head = type_head_word(col.data_type or "", Dialect.MYSQL)
+        return head in _MYSQL_NUMBER_OR_TEMPORAL_TYPES or mysql_column_is_binary_string(col)
+    return isinstance(node, _PLAIN_NODES) and not isinstance(node, E.Or)
+
+
+def _held_back_newly_admitted_key(key: KeyClass, root: E.Expr, resolve: ColumnResolver, sql: str, dialect: Dialect) -> KeyClass:
+    """``key`` (read from a newly admitted fragment), or UNKNOWN (``held``) when it may be character-valued
+    under a collation.
+
+    Before the fragment reader these keys were refused (MySQL and MariaDB: a ParseError, or the key was kept on
+    the full refresh as unknown); on SQLite the text of an unparsed Command was classified as BINARY text. A
+    character key under a case-insensitive collation is not yet maintained exactly by an algebraic delta (the
+    open P0 in TODO.md: the group keeps a stale spelling), so the reader must not move such a key to one: it
+    stays on the full refresh, announced, until that is fixed.
+
+    MySQL and MariaDB: a key is let through only when its top node is a number, a truth value, a temporal value
+    or a column of such a type (`_mysql_carries_no_collation`); ``REPLACE`` over an INT, ENUM, SET or JSON value
+    is a string too, and a bare ``start`` or ``begin`` character column is as exposed as any character column.
+    SQLite: only a non-BINARY collation matters; a predicate (0, 1 or NULL) carries none. A bare word is held like
+    any other key: its column keeps a stale spelling under NOCASE and RTRIM exactly as a column of any other name
+    does (the open P0), and the reader is what newly admits it.
+    """
+    if dialect == Dialect.SQLITE:
+        held = key.kind == KeyKind.TEXT and key.collation != "BINARY" and not isinstance(root, E.Predicate)
+    else:
+        held = key.known and not _mysql_carries_no_collation(root, resolve)
+    if not held:
+        return key
+    return KeyClass(
+        KeyKind.UNKNOWN,
+        reason=(
+            f"it may be character-valued ({sql.strip()!r}) and is read from text that the SQL parser takes for a "
+            "statement; its key is kept on the full refresh until character keys under a case-insensitive "
+            "collation are maintained exactly (open P0 in TODO.md)"
+        ),
+        held=True,
+    )
+
+
 def classify_sqlite_key(sql: str, resolve: ColumnResolver) -> KeyClass:
     """Collation a SQLite key expression compares under (see module docstring)."""
     try:
-        root = sqlglot.parse_one(sql, read=_sqlglot_dialect(Dialect.SQLITE))
-    except sqlglot.errors.SqlglotError as exc:
+        root = parse_sql_ast(sql, Dialect.SQLITE)
+    except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError) as exc:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
-    return _sqlite_derive(root, resolve)
+    key = _sqlite_derive(root, resolve)
+    if not _read_by_the_statement_parser_as_no_expression(sql, Dialect.SQLITE):
+        return key
+    return _held_back_newly_admitted_key(key, root, resolve, sql, Dialect.SQLITE)
 
 
 def _sqlite_derive(node: E.Expr, resolve: ColumnResolver) -> KeyClass:
@@ -262,12 +341,15 @@ def mysql_binary_string_source(node: E.Expr, resolve: ColumnResolver) -> Optiona
 def classify_mysql_key(sql: str, resolve: ColumnResolver, dialect: Dialect = Dialect.MYSQL) -> KeyClass:
     """Whether a MySQL/MariaDB key expression is character-valued (see module docstring)."""
     try:
-        root = sqlglot.parse_one(sql, read=_sqlglot_dialect(dialect))
-    except sqlglot.errors.SqlglotError as exc:
+        root = parse_sql_ast(sql, dialect)
+    except (sqlglot.errors.SqlglotError, UnsupportedMaterializedViewError) as exc:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed ({exc.__class__.__name__})")
     if root is None:
         return _unknown(f"the expression {sql.strip()!r} cannot be parsed")
-    return _mysql_derive(root, resolve)
+    key = _mysql_derive(root, resolve)
+    if not _read_by_the_statement_parser_as_no_expression(sql, dialect):
+        return key
+    return _held_back_newly_admitted_key(key, root, resolve, sql, dialect)
 
 
 def _combine(parts: "list[KeyClass]") -> KeyClass:

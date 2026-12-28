@@ -1247,6 +1247,17 @@ With sqlglot older than 30.34 a PostgreSQL `U&"..."` identifier is refused (that
 parser reads it as a bitwise AND): write it as an ordinary quoted identifier, or
 upgrade sqlglot.
 
+PostgreSQL cuts an identifier longer than `max_identifier_length` (63 bytes by
+default, at a character boundary), so two view names that differ only after
+that point are one view. matview records the name a view was requested by and
+refuses the second name with `ViewNameCollisionError`, naming both, instead of
+letting it replace the first: in one call, against a registered view, and when
+another session registered the colliding name between two views of the same
+call. The remedy is in the message: name the view by the name it was requested
+by (or by its truncated name to drop or repair it), or `drop_view()` it first
+to register another view under the other name; two new views need names that
+differ within their first 63 bytes.
+
 ### Initial population and backfill
 
 By default `--apply` populates the view with one `INSERT ... SELECT` in the same
