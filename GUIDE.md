@@ -1606,12 +1606,90 @@ Requirements and behaviour:
   within noise, at 2000 bytes). Such tables are named in the `diff`
   performance notes (`sqlite_table_shape`); opt out with
   `--no-sqlite-without-rowid` (every table then keeps its rowid).
+- **Column affinity and collation.** A comparison converts its operands by the
+  affinity of the *columns* in it and a collation decides which values are equal,
+  so `WHERE g = 5` selects other rows on a `TEXT` column than on a column without
+  affinity. Every column of the materialized view has the affinity and the
+  collation SQLite reports for the same column of the original view (registration
+  binds the view and checks the installed reader view against it; a difference
+  fails the registration). A column that is a base column, a `CAST` to `INTEGER`
+  or `TEXT`, or a compound of them is stored in a column declared with its
+  affinity (`INT`, `TEXT`, `REAL`, `NUMERIC`, `BLOB`) and collation, which converts
+  nothing because the live view returns what that affinity makes of it already. A
+  `CAST` to `REAL` or `NUMERIC` is stored without an affinity and the reader view
+  reads it as `CAST(column AS REAL|NUMERIC)` (a table column of that affinity would
+  convert what is written: `-0.0` becomes `0.0`, an integral REAL an integer under
+  `NUMERIC`; the cast changes a value that is the result of one no further). A
+  column of no affinity (an aggregate, an expression) is stored as before and read
+  as `+column`, which keeps the value and drops the affinity. An index on a column
+  the reader reads through such an expression is created on the expression
+  (`(+column)`, `(CAST(column AS NUMERIC))`), which SQLite uses for `=`, ranges,
+  `ORDER BY` and `MIN`/`MAX` like an index on the column (measured on 10,000 rows:
+  an equality read costs 19 steps through the reader, 17 on the bare column).
+  The maintenance compares as the original does: a trigger's `NEW.g` has no
+  affinity, so `NEW.g = 5` is rewritten to convert `5` as the `TEXT` column would
+  (a comparison, an `IN` list or a `BETWEEN` whose conversions already are the
+  original's, such as a join on two `INTEGER` columns or `u.k IN (NEW.lo, NEW.hi)`,
+  is left alone, so the index on the column stays usable; one that needs a
+  conversion the engine would not make, such as `INTEGER` against `TEXT`, reads the
+  column behind a unary plus, which no index serves, and keeps the collation the
+  original compared by; a join of a `TEXT` column to a column without a declared
+  type is the exception, probed as `t.g = NEW.x AND typeof(NEW.x) NOT IN ('integer', 'real')`,
+  which an index of `t.g` serves and which is the original's comparison), and a stored
+  aggregate keeps none under `HAVING COUNT(*) > '1'`. The rewrite changes only the
+  comparisons: every other part of the expression (a `CAST` to any type name, any
+  function) is printed as the user wrote it, and a collation is never named with a
+  `COLLATE` of the rewrite's own, which would be seen by the expression around
+  the comparison. Row values (`(a, b) = (1, 2)`, `IN`, `BETWEEN`, `CASE`) are
+  compared element by element, as SQLite does (a list of rows `IN ((1, 2), (x, 3))`
+  is compared by the affinities of its last row, so a list with a column or a `CAST` among its
+  values is refused); `x IS [NOT] TRUE`, `FALSE`, `(y IN ())`
+  and `(y NOT IN ())` (also `IS [NOT] DISTINCT FROM`, through parentheses and
+  `COLLATE`; the parser reads the last two as the constants 0 and 1, the keywords)
+  test the truth of `x` and are not rewritten. A comparison is refused with a
+  remedy when the maintenance cannot read the carried operand as the original does:
+  an operand whose affinity only the engine knows (a subquery, a row value
+  compared with a subquery), an explicit `COLLATE` inside an expression, or an
+  operand of more than 400 syntax nodes that the conversion would repeat
+  (comparisons nested more than three deep: move the inner expression into a
+  generated column of the table), or operators written without parentheses
+  that sqlglot, which reads the view, ranks otherwise than SQLite (`a = x BETWEEN 0
+  AND 9` is `(a = x) BETWEEN 0 AND 9` for SQLite; write the grouping). The ranking
+  is SQLite's own table, checked against the engine for every pair of operators
+  (`test_sqlite_expression_fidelity`). A join condition the group probe cannot
+  rewrite leaves the probe unscoped, so every group is recomputed.
+  A compound `SELECT` whose arms compare by different affinities (columns of
+  different affinities, or a column next to a literal or an expression, which has
+  none: `SELECT i FROM t UNION ALL SELECT 5 FROM u`) has no affinity, or the first
+  arm's, in SQLite 3.44 and later, and a filter on it is answered by the plan (a
+  filter pushed into the arms compares by each arm's affinity: `c = '5'` finds
+  nothing in the literal arm, and everything through a `LIMIT -1` barrier); the
+  materialized view stores the column under the column's affinity, which is the
+  second of those answers, and says so at registration
+  (`SQLITE_COMPOUND_AFFINITY_PLAN_DEPENDENT`; `CAST` the arms to one type to make
+  every plan agree). Arms that cannot be stored under any affinity (an
+  `INTEGER` column next to a `REAL` one: no table column keeps every value) are
+  refused with a remedy (`CAST` or `+` the arms), and so is any mixed compound
+  before SQLite 3.44, which gives the column the affinity of the first arm. SQLite
+  before 3.44 reports no type for a `CAST` or for a column declared `BLOB` or
+  without a type: registration then reads the affinity from a table created from
+  the view, and tells such a column from an expression by its source (a source it
+  cannot trace is refused).
+  The column of a `USING` or `NATURAL` join behind a `RIGHT` or `FULL` JOIN is the
+  `COALESCE` of the joined columns, which no affinity converts: SQLite 3.54 types it
+  as the first table's column, 3.46 as none. Over columns of different affinities
+  (`REAL` and `INTEGER`) no table column keeps every value (a `REAL` one holds the
+  other table's 5 as 5.0), so it is refused where the engine types it, with the
+  remedy of writing `COALESCE(a.p, b.p)` and an `ON` join.
 - **STRICT backing tables (opt-in).** `--sqlite-strict-backing` declares a table
   STRICT only when every column's value type is fixed by the plan: no-affinity
   `BLOB` columns become `ANY` (same semantics), maintained counters and `COUNT`
-  outputs `INTEGER`, `__mv_pk` `TEXT`. STRICT raises on a wrong-typed value and an
+  outputs `INTEGER`, `__mv_pk` `TEXT`, and an output column with an `INTEGER`,
+  `TEXT` or `REAL` affinity that way too when every table the view reads is STRICT
+  (such a column holds nothing but that type). STRICT raises on a wrong-typed value and an
   error in a maintenance trigger aborts the user's statement, so a table with a
-  column copied from a base table (whose plain column may hold any storage class)
+  column copied from a base table that is not STRICT (whose plain column may hold
+  any storage class)
   or with a `SUM`/`AVG`/`VAR` accumulator (a REAL or INTEGER source column may
   hold TEXT, which the aggregate folds in) stays non-STRICT, and the `diff`
   notes say so. Tested with ill-typed source data. The

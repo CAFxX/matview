@@ -103,7 +103,7 @@ CREATE TABLE __matview_wp_customer_order_stats (
 
 ```sql
 CREATE TABLE __matview_store_customer_order_stats (
-    customer_id BLOB NOT NULL,
+    customer_id INT NOT NULL,
     order_count BIGINT NOT NULL DEFAULT 0,
     paid_orders BIGINT NOT NULL DEFAULT 0,
     currencies BIGINT NOT NULL DEFAULT 0,
@@ -128,9 +128,13 @@ CREATE INDEX __matview_idx_customer_order_stats__dist_currencies__val
 
 ```sql
 CREATE VIEW customer_order_stats AS
-SELECT customer_id, order_count, paid_orders, currencies
+SELECT
+    customer_id,
+    +order_count AS order_count,
+    +paid_orders AS paid_orders,
+    +currencies AS currencies
 FROM __matview_store_customer_order_stats
-WHERE order_count >= 2;
+WHERE +(order_count) >= 2;
 ```
 
 </details>
@@ -202,11 +206,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_bu</code> BEFORE UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_bu</code> BEFORE UPDATE OF customer_id, "status", currency, cancelled_at, id, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_stats__orders_bu
-BEFORE UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid
+BEFORE UPDATE OF customer_id, "status", currency, cancelled_at, id, rowid, _rowid_, oid
     ON orders
 FOR EACH ROW
 BEGIN
@@ -371,21 +375,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_au</code> AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_customer_order_stats__orders_au</code> AFTER UPDATE OF customer_id, "status", currency, cancelled_at ON orders FOR EACH ROW (maintains <code>customer_order_stats</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_customer_order_stats__orders_au
-AFTER UPDATE OF id, customer_id, "status", currency, cancelled_at, rowid, _rowid_, oid
-    ON orders
+AFTER UPDATE OF customer_id, "status", currency, cancelled_at ON orders
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.customer_id = NEW.customer_id COLLATE BINARY
             AND typeof(OLD.customer_id) = typeof(NEW.customer_id)
             AND NOT (typeof(OLD.customer_id) = 'real' AND OLD.customer_id = 0.0)

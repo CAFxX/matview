@@ -1030,7 +1030,7 @@ class TestIntegerOverflow(ExactAssertions):
             conn = sqlite3.connect(":memory:")
             MaterializedViewManager.configure_sqlite_connection(conn)
             conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, x)")
-            conn.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY, g INT, x INTEGER)")
+            conn.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY, g INT, x)")  # the arms of a compound select agree on the affinity of x
             conn.execute("INSERT INTO t VALUES (2, 2, -1), (6, 2, 4611686018427387903)")
             conn.execute("INSERT INTO t2 VALUES (7, 2, -9223372036854775808)")
             conn.commit()
@@ -2223,7 +2223,7 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, g INTEGER);\n"
             "CREATE TABLE t2 (id INTEGER PRIMARY KEY, g BLOB);"
         )
-        view_u = "SELECT g FROM t1 UNION SELECT g FROM t2"
+        view_u = "SELECT +g FROM t1 UNION SELECT +g FROM t2"  # +: the arms agree on the (no) affinity
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema_u)
         _install(conn, "v", view_u, schema_u)
@@ -2437,7 +2437,7 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
         conn.close()
 
         # 5. Compound expression starting/ending with quotes in UNION must still canonicalize
-        view_qexpr = "SELECT '1' + '0.0' AS g FROM t1 UNION SELECT g FROM t2"
+        view_qexpr = "SELECT '1' + '0.0' AS g FROM t1 UNION SELECT +g FROM t2"
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema_set)
         _install(conn, "v", view_qexpr, schema_set)
@@ -2463,7 +2463,7 @@ class TestSqliteStorageClassAndGroupKeyExactness(ExactAssertions):
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, g INTEGER);\n"
             "CREATE TABLE t2 (id INTEGER PRIMARY KEY, g BLOB);"
         )
-        view_t3 = "SELECT g FROM t1 UNION SELECT g FROM t2 ORDER BY g"
+        view_t3 = "SELECT +g AS g FROM t1 UNION SELECT +g FROM t2 ORDER BY g"
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema_t3)
         _install(conn, "v", view_t3, schema_t3)

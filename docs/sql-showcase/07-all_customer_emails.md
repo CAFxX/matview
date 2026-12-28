@@ -90,7 +90,7 @@ CREATE TABLE __matview_wp_all_customer_emails (
 ```sql
 CREATE TABLE __matview_store_all_customer_emails (
     __mv_pk TEXT NOT NULL PRIMARY KEY,
-    email BLOB,
+    email TEXT,
     __mv_row_count BIGINT NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 ```
@@ -175,11 +175,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_bu</code> BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_bu</code> BEFORE UPDATE OF email, id, rowid, _rowid_, oid ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__current_customers_bu
-BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON current_customers
+BEFORE UPDATE OF email, id, rowid, _rowid_, oid ON current_customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_all_customer_emails (probe_key)
@@ -308,20 +308,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_au</code> AFTER UPDATE OF id, email, rowid, _rowid_, oid ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__current_customers_au</code> AFTER UPDATE OF email ON current_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__current_customers_au
-AFTER UPDATE OF id, email, rowid, _rowid_, oid ON current_customers
+AFTER UPDATE OF email ON current_customers
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.email IS NEW.email COLLATE BINARY
             AND typeof(OLD.email) = typeof(NEW.email)
             AND NOT (typeof(OLD.email) = 'real' AND OLD.email = 0.0)
@@ -441,11 +436,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_bu</code> BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_bu</code> BEFORE UPDATE OF email, id, rowid, _rowid_, oid ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__archived_customers_bu
-BEFORE UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers
+BEFORE UPDATE OF email, id, rowid, _rowid_, oid ON archived_customers
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_all_customer_emails (probe_key)
@@ -574,20 +569,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_au</code> AFTER UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_all_customer_emails__archived_customers_au</code> AFTER UPDATE OF email ON archived_customers FOR EACH ROW (maintains <code>all_customer_emails</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_all_customer_emails__archived_customers_au
-AFTER UPDATE OF id, email, rowid, _rowid_, oid ON archived_customers
+AFTER UPDATE OF email ON archived_customers
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.email IS NEW.email COLLATE BINARY
             AND typeof(OLD.email) = typeof(NEW.email)
             AND NOT (typeof(OLD.email) = 'real' AND OLD.email = 0.0)

@@ -368,6 +368,8 @@ class TestSqlAlchemyConnectivityAndIntrospection(unittest.TestCase):
             "CREATE VIEW v_sq_cast AS SELECT id, CAST(x AS NUMERIC) AS c FROM t;",
             dialect=ms.Dialect.SQLITE,
         )
+        # a CAST to NUMERIC is stored without an affinity (a NUMERIC column would convert what the CAST returns)
+        # and read back through the CAST
         self.assertIn("c BLOB", sq_plan.backing_table_ddl)
         # CAST(... AS UNSIGNED) is MySQL-family syntax. The live view's column is a
         # nullable BIGINT UNSIGNED (verified natively: information_schema.COLUMNS

@@ -15,6 +15,7 @@ from sqlglot.tokenizer_core import TokenizerCore
 
 from .engines import (
     AggFunc,
+    ASCII_UPPER,
     ascii_fold,
     DEFAULT_OBJECT_PREFIX,
     Dialect,
@@ -74,6 +75,7 @@ def _is_word_or_ident_token(tk: Any) -> bool:
 try:
     from sqlglot.dialects.mysql import MySQL as _SQLGlotMySQL
     from sqlglot.dialects.dialect import Dialect as _SQLGlotDialectBase
+    from .sqlite_dialect import SQLite as _MatviewSQLite
 
     class _MySQLDialect(_SQLGlotMySQL):
         class Tokenizer(_SQLGlotMySQL.Tokenizer):
@@ -89,6 +91,7 @@ try:
                 ),
             }
 
+    _SQLGlotDialectBase.classes["sqlite"] = _MatviewSQLite
     _SQLGlotDialectBase.classes["mysql"] = _MySQLDialect
     _SQLGlotDialectBase.classes["mariadb"] = _MySQLDialect
 except Exception:
@@ -199,6 +202,26 @@ def _command_free_tokenize(sql: str, sg_read: str) -> List[Any]:
         tokenizer_cls = _CommandFreeTokenizer
         _COMMAND_FREE_TOKENIZER_CLASSES[sg_read] = tokenizer_cls
     return tokenizer_cls(dialect=sg_read).tokenize(sql)
+
+
+# A table constraint of a CREATE TABLE starts with one of these keywords; any other first token of a column
+# definition is the column's name, whatever sqlglot's tokenizer calls the word (``comment``, ``format`` and
+# ``first`` are keyword tokens, not identifiers, yet SQLite accepts them as bare column names).
+_TABLE_CONSTRAINT_TOKENS = frozenset({
+    SQLGlotTokenType.PRIMARY_KEY,
+    SQLGlotTokenType.CONSTRAINT,
+    SQLGlotTokenType.UNIQUE,
+    SQLGlotTokenType.FOREIGN_KEY,
+})
+_TABLE_CONSTRAINT_WORDS = frozenset({"PRIMARY", "CONSTRAINT", "UNIQUE", "CHECK", "FOREIGN"})
+
+
+def _starts_table_constraint(first_token: Any) -> bool:
+    """Whether the first token of a CREATE TABLE element starts a table constraint (``PRIMARY KEY (...)``) rather
+    than a column definition. A quoted identifier is always a name."""
+    return first_token.token_type in _TABLE_CONSTRAINT_TOKENS or (
+        first_token.token_type != SQLGlotTokenType.IDENTIFIER and first_token.text.upper() in _TABLE_CONSTRAINT_WORDS
+    )
 
 
 def _tokenize_sql(
@@ -905,13 +928,24 @@ def build_create_view_sql(
     derived table is not updatable or insertable.
     """
     sg_dialect = _sqlglot_dialect(dialect)
-    proj_nodes = [parse_sql_ast(expr, dialect=dialect) for expr in select_exprs]
+
+    def parse(sql: str) -> sqlglot_exp.Expr:
+        if dialect != Dialect.SQLITE:
+            return parse_sql_ast(sql, dialect=dialect)
+        # sqlglot's SQLite reads the type of a CAST as its own (``STRING`` is ``TEXT``, ``DATE`` and ``JSON`` are calls of
+        # functions) and prints that, which is another expression for the engine (``CAST('1' AS STRING)`` has the NUMERIC
+        # affinity): the fragments are read with the types and the functions as they were written
+        from .sqlite_expression import parse_expression
+
+        return parse_expression(sql)
+
+    proj_nodes = [parse(expr) for expr in select_exprs]
     source: sqlglot_exp.Expr = _ast_table_expr(from_table, dialect)
     if derived_source:
         source = sqlglot_exp.select(sqlglot_exp.Star()).from_(source).subquery(alias=source.this.copy())
     query = sqlglot_exp.select(*proj_nodes).from_(source)
     if where_sql:
-        query = query.where(parse_sql_ast(where_sql, dialect=dialect))
+        query = query.where(parse(where_sql))
     props = None
     if algorithm:
         props = sqlglot_exp.Properties(
@@ -1780,11 +1814,12 @@ def _sqlite_type_affinity(declared_type: str) -> str:
     """SQLite column affinity of a declared type (datatype3.html section 3.1).
 
     The rules apply in order: "INT" -> INTEGER; "CHAR", "CLOB" or "TEXT" ->
-    TEXT; "BLOB", "ANY" (STRICT table), or no type -> BLOB; "REAL", "FLOA" or
+    TEXT; "BLOB", "ANY" (STRICT table; ``_sqlite_column_affinity`` for a table
+    that is not), or no type -> BLOB; "REAL", "FLOA" or
     "DOUB" -> REAL; otherwise NUMERIC. For example "POINT REAL" has INTEGER
     affinity ("INT" in "POINT"), and "FLOATING POINT" has INTEGER affinity too.
     """
-    t = (declared_type or "").upper()
+    t = (declared_type or "").translate(ASCII_UPPER)
     if "INT" in t:
         return "INTEGER"
     if "CHAR" in t or "CLOB" in t or "TEXT" in t:
@@ -1794,6 +1829,15 @@ def _sqlite_type_affinity(declared_type: str) -> str:
     if "REAL" in t or "FLOA" in t or "DOUB" in t:
         return "REAL"
     return "NUMERIC"
+
+
+def _sqlite_column_affinity(declared_type: str, strict: bool) -> str:
+    """The affinity of a column of a table of the given kind: a STRICT table keeps whatever ``ANY`` holds as it is (no
+    conversion, like BLOB), any other table gives ``ANY`` the NUMERIC affinity (datatype3.html: a type name that
+    matches no rule is NUMERIC)."""
+    if not strict and (declared_type or "").strip().upper() == "ANY":
+        return "NUMERIC"
+    return _sqlite_type_affinity(declared_type)
 
 
 def _extract_declared_types_and_sanitized_ddl(

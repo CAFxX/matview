@@ -132,19 +132,21 @@ class IntegerProvabilityBase(unittest.TestCase):
     # 1e308 + 1e308 - 1e308 is inf or 1e308 depending on the order the plan reads the rows (an index changes it).
     SEED_REAL = "INSERT INTO t (id, g, v, w, s) VALUES (1, 'a', 1, 1e308, 'x'), (3, 'a', 2, 1e308, 'y')"
 
-    def assert_refused_or_exact(self, select: str, setup: Any = None) -> None:
+    WRITES = ("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, -1e308, 'z')", "CREATE INDEX ix ON t (g, w DESC)")
+
+    def assert_refused_or_exact(self, select: str, setup: Any = None, seed: str = "", writes: Sequence[str] = WRITES) -> None:
         """Refusing the view is right, and so is an exact result through a write and a plan change; a registered
         view that diverges from the live view (a REAL column read as an integer: its sum depends on the plan) is the
         bug. ``setup`` prepares the connection (application functions) before registration; a registration that
         fails for any other reason is a refusal."""
-        conn = self.conn(PLAIN, seed=self.SEED_REAL)
+        conn = self.conn(PLAIN, seed=seed or self.SEED_REAL)
         if setup is not None:
             setup(conn)
         try:
             plan = _register(conn, select)
         except Exception:
             return
-        for statement in ("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, -1e308, 'z')", "CREATE INDEX ix ON t (g, w DESC)"):
+        for statement in writes:
             conn.execute(statement)
             conn.commit()
         self.assertEqual(_rows(conn, f"SELECT * FROM {plan.db_view_name}"), _rows(conn, select), select)
@@ -638,6 +640,28 @@ class TestApplicationFunctionsUnderEveryName(IntegerProvabilityBase):
                     conn.commit()
 
                 self.assert_refused_or_exact(select, setup)
+
+    def test_a_call_in_the_text_of_an_inlined_plain_view_is_not_trusted_by_the_name_that_sqlglot_renders(self) -> None:
+        """The text matview maintains a view from is regenerated when a plain view is inlined, and sqlglot renames
+        ``char_length`` to the built-in ``LENGTH`` when it renders: an application function of that name (here the
+        identity, which returns the REAL 1e16) must not be read as the integer-valued built-in, however the outer text
+        calls ``LENGTH`` itself (seventh review: the count of trusted names in the outer text does not tell the two
+        apart) or casts the result (a CAST type is sqlglot's rendering, too): refused, or equal to the live view (1e16)."""
+
+        def setup(conn: sqlite3.Connection) -> None:
+            conn.create_function("char_length", 1, lambda a: a, deterministic=True)
+            conn.execute("CREATE VIEW v0 AS SELECT g, s, char_length(w) AS n FROM t")
+            conn.commit()
+
+        for select in (
+            "SELECT g, SUM(n) AS s FROM (SELECT g, n, LENGTH(s) AS q FROM v0) AS d GROUP BY g",
+            "SELECT g, SUM(CAST(n AS INTEGER)) AS s FROM v0 GROUP BY g",
+        ):
+            with self.subTest(select=select):
+                self.assert_refused_or_exact(
+                    select, setup, seed="INSERT INTO t (id, g, v, w, s) VALUES (1, 'b', 1, 2, 'x')",
+                    writes=("INSERT INTO t (id, g, v, w, s) VALUES (2, 'a', 3, 1e16, 'zz')",),
+                )
 
     def test_a_plain_view_over_built_ins_registers_when_nothing_is_replaced_but_is_not_trusted(self) -> None:
         # the inlined text is sqlglot's rendering, never the user's: its calls are not trusted, whatever they are

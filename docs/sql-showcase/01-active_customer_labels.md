@@ -96,7 +96,7 @@ CREATE TABLE __matview_store_active_customer_labels (
 
 ```sql
 CREATE VIEW active_customer_labels AS
-SELECT id, display_name, region
+SELECT id, +display_name AS display_name, +region AS region
 FROM __matview_store_active_customer_labels;
 ```
 

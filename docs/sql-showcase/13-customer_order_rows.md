@@ -96,10 +96,10 @@ CREATE TABLE __matview_wp_customer_order_rows (
 
 ```sql
 CREATE TABLE __matview_store_customer_order_rows (
-    customer_id BLOB,
-    name BLOB,
-    order_id BLOB,
-    amount BLOB
+    customer_id INT,
+    name TEXT,
+    order_id INT,
+    amount INT
 );
 ```
 

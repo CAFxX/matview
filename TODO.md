@@ -38,9 +38,6 @@ Plan from the structural review of 2026-12-07 (`bd57aa1b`): the engine binds the
 
 ### M1 findings: real current defects (confirmed against the live view; pinned in `test_binding.py::KnownModelDefects`)
 
-- [ ] **P1 SQLite column affinity**: MV columns are declared BLOB (no affinity) where the live view's column has the base column's affinity, and vice versa, so a filtered read (`WHERE a_id = '5'`) returns different rows. M2 remainder (SQLite is not bound yet). Repros (SQLite 3.x stdlib, every Python cell): `t(g TEXT)` with rows `'5'` and `'05'`, view `SELECT g, MAX(v) FROM t GROUP BY g`: `WHERE g = 5` returns `[]` on the MV and `('5', 1)` live, `WHERE g > 4` also returns the `'05'` row on the MV only (the group key column is `BLOB`, the live one `TEXT`); `SELECT COUNT(*) c`: `WHERE c = '3'` returns `(3,)` on the MV and `[]` live (MV `INTEGER`, live none); `SELECT TOTAL(x) s`: `WHERE s = '3'` returns `(3.0,)` on the MV and `[]` live (MV `REAL`, live none). Pinned as strict expected failures: `test_oracle_adversarial_boundaries.py::SqliteResultAffinityTests` (`test_grouping_key_keeps_the_affinity_of_its_column`, `test_count_has_no_affinity`, `test_total_has_no_affinity`); remove the marker with the fix.
-  - Read-path cost of the same `BLOB` key (hunt 2026-12-24, SQLite 3.55.0, showcase `03-customer_order_stats` at 100k rows): a join from the base table, `SELECT o.id, v.order_count FROM orders AS o JOIN customer_order_stats AS v ON v.customer_id = o.customer_id WHERE o.id BETWEEN 500 AND 520`, cannot use the store's primary key (the comparison applies `INTEGER` affinity to a `BLOB` column) and scans the store: 3.8 ms, against 13 us for the same join written `v.customer_id = +o.customer_id` (`SEARCH .. USING PRIMARY KEY`). A fix that restores the live affinity with a `CAST` in the reader view would keep this scan; the store column itself needs the live affinity.
-- [ ] **P1 SQLite algebraic (Tier 1) inner joins lose the trigger row's column affinity** (SQLite 3.46.1; `a JOIN b` is wrong on master too): `CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, x INTEGER) STRICT; CREATE TABLE b(id INTEGER PRIMARY KEY, k ANY, g TEXT) STRICT; INSERT INTO b VALUES (1, '1', 'x');` view `SELECT b.g, COUNT(a.x) AS n FROM a JOIN b ON a.k = b.k GROUP BY b.g`, then `INSERT INTO a VALUES (1, 1, 5)`: the view holds no row, the live view `('x', 1)`. Cause: the delta inlines the trigger row as `WHERE NEW.k = b.k`, and a trigger row reference carries no affinity, so the INTEGER-versus-ANY comparison does not convert the text '1'. The group-scoped (outer join) strategy is fixed: its trigger row is a derived table whose second `UNION ALL` arm reads the table (`_trigger_row_derived_table`). Fix: do not inline on SQLite when the compared columns differ in affinity (use the derived row), or inline through that row. The randomized differential `test_sqlite_random_join_key_collation_and_affinity_mixes_match_live_view` generates outer joins only until this is fixed; extend it to inner-only joins with the fix.
 - [ ] **SQLite: group-scoped join views whose ON columns have different collations keep the O(store) correlated predicate** (SQLite 3.46.1 and 3.51.1): SQLite mis-plans a join that compares one column under two collations (probably an automatic index probed under the other one): `a LEFT JOIN b ON a.k = b.k INNER JOIN c ON b.k = c.k` with `b.k TEXT COLLATE NOCASE` (binary `a.k`, `c.k`) misses a row when the single-row derived table of the trigger row is the outer loop (raw SQL `SELECT count(*) FROM a JOIN b ON a.k = b.k JOIN (SELECT 'b' AS k) d ON b.k = d.k` returns 0 where `JOIN c` returns 1; fixed in SQLite 3.54.1). The key-set predicate (O(1) per write) is therefore used only when every column the ON conditions read has one collation (`_tier2_on_collations_uniform`); mixed ones keep the correlated predicate, exact but O(store) per write. Fix: probe the join through its real indexes only, or detect the unsafe plan, so that mixed-collation views keep O(1) writes.
 - [ ] **P1 Unaliased expression columns are renamed `col_N`** on every engine; the live view names them `?column?`/`count` (PostgreSQL), by source text (SQLite, MySQL/MariaDB) or `Name_exp_N` (MySQL/MariaDB, > 64 characters). M2 (names from the bound view).
 
@@ -555,6 +552,55 @@ Generated against hand-written triggers (focus 9) on `master` 1fc6458: showcase 
   - Expected: one write per emptied row. Do the delete first, guarded on the last member (`DELETE .. WHERE key = .. AND cnt = 1`, then `UPDATE .. SET cnt = cnt - 1 WHERE key = ..`, which then matches nothing), or on PostgreSQL route the emptied keys out of the upsert's delta (see the P2 PostgreSQL per-statement item, part (b)).
   - Exactness constraint: on SQLite and MySQL/MariaDB the representative refresh that follows must still run when the group survives.
   - Test: per-shape write-count assertions (row changes, `pg_stat_xact_user_tables`, `Handler_*`) for emptying a group, together with the existing differentials.
+
+## B12b round 8b findings (2026-12-25)
+
+Found by `KeywordColumnNamesTest` (`test_sqlite_result_affinity.py`) while fixing the over-refusal of a column named like a sqlglot keyword. Both predate that fix.
+
+### P2
+
+- [ ] **B12b-8b-01 SQLite 3.46.1 (master and `fix/b12b`): a column named `current_user` registers and breaks writes to its table; the stored column is named `col_1` instead.**
+  - Repro: `CREATE TABLE ta (id INTEGER PRIMARY KEY, current_user INTEGER, src INTEGER, v INTEGER)`, register `SELECT id, current_user FROM ta`, then `INSERT INTO ta VALUES (3, 5, 5, 3)`.
+  - Observed: registration succeeds, the view's columns are `id, col_1` (the live view's are `id, current_user`) and the INSERT fails with `no such column: current_user`.
+  - Expected: the view's columns are the live view's, and a write to `ta` succeeds; or the registration is refused naming the column.
+  - Cause to confirm: sqlglot parses the bare word as the function `CURRENT_USER`, an expression with no name, so the planner treats the column as one.
+  - Test: `UNSUPPORTED_KEYWORD_COLUMNS` in `test_sqlite_result_affinity.py` fails when it is fixed.
+
+### P3
+
+- [ ] **B12b-8b-02 SQLite (`fix/b12b` only): a view over a column named `tablesample` (aliased or qualified) fails with an `IndexError` from `sqlite_expression.parse_expression`; master raises sqlglot's `ParseError`.**
+  - Repro: `CREATE TABLE ta (id INTEGER PRIMARY KEY, tablesample INTEGER, src INTEGER, v INTEGER)`, register `SELECT id, src AS tablesample FROM ta`.
+  - Expected: a registration or an explicit refusal, never an internal error (`SELECT tablesample` does not parse as an expression in sqlglot, so `.expressions[0]` is empty).
+  - Test: the same view in `KeywordColumnNamesTest` once the word is handled.
+
+## B12b round 8c findings (2026-12-25)
+
+From the independent review of `fix/b12b` at `2008425c` (journal `docs/provenance/journal/2026-12-22-b12-sqlite-affinity.md`, Round 8c) and the matrix of the CAST fix. None blocks the branch; the review's claims were not given a second adversarial check unless said so.
+
+### P1
+
+- [ ] **B12b-8c-01 SQLite (master and `fix/b12b`, 3.40.1, 3.46.1, 3.54.1): `x UNION CAST(i AS REAL)` where `x` is a BLOB column stores the integer 5 where the live view returns the real 5.0, and which one it stores depends on the order of the writes.**
+  - Repro: `CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB, i INTEGER)`, register `SELECT b AS c0 FROM t UNION SELECT CAST(i AS REAL) FROM t`, insert `(1, 5, NULL)` then `(2, NULL, 5)`; with the two inserts in the other order the stored value is the real. Same with `DOUBLE`, `FLOAT`, `DOUBLE PRECISION` as the type, and found by `CastTypeNameTests` (`test_sqlite_result_affinity.py`) with the `UNION` x BLOB cell excluded from `cast_compound_jobs` until this is fixed.
+  - Observed: `SELECT c0, typeof(c0) FROM mv` gives `(5, 'integer')`, the live view `(5.0, 'real')` in both orders (the live view is the oracle; values equal by comparison and different in storage class).
+  - Expected: the stored value is the one the live view returns, or the compound is refused with a remedy (CAST the other arm).
+  - Test: put `UNION` x `gb` back in `cast_compound_jobs`.
+  - Related, not triaged (3.40.1, master also wrong; the generator `gg.py` of the round-8 review, seeds 2400, 14970 and 22985 of its `comp` shape, 2,000 compound views run): a compound that differs from the live view in the storage class of a value (`EXCEPT` and `UNION` arms; 22985: live `5.0` real, stored `5` integer). Probably the same cause.
+
+- [ ] **B12b-8c-02 SQLite (`fix/b12b`; master fails the same way for `j -> '$.'` and `j -> k`): a user's own INSERT/UPDATE on a base table fails ('bad JSON path', 'malformed JSON') because a trigger evaluates a group or window key for a row that the view's WHERE or join excludes.**
+  - Repro: a window view `PARTITION BY j -> '$x'` with `WHERE n > 0`, then `INSERT` with `j = '{"a":5}'`, `n = -1`. 4 more generated cases on 3.54.1, among them `LEFT JOIN ... GROUP BY x.j || (y.n ->> 'a'), y.id` with malformed JSON (fails on master once `y.id` is dropped).
+  - Expected: the write succeeds (the row is not in the view).
+  - Fix idea: `CASE WHEN <view WHERE on NEW/OLD> THEN <key> END` in the window trigger; hand-patched it was exact on 7,500 of 7,500 steps on each of 3 versions. Joins (the same on the ON condition) not tried.
+
+### P2
+
+- [ ] **B12b-8c-03 Test gaps of round 8 (the shipped code is right; the faults survive):** HAVING with a different CAST type than the key (a fold to nothing survives); `t.b NOT IN u` in `test_not_in_is_printed_as_written_whatever_follows_it` (use a one-column table: the fault that prints it as `NOT IN ()` survives); a parenthesised left operand `(a + 1) ->> b`; a NATURAL chain where only the second and third source share a column; the dialect's import-time check with one arrow misplaced, and that it is called. The reviewer's fault injection killed 14 of 25 faults.
+
+### P3
+
+- [ ] **B12b-8c-04 SQLite (loud, `fix/b12b` vs master): a column named `true`, `false`, `current_date` or `current_timestamp` is refused in shapes master registers** (10 cases of the 3,108 of the keyword-name sweep are still refused, 6 of them for plain names too). Expected: registered or refused with the name in the message.
+- [ ] **B12b-8c-05 SQLite (`fix/b12b`): `CAST(x AS ANY)` leaves `register_view` as sqlglot's `ParseError` ("Expected TYPE after CAST") instead of a typed refusal** (from the matrix of `CastTypeNameTests`, 3.40.1, 3.46.1, 3.54.1; master not checked). SQLite accepts the name (NUMERIC affinity in a table that is not STRICT). Expected: registered, or a typed refusal naming the type.
+- [ ] **B12b-8c-06 SQLite (master too): sqlglot reads `f(j -> 'a')` as a `Lambda`;** no wrong view found.
+- [ ] **B12b-8c-07 Audit: other readers of the type of a CAST on SQLite** (`dialects/comparison_class.py` `_of_data_type(node.to)`, `planner.py` `_CAST_TYPED_DTYPES`) take the type sqlglot reads, not the name as written (`CAST(x AS STRING)` is NUMERIC in SQLite, not text); the affinity of a CAST in `sqlite_affinity.py` reads the name as written since the fix of Round 8c. Check each against the live view for names whose letters and sqlglot's reading disagree (`STRING`, `"CHAR INT"`, `DATETIME`, `BOOLEAN`).
 
 ## Merge train 4 residuals (2026-12-18)
 

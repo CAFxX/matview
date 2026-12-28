@@ -49,6 +49,9 @@ class IncrementalViewCompiler(PlannerMixin, ExactAggregateRoutingMixin, Maintena
     # value type is provably INTEGER, and why each table has the shape it has (announced as performance notes).
     _sqlite_provable_int_cols: FrozenSet[str] = frozenset()
     _sqlite_table_shape_notes: Dict[str, str] = {}
+    # SQLite: stored output columns that a STRICT table can declare with the type of their affinity (lower-case name
+    # to STRICT type; see SQLiteDialectMixin._sqlite_sources_are_strict).
+    _sqlite_strict_result_types: Dict[str, str] = {}
 
     @classmethod
     def _from_context(cls, context: CompilationContext) -> "IncrementalViewCompiler":

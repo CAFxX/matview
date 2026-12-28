@@ -151,7 +151,9 @@ class SqliteStrictSourceTests(unittest.TestCase):
                 )
             ]
             self.assertTrue(any("WITHOUT ROWID" in d for d in shapes), "narrow keyed stores must be WITHOUT ROWID")
-            self.assertEqual(any("STRICT" in d.split(")")[-1] for d in shapes), strict_backing)
+            # Over plain tables a column that has an affinity cannot be STRICT (ANY would drop the affinity the live
+            # view's filters apply, TEXT would reject a legal write): only STRICT sources give STRICT stores.
+            self.assertEqual(any("STRICT" in d.split(")")[-1] for d in shapes), strict_backing and strict)
             for label, stmts, _ in DML:
                 # a rolled-back transaction leaves view == live view (state before the change),
                 # also checked inside the open transaction (maintenance sees uncommitted rows)

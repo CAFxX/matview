@@ -165,7 +165,10 @@ class Tier1ZSetMixin(MixinHost):
                         continue
             out.append(t.text)
             i += 1
-        return "".join(out)
+        rewritten = "".join(out)
+        if self.dialect == Dialect.SQLITE and record_prefix and record_prefix.upper() in ("OLD", "NEW"):
+            return self._sqlite_exact_row_comparisons(rewritten, record_prefix, ts)
+        return rewritten
 
     def _table_pk_is_nonnull(self, pk_defs: Sequence[ColumnDef]) -> bool:
         """Return True iff the table has a non-empty PK whose columns cannot be NULL."""

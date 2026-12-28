@@ -328,6 +328,11 @@ class ViewSpec:
     # output column, bound on a live server (manager._with_bound_view);
     # empty offline and on SQLite.
     native_result_types: Tuple[Tuple[str, str], ...] = ()
+    # SQLite: (lower-case output column, declared type, collation) of every output column of the original view, bound by
+    # the engine (manager._with_bound_view): the declared type SQLite reports for the column of the view (empty for an
+    # expression), which fixes its affinity, and the collation its comparisons use. The columns a user reads from the
+    # materialized view must have both. Empty offline and on the other engines.
+    sqlite_result_columns: Tuple[Tuple[str, str, str], ...] = ()
     # (UPPER function name, why) of calls the engine could not classify as
     # aggregate or scalar (catalog unreadable / unavailable): the view is
     # maintained by full refresh. ``functions_classified`` marks a spec the
@@ -392,7 +397,7 @@ class ViewSpec:
         for name in (
             "joins", "referenced_tables", "select_items", "group_by_cols",
             "user_indexes", "additional_views", "referenced_plain_views",
-            "native_aggregates", "native_scalar_types", "native_result_types",
+            "native_aggregates", "native_scalar_types", "native_result_types", "sqlite_result_columns",
             "unclassified_functions", "sqlite_builtin_functions", "catalog_set_returning", "nondeterministic_calls",
             "application_functions", "engine_tables",
             "engine_read_columns", "engine_functions", "code_search_path", "session_pins",

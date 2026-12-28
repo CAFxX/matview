@@ -77,7 +77,7 @@ CREATE TABLE __matview_wp_department_headcount (
 
 ```sql
 CREATE TABLE __matview_store_department_headcount (
-    department_id BLOB NOT NULL,
+    department_id INT NOT NULL,
     paid_staff BIGINT NOT NULL DEFAULT 0,
     top_salary BLOB,
     PRIMARY KEY (department_id)
@@ -91,7 +91,7 @@ CREATE TABLE __matview_store_department_headcount (
 
 ```sql
 CREATE VIEW department_headcount AS
-SELECT department_id, paid_staff, top_salary
+SELECT department_id, +paid_staff AS paid_staff, +top_salary AS top_salary
 FROM __matview_store_department_headcount;
 ```
 
@@ -164,11 +164,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_bu</code> BEFORE UPDATE OF department_id, salary, active, id, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_bu
-BEFORE UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
+BEFORE UPDATE OF department_id, salary, active, id, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_department_headcount (probe_key)
@@ -266,20 +266,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF department_id, salary, active ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
+AFTER UPDATE OF department_id, salary, active ON employees
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.department_id = NEW.department_id COLLATE BINARY
             AND typeof(OLD.department_id) = typeof(NEW.department_id)
             AND NOT (typeof(OLD.department_id) = 'real' AND OLD.department_id = 0.0)
@@ -558,20 +553,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_department_headcount__employees_au</code> AFTER UPDATE OF department_id, salary, active, id, rowid, _rowid_, oid ON employees FOR EACH ROW (maintains <code>department_headcount</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_department_headcount__employees_au
-AFTER UPDATE OF id, department_id, salary, active, rowid, _rowid_, oid ON employees
+AFTER UPDATE OF department_id, salary, active, id, rowid, _rowid_, oid ON employees
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.department_id = NEW.department_id COLLATE BINARY
             AND typeof(OLD.department_id) = typeof(NEW.department_id)
             AND NOT (typeof(OLD.department_id) = 'real' AND OLD.department_id = 0.0)
@@ -585,6 +575,11 @@ WHEN
             OLD.active = NEW.active COLLATE BINARY
             AND typeof(OLD.active) = typeof(NEW.active)
             AND NOT (typeof(OLD.active) = 'real' AND OLD.active = 0.0)
+        )
+        AND (
+            OLD.id = NEW.id COLLATE BINARY
+            AND typeof(OLD.id) = typeof(NEW.id)
+            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
         )
     )
 BEGIN

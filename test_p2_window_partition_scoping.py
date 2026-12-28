@@ -1352,10 +1352,6 @@ class TestTier2OuterJoinGroupScoping(unittest.TestCase):
                 f"CREATE TABLE t{i} (id INTEGER PRIMARY KEY, k {types[i]}, g TEXT) STRICT" for i in range(n_tables)
             ]
             join_types = [rng.choice(("JOIN", "LEFT JOIN", "RIGHT JOIN")) for _ in range(1, n_tables)]
-            if set(join_types) == {"JOIN"}:
-                # Inner-only joins use the algebraic strategy, which inlines the trigger row
-                # without its affinity (TODO.md "SQLite trigger-row affinity"): not yet exact.
-                join_types[-1] = "LEFT JOIN"
             joins = ["t0"]
             for i in range(1, n_tables):
                 a, b = rng.sample((f"t{rng.randrange(i)}.k", f"t{i}.k"), 2)

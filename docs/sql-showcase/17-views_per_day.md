@@ -166,7 +166,7 @@ CREATE TABLE __matview_wp_views_per_day (
 ```sql
 CREATE TABLE __matview_store_views_per_day (
     __mv_pk TEXT NOT NULL PRIMARY KEY,
-    page BLOB,
+    page TEXT,
     bucket BLOB,
     views BIGINT NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
@@ -180,7 +180,7 @@ CREATE TABLE __matview_store_views_per_day (
 ```sql
 CREATE INDEX __matview_idx_views_per_day__grp ON __matview_store_views_per_day (
     page,
-    bucket
+    (+bucket)
 );
 ```
 
@@ -191,7 +191,7 @@ CREATE INDEX __matview_idx_views_per_day__grp ON __matview_store_views_per_day (
 
 ```sql
 CREATE INDEX __matview_idx_views_per_day__bucket__g2 ON __matview_store_views_per_day (
-    bucket
+    (+bucket)
 );
 ```
 
@@ -202,7 +202,7 @@ CREATE INDEX __matview_idx_views_per_day__bucket__g2 ON __matview_store_views_pe
 
 ```sql
 CREATE VIEW views_per_day AS
-SELECT page, bucket, views
+SELECT page, +bucket AS bucket, +views AS views
 FROM __matview_store_views_per_day;
 ```
 
@@ -275,11 +275,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_bu</code> BEFORE UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_bu</code> BEFORE UPDATE OF page, viewed_at, id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_bu
-BEFORE UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
+BEFORE UPDATE OF page, viewed_at, id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_views_per_day (probe_key)
@@ -447,21 +447,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF page, viewed_at ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_au
-AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
+AFTER UPDATE OF page, viewed_at ON page_views
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.page = NEW.page COLLATE BINARY
                 AND typeof(OLD.page) = typeof(NEW.page)
                 AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
@@ -470,11 +465,6 @@ WHEN
                 OLD.viewed_at = NEW.viewed_at COLLATE BINARY
                 AND typeof(OLD.viewed_at) = typeof(NEW.viewed_at)
                 AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
-            )
-            AND (
-                OLD.user_id IS NEW.user_id COLLATE BINARY
-                AND typeof(OLD.user_id) = typeof(NEW.user_id)
-                AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
             )
         )
     )
@@ -902,21 +892,16 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_views_per_day__page_views_au</code> AFTER UPDATE OF page, viewed_at, id, rowid, _rowid_, oid ON page_views FOR EACH ROW (maintains <code>views_per_day</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_views_per_day__page_views_au
-AFTER UPDATE OF id, page, viewed_at, user_id, rowid, _rowid_, oid ON page_views
+AFTER UPDATE OF page, viewed_at, id, rowid, _rowid_, oid ON page_views
 FOR EACH ROW
 WHEN
     (
         NOT (
             (
-                OLD.id = NEW.id COLLATE BINARY
-                AND typeof(OLD.id) = typeof(NEW.id)
-                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-            )
-            AND (
                 OLD.page = NEW.page COLLATE BINARY
                 AND typeof(OLD.page) = typeof(NEW.page)
                 AND NOT (typeof(OLD.page) = 'real' AND OLD.page = 0.0)
@@ -927,9 +912,9 @@ WHEN
                 AND NOT (typeof(OLD.viewed_at) = 'real' AND OLD.viewed_at = 0.0)
             )
             AND (
-                OLD.user_id IS NEW.user_id COLLATE BINARY
-                AND typeof(OLD.user_id) = typeof(NEW.user_id)
-                AND NOT (typeof(OLD.user_id) = 'real' AND OLD.user_id = 0.0)
+                OLD.id = NEW.id COLLATE BINARY
+                AND typeof(OLD.id) = typeof(NEW.id)
+                AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
             )
         )
     )

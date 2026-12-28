@@ -86,7 +86,7 @@ CREATE TABLE __matview_wp_daily_event_counts (
 
 ```sql
 CREATE TABLE __matview_store_daily_event_counts (
-    event_day BLOB NOT NULL,
+    event_day TEXT NOT NULL,
     event_count BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (event_day)
 ) WITHOUT ROWID;
@@ -99,7 +99,7 @@ CREATE TABLE __matview_store_daily_event_counts (
 
 ```sql
 CREATE VIEW daily_event_counts AS
-SELECT event_day, event_count
+SELECT event_day, +event_count AS event_count
 FROM __matview_store_daily_event_counts;
 ```
 
@@ -172,11 +172,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_bu</code> BEFORE UPDATE OF event_day, id, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_bu
-BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
+BEFORE UPDATE OF event_day, id, rowid, _rowid_, oid ON web_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -249,20 +249,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__web_events_au</code> AFTER UPDATE OF event_day ON web_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__web_events_au
-AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON web_events
+AFTER UPDATE OF event_day ON web_events
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.event_day = NEW.event_day COLLATE BINARY
             AND typeof(OLD.event_day) = typeof(NEW.event_day)
             AND NOT (typeof(OLD.event_day) = 'real' AND OLD.event_day = 0.0)
@@ -326,11 +321,11 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_bu</code> BEFORE UPDATE OF event_day, id, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_bu
-BEFORE UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
+BEFORE UPDATE OF event_day, id, rowid, _rowid_, oid ON mobile_events
 FOR EACH ROW
 BEGIN
     INSERT INTO __matview_wp_daily_event_counts (probe_key)
@@ -403,20 +398,15 @@ END;
 </details>
 
 <details>
-<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
+<summary>maintenance: CREATE TRIGGER <code>__matview_trg_daily_event_counts__mobile_events_au</code> AFTER UPDATE OF event_day ON mobile_events FOR EACH ROW (maintains <code>daily_event_counts</code>)</summary>
 
 ```sql
 CREATE TRIGGER __matview_trg_daily_event_counts__mobile_events_au
-AFTER UPDATE OF id, event_day, rowid, _rowid_, oid ON mobile_events
+AFTER UPDATE OF event_day ON mobile_events
 FOR EACH ROW
 WHEN
     NOT (
         (
-            OLD.id = NEW.id COLLATE BINARY
-            AND typeof(OLD.id) = typeof(NEW.id)
-            AND NOT (typeof(OLD.id) = 'real' AND OLD.id = 0.0)
-        )
-        AND (
             OLD.event_day = NEW.event_day COLLATE BINARY
             AND typeof(OLD.event_day) = typeof(NEW.event_day)
             AND NOT (typeof(OLD.event_day) = 'real' AND OLD.event_day = 0.0)

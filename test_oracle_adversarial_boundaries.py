@@ -1358,23 +1358,20 @@ class SqliteResultAffinityTests(unittest.TestCase):
         ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, k INTEGER, x REAL, n NUMERIC, b BLOB);"
         self.assertEqual(self._mismatches(ddl, "SELECT id, g, k, x, n, b FROM t"), [])
 
-    @unittest.expectedFailure
     def test_grouping_key_keeps_the_affinity_of_its_column(self) -> None:
-        # Product divergence: the group-key column of the materialized view has BLOB affinity, the live
-        # view's has that of t.g (TEXT), so `WHERE g = 5` converts 5 to '5' on the live view only.
+        # The group-key column of the materialized view has the affinity of t.g (TEXT), as the live
+        # view's has: `WHERE g = 5` converts 5 to '5' on both.
         ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER);"
         self.assertEqual(self._mismatches(ddl, "SELECT g, MAX(v) AS m FROM t GROUP BY g"), [])
 
-    @unittest.expectedFailure
     def test_count_has_no_affinity(self) -> None:
-        # Product divergence: COUNT(*) is stored in an INTEGER column (INTEGER affinity), the live view's
-        # expression has none: `WHERE c = '3'` is true on the materialized view and false on the live view.
+        # COUNT(*) is an expression: it has no affinity, so `WHERE c = '3'` is false on the live view and
+        # the materialized view alike (its column must not convert '3' to 3).
         ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
         self.assertEqual(self._mismatches(ddl, "SELECT COUNT(*) AS c FROM t"), [])
 
-    @unittest.expectedFailure
     def test_total_has_no_affinity(self) -> None:
-        # Product divergence: TOTAL(x) is stored in a REAL column (REAL affinity), the live expression has none.
+        # TOTAL(x) is an expression: it has no affinity, the stored column must have none either.
         ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL);"
         self.assertEqual(self._mismatches(ddl, "SELECT TOTAL(x) AS s FROM t"), [])
 

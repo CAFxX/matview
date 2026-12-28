@@ -55,8 +55,8 @@ NAMES_ROWID = (
     "SELECT rowid % 2 AS k, COUNT(*) AS n FROM t GROUP BY rowid % 2",
     "SELECT COUNT(*) AS n FROM t GROUP BY rowid",
     "SELECT DISTINCT g FROM t WHERE rowid > 1",
-    "SELECT id FROM t WHERE rowid > 1 UNION SELECT y FROM u",
-    "SELECT id FROM t WHERE rowid > 1 UNION ALL SELECT y FROM u WHERE rowid > 1",
+    "SELECT +id FROM t WHERE rowid > 1 UNION SELECT +y FROM u",
+    "SELECT +id FROM t WHERE rowid > 1 UNION ALL SELECT +y FROM u WHERE rowid > 1",
     "SELECT id FROM t WHERE rowid IN (SELECT k FROM u)",
 )
 # The order of the numbers survives VACUUM: these stay incremental on every table.
