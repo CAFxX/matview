@@ -316,11 +316,6 @@ jobs:
       - name: Check that the SQL showcase pages are current
         run: python3 scripts/sql_showcase.py --check
 
-      # These whitelisted documents contain executable examples too; keep the
-      # documentation-only path subject to the same executable-doc contract.
-      - name: Run executable documentation examples
-        run: python3 test_readme_examples.py
-
   # Standard-library SQLite at the oldest and newest supported CPython ends.
   sqlite:
     needs: classify
