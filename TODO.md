@@ -1247,7 +1247,7 @@ Owner order: get rid of every regex / ad-hoc string parse of SQL text and make s
 ## SQLite STRICT, rowid and minimal-columns initiative
 
 - [ ] **WITHOUT ROWID / STRICT backing and aux tables** (residual; done part in [TODO-DONE.md](TODO-DONE.md)): STRICT backing for tables with copied typed columns needs per-column provenance; join and set-operation `COUNT` outputs are not registered as provable integers.
-- [ ] **Audit every matview-owned column, index and implicit key on all engines** (hidden keys, counters, accumulators, InnoDB DB_ROW_ID, extra PG indexes; GUIDE.md "columns we add and why").
+- [ ] **Audit every matview-owned column, index and implicit key on all engines** (hidden keys, counters, accumulators, InnoDB DB_ROW_ID, extra PG indexes; GUIDE.md#columns-and-tables-matview-adds-and-why).
 - [ ] **Tier-1 efficiency from STRICT sources**, each only when provably exact (standing goal: no view needs tier 3, few tier 2, bulk writes tier 1 with <= 1 write per row, no no-op rewrites):
   - Done: omit the hidden approximate-value counter for SQLite SUM/TOTAL/AVG over a bare STRICT INT/INTEGER argument. Retain __mv_fold_dirty and its partial index: integer SUM folds can overflow int64, while TOTAL/AVG's REAL accumulators need the existing 2**52 exactness guard. The guards mark a group dirty and recompute it with SQLite's native aggregate; non-STRICT, REAL, expression, DISTINCT, and multi-source cases keep their existing paths.
   - Audit the unchanged-row guards and comparison/collation guards for `typeof()`/affinity companions that a STRICT column type makes redundant (only where a guard is actually emitted today; none identified yet).
@@ -1390,8 +1390,6 @@ Source: read-only audit of the generated DDL on all engines (2026-11-24; offline
 
 Open doubts from the README/GUIDE/CONTRIBUTING audit (verify each, then fix the document or the code):
 
-- [ ] **Fix Citations of Renamed Sections in TODO.md**:
-  - Several items cite sections that no longer exist under that name ("columns we add and why" is now `GUIDE.md` "Columns and tables matview adds, and why"); fix the citations.
 - [ ] **Run the Executable Documentation in Docs-Only PRs**:
   - The `classify` step in `.github/workflows/ci.yml` treats `docs/internal-api.md` as docs-only, but `test_readme_examples.py` executes its Python examples, so a docs-only PR can skip them. Either run the docs test for every docs change or keep the executed documents out of the docs-only whitelist.
 - [ ] **P2: the `sqlite3` stand-in of the README/GUIDE example runner cannot run a multi-statement trigger**:
