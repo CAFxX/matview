@@ -2197,8 +2197,8 @@ MUTANTS = (
     Mutant(
         name="mysql-definition-digest-ignores-dialect",
         source_path="matview/manager.py",
-        original='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "", dialect=dialect)\n    ).strip().rstrip(";").strip()',
-        replacement='    norm = re.sub(\n        r"\\s+", " ", _strip_sql_comments(select_sql or "")\n    ).strip().rstrip(";").strip()',
+        original='    norm = _collapse_ws(_strip_sql_comments(select_sql or "", dialect=dialect)).rstrip(";").strip()',
+        replacement='    norm = _collapse_ws(_strip_sql_comments(select_sql or "")).rstrip(";").strip()',
         target_test=(
             "test_generated_code_environment.TestMysqlExecutableCommentsOffline."
             "test_mysql_backslash_escaped_string_digest_and_ddl_extraction"
