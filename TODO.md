@@ -545,7 +545,8 @@ Generated against hand-written triggers (focus 9) on `master` 1fc6458: showcase 
 
 ### P3
 
-- [ ] **H25-01 INEFFICIENCY, SQLite 3.55.0, PostgreSQL 18.7, MySQL 8.4.13: a retraction that empties a group or output row writes the backing row twice, first decrementing it and then deleting it.** `COUNT(DISTINCT)` does the same in its aux table too.
+- [ ] **H25-01 INEFFICIENCY, SQLite 3.55.0, PostgreSQL 18.7, MySQL 8.4.13: a retraction that empties a group or output row writes the backing row twice, first decrementing it and then deleting it. `COUNT(DISTINCT)` does the same in its aux table too.**
+  - Partial implementation on SQLite (2026-12-27): non-DISTINCT grouped single-table aggregate deletes now delete singleton backing rows before the retraction UPDATE, avoiding the second row write. Native regression/cost tests cover singleton deletion and surviving-group retraction. Still open: DISTINCT auxiliary rows, PostgreSQL's set-based delta, MySQL/MariaDB emitters, and other output-row shapes; do not mark this finding complete until those are covered.
   - Repro: `CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER)` (SQLite `STRICT`), `CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER NOT NULL)`, 100 rows `(i, i % 10, i)`, register one of `SELECT g, COUNT(*) AS n FROM t GROUP BY g`, `SELECT g, SUM(v) AS s, MAX(v) AS m FROM t GROUP BY g`, `SELECT DISTINCT g FROM t`, `SELECT g FROM t UNION SELECT g FROM u` or `SELECT g, COUNT(DISTINCT v) AS d FROM t GROUP BY g`, then `INSERT INTO t VALUES (1000, 77, 5)` and measure `DELETE FROM t WHERE id = 1000`.
   - Observed, MV-side writes for that one delete (the oracle held in every case):
     - SQLite: `total_changes` delta 3, i.e. 1 base row and 2 store writes; `COUNT(DISTINCT)` 5. The `AFTER DELETE` body is `UPDATE store SET cnt = cnt - 1 WHERE key = ..` followed by `DELETE FROM store WHERE key = .. AND cnt <= 0`.
