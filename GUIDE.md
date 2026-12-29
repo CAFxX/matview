@@ -1477,6 +1477,15 @@ that sets and verifies the recursive-triggers pragma (no CLI;
 PRAGMA recursive_triggers = ON;   -- on every connection that writes source tables
 ```
 
+A writer connection must also leave visible every source-table column that the
+maintenance triggers read. Do not install a connection-specific
+`set_authorizer()` callback that returns `SQLITE_IGNORE` for `SQLITE_READ` of a
+referenced column: SQLite substitutes NULL for that read, including reads made
+by the triggers. Source-table DML can then succeed while the stored result
+diverges from the live view. This is an application connection-configuration
+requirement; matview cannot inspect or override an authorizer installed by the
+caller.
+
 A view that calls a function SQLite does not have built in (an application
 function registered with `create_function(..., deterministic=True)`, or one from
 a loaded extension) needs that function on every writer connection as well, with
