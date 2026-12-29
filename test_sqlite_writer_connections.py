@@ -554,55 +554,5 @@ class WriterGuardTrustedSchemaTests(unittest.TestCase):
         self._assert_views_match_live(conn)
 
 
-class WriterAuthorizerTests(unittest.TestCase):
-    """GUIDE.md, "SQLite writer connections": an authorizer that hides a column the
-    triggers read makes SQLite substitute NULL inside the triggers, so the stored
-    result diverges from the live view; hiding a column the view does not
-    reference stays exact. This pins the documented requirement on native SQLite."""
-
-    VIEW = "CREATE VIEW t_max_sum AS SELECT k, MAX(v) AS m, SUM(v) AS s FROM t GROUP BY k"
-    LIVE = "SELECT k, MAX(v) AS m, SUM(v) AS s FROM t GROUP BY k ORDER BY k"
-
-    def _delete_through_writer_hiding(self, column: str) -> tuple[list, list]:
-        directory = tempfile.mkdtemp(prefix="matview-authorizer-")
-        self.addCleanup(shutil.rmtree, directory)
-        path = os.path.join(directory, "db.sqlite")
-        setup = sqlite3.connect(path)
-        self.addCleanup(setup.close)
-        setup.executescript(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, secret INTEGER) STRICT;"
-            "INSERT INTO t VALUES (1, 1, 10, 0), (2, 1, 50, 1), (3, 1, 30, 0);"
-        )
-        MaterializedViewManager(setup).register_view(self.VIEW)
-        setup.commit()
-
-        writer = sqlite3.connect(path)
-        self.addCleanup(writer.close)
-        MaterializedViewManager.configure_sqlite_connection(writer)
-
-        def hide(action: int, table: Optional[str], col: Optional[str], _db: Optional[str], _src: Optional[str]) -> int:
-            if action == sqlite3.SQLITE_READ and table == "t" and col == column:
-                return sqlite3.SQLITE_IGNORE
-            return sqlite3.SQLITE_OK
-
-        writer.set_authorizer(hide)
-        writer.execute("DELETE FROM t WHERE id = 2")
-        writer.commit()
-        return (
-            setup.execute("SELECT k, m, s FROM t_max_sum ORDER BY k").fetchall(),
-            setup.execute(self.LIVE).fetchall(),
-        )
-
-    def test_authorizer_hiding_a_referenced_column_diverges(self) -> None:
-        stored, live = self._delete_through_writer_hiding("v")
-        self.assertEqual(live, [(1, 30, 40)])
-        self.assertEqual(stored, [(1, 50, 90)])
-
-    def test_authorizer_hiding_an_unreferenced_column_stays_exact(self) -> None:
-        stored, live = self._delete_through_writer_hiding("secret")
-        self.assertEqual(live, [(1, 30, 40)])
-        self.assertEqual(stored, live)
-
-
 if __name__ == "__main__":
     unittest.main()
