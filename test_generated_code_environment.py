@@ -248,7 +248,8 @@ def test_mysql_creates_temporary_table_reads_the_ddl_tokens(ddl: str, temporary:
 
 
 def test_pg_pinned_search_path_quotes_and_ends_in_pg_temp() -> None:
-    assert pg_pinned_search_path(["public", "My S", "user", "app"]) == 'public, "My S", "user", app, pg_temp'
+    assert pg_pinned_search_path(["public", "My S", "user", "app"]) == '"public", "My S", "user", "app", pg_temp'
+    assert pg_pinned_search_path(["order", 'a"b']) == '"order", "a""b", pg_temp'
     # A path of only temporary schemas would create every object as a temporary one.
     assert pg_pinned_search_path(["pg_temp_3"]) is None
 
@@ -851,7 +852,7 @@ def test_pg_search_path_that_cannot_be_restored_is_reported(
                 _run(conn, "SELECT 1")
     monkeypatch.undo()
     conn.rollback()
-    assert _run(conn, "SHOW search_path") == [("mv_env, pg_temp",)]
+    assert _run(conn, "SHOW search_path") == [('"mv_env", pg_temp',)]
 
 
 @needs_pg
