@@ -73,9 +73,7 @@ def pg_pinned_search_path(schemas: Sequence[str]) -> Optional[str]:
     if not kept:
         # Only ``pg_temp`` would create every object as a temporary one.
         return None
-    # Quote every schema, as `pg_function_search_path` does: a quoted name always
-    # resolves to exactly the catalog name, so no "safe to leave bare" rule is needed.
-    quoted = ['"' + s.replace('"', '""') + '"' for s in kept]
+    quoted = [s if _pg_plain_name(s) else '"' + s.replace('"', '""') + '"' for s in kept]
     return ", ".join([*quoted, "pg_temp"])
 
 
@@ -87,6 +85,10 @@ def pg_function_search_path(schemas: Sequence[str]) -> str:
     ``pg_temp`` last."""
     quoted = ['"' + s.replace('"', '""') + '"' for s in schemas]  # always: "order" and "user" are keywords
     return ", ".join([*([] if "pg_catalog" in schemas else ["pg_catalog"]), *quoted, "pg_temp"])
+
+
+def _pg_plain_name(name: str) -> bool:
+    return bool(name) and name.isascii() and name.isidentifier() and name == name.lower() and name != "user"
 
 
 # The same value computed by the server, for scripts applied by hand.
