@@ -147,6 +147,32 @@ def _normalize(out: str) -> str:
     return "\n".join(line.rstrip() for line in out.strip("\n").split("\n"))
 
 
+def _write_sqlite3_stand_in(path: Path) -> None:
+    """Write an executable `sqlite3 DB "SQL"` stand-in on the Python module.
+
+    It executes each statement as soon as `sqlite3.complete_statement` reports
+    it complete (as the CLI does), so a `;` inside a `CREATE TRIGGER ... BEGIN
+    ... END` body or a string literal does not end the statement.
+    """
+    path.write_text(
+        f'#!{sys.executable}\nimport sqlite3, sys\n'
+        "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "cur = c.cursor()\n"
+        "pending = ''\n"
+        "for char in sys.argv[2]:\n"
+        "    pending += char\n"
+        "    if char == ';' and sqlite3.complete_statement(pending):\n"
+        "        for row in cur.execute(pending):\n"
+        "            print('|'.join('' if v is None else str(v) for v in row))\n"
+        "        pending = ''\n"
+        "if pending.strip():\n"
+        "    for row in cur.execute(pending):\n"
+        "        print('|'.join('' if v is None else str(v) for v in row))\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
 def _env(workdir: Path) -> Dict[str, str]:
     env = dict(os.environ)
     shim = workdir / ".bin"
@@ -164,16 +190,7 @@ def _env(workdir: Path) -> Dict[str, str]:
         # `sqlite3 DB "SQL"` behaviour (rows printed `|`-separated).
         stand_in = shim / "sqlite3"
         if not stand_in.exists():
-            stand_in.write_text(
-                f'#!{sys.executable}\nimport sqlite3, sys\n'
-                "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
-                "cur = c.cursor()\n"
-                "for stmt in [s for s in sys.argv[2].split(';') if s.strip()]:\n"
-                "    for row in cur.execute(stmt):\n"
-                "        print('|'.join('' if v is None else str(v) for v in row))\n",
-                encoding="utf-8",
-            )
-            stand_in.chmod(0o755)
+            _write_sqlite3_stand_in(stand_in)
     env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env.pop("POSTGRES_DSN", None)
@@ -847,6 +864,42 @@ class ReadmeMatrix(unittest.TestCase):
             with self.subTest(image=image):
                 self.assertIn(image, gate)
                 self.assertIn("max_locks_per_transaction=256", gate[image])
+
+
+class SqliteCliStandInTests(unittest.TestCase):
+    """The fallback CLI must execute SQL the way the `sqlite3` shell does."""
+
+    def _run_stand_in(self, sql: str) -> List[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            stand_in = workdir / "sqlite3"
+            # The helper `_env` uses, called directly so the test runs the
+            # stand-in even on hosts that have the real CLI.
+            _write_sqlite3_stand_in(stand_in)
+            result = subprocess.run(
+                [str(stand_in), str(workdir / "t.db"), sql],
+                cwd=workdir, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+    def test_multi_statement_trigger_is_one_statement(self) -> None:
+        sql = (
+            "CREATE TABLE source(id INTEGER PRIMARY KEY, value INTEGER);"
+            "CREATE TABLE audit(value INTEGER);"
+            "CREATE TRIGGER source_ai AFTER INSERT ON source BEGIN "
+            "INSERT INTO audit VALUES (NEW.value); "
+            "UPDATE source SET value = value + 1 WHERE id = NEW.id; "
+            "END;"
+            "INSERT INTO source VALUES (1, 40);"
+            "SELECT value FROM audit;"
+            "SELECT value FROM source;"
+        )
+        self.assertEqual(self._run_stand_in(sql), ["40", "41"])
+
+    def test_semicolon_in_literal_and_unterminated_last_statement(self) -> None:
+        sql = "CREATE TABLE t(s TEXT); INSERT INTO t VALUES ('a;b'), (NULL); SELECT s FROM t ORDER BY s"
+        self.assertEqual(self._run_stand_in(sql), ["", "a;b"])
 
 
 class ConventionParserSelfTest(unittest.TestCase):
