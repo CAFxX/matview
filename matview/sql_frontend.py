@@ -472,7 +472,6 @@ class SQLSelectAST:
     raw_sql: str
     cte_names: Tuple[str, ...]
     has_cte: bool
-    has_distinct: bool
     select_items: Tuple[SelectItem, ...]
     from_clause: Optional[str]
     joins: Tuple[JoinSpec, ...]
@@ -3883,7 +3882,6 @@ def parse_view_ast(
         raw_sql=vs.raw_select_sql,
         cte_names=tuple(sorted(cte_names)),
         has_cte=has_cte,
-        has_distinct=vs.has_top_level_distinct,
         select_items=vs.select_items,
         from_clause=vs.base_table,
         joins=vs.joins,
