@@ -976,10 +976,6 @@ jobs:
           key: ci-durations-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ci-durations-${{ github.job }}-${{ strategy.job-index }}-
 
-      # test_generated_code_environment runs serially here: its triggers name a
-      # table with a backtick, which MySQL's information_schema garbles, and
-      # drop_view() on the shared server then refused in other tasks (TODO.md tracks
-      # running it in parallel again).
       - name: Run the full test suite on live MySQL ${{ matrix.mysql-version }} in parallel (one database per task)
         if: matrix.suites == 'yes'
         env:
