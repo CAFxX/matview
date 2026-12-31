@@ -1039,9 +1039,8 @@ jobs:
             --task "python3 test_p1_engine_codegen.py" \
             --serial "python3 test_concurrent_backfill.py" \
             --serial "python3 test_avg_concurrent_maintenance.py" \
-            --serial "pytest -v -rxXs test_native_bulk_statements.py" \
-            # Safe in the parallel pool: the former cross-task backtick-table
-            # interference in drop_view() has been fixed.
+            --task "pytest -v -rxXs test_generated_code_environment.py" \
+            --serial "pytest -v -rxXs test_native_bulk_statements.py"
 
       - name: Check the M4 census against its golden (MySQL ${{ matrix.mysql-version }})
         if: matrix.mysql-version == '8.4'
