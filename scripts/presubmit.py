@@ -446,7 +446,6 @@ class Job:
     services: List[Service]
     python_version: Optional[str]
     needs_containers: bool
-    timeout_s: Optional[float]
 
 
 _EXPR_RE = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.S)
@@ -648,7 +647,6 @@ def build_jobs(workflow: Mapping[str, Any], job_ids: Sequence[str]) -> List[Job]
             needs_containers = bool(services) or any(
                 st.kind == "run" and _DOCKER_RE.search(st.run or "") for st in steps
             )
-            tmo = spec.get("timeout-minutes")
             out.append(Job(
                 job_id=job_id,
                 key=_matrix_key(job_id, matrix),
@@ -659,7 +657,6 @@ def build_jobs(workflow: Mapping[str, Any], job_ids: Sequence[str]) -> List[Job]
                 services=services,
                 python_version=pyver,
                 needs_containers=needs_containers,
-                timeout_s=float(tmo) * 60 if tmo else None,
             ))
     return out
 
