@@ -174,6 +174,8 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Stream test output so per-suite progress and timing are visible live.
   PYTHONUNBUFFERED: "1"
+  # Preserve Python tracebacks when a native extension crashes a CI process.
+  PYTHONFAULTHANDLER: "1"
   # Installer of every gate job (measured 0.9 s vs 9 s with pip on a runner).
   UV_VERSION: "0.13.12"
   # Fixed-seed PR-gate fuzz campaign (see the matrix policy above). Do not
