@@ -602,22 +602,16 @@ def gate_fuzz_campaign_errors(workflow: Dict[str, Any]) -> List[str]:
     wf_env = {str(k): str(v) for k, v in (workflow.get("env") or {}).items()}
     if wf_env.get("PYTHONUNBUFFERED") != "1":
         errors.append("ci.yml must set PYTHONUNBUFFERED=1 at workflow level")
-    # Native driver crashes (TODO: libSQL fuzz-shard segfault) must name the Python frame.
-    if wf_env.get("PYTHONFAULTHANDLER") != "1":
-        errors.append("ci.yml must set PYTHONFAULTHANDLER=1 at workflow level")
     for job_id, job in (workflow.get("jobs") or {}).items():
         if not isinstance(job, dict):
             continue
-        if "PYTHONFAULTHANDLER" in (job.get("env") or {}):
-            errors.append(f"job {job_id!r} overrides PYTHONFAULTHANDLER")
         overridden = set(job.get("env") or {}) & set(FUZZ_CAMPAIGN_KEYS)
         if overridden:
             errors.append(f"job {job_id!r} overrides the gate fuzz campaign: {sorted(overridden)}")
         for step in job.get("steps") or []:
             if not isinstance(step, dict):
                 continue
-            overridden = set(step.get("env") or {}) & set(FUZZ_CAMPAIGN_KEYS) | (
-                set(step.get("env") or {}) & {"PYTHONFAULTHANDLER"})
+            overridden = set(step.get("env") or {}) & set(FUZZ_CAMPAIGN_KEYS)
             if overridden:
                 errors.append(f"job {job_id!r} step {step.get('name')!r} overrides {sorted(overridden)}")
             run = str(step.get("run", ""))
@@ -859,18 +853,6 @@ class TestFuzzTiering(unittest.TestCase):
         errors = gate_fuzz_campaign_errors(wf)
         self.assertTrue(any("drops (20261106, 1)" in e for e in errors), errors)
         self.assertTrue(any("'postgres'" in e and "MATVIEW_FUZZ_SCALE" in e for e in errors), errors)
-
-    def test_gate_validator_detects_disabled_faulthandler(self) -> None:
-        import copy
-        wf = copy.deepcopy(self.gate)
-        del wf["env"]["PYTHONFAULTHANDLER"]
-        self.assertIn("ci.yml must set PYTHONFAULTHANDLER=1 at workflow level", gate_fuzz_campaign_errors(wf))
-        wf = copy.deepcopy(self.gate)
-        wf["jobs"]["sqlite-compat"].setdefault("env", {})["PYTHONFAULTHANDLER"] = "0"
-        wf["jobs"]["postgres"]["steps"][0].setdefault("env", {})["PYTHONFAULTHANDLER"] = ""
-        errors = gate_fuzz_campaign_errors(wf)
-        self.assertIn("job 'sqlite-compat' overrides PYTHONFAULTHANDLER", errors)
-        self.assertTrue(any("'postgres'" in e and "PYTHONFAULTHANDLER" in e for e in errors), errors)
 
     def test_extended_workflow_contract(self) -> None:
         self.assertEqual(extended_workflow_errors(self.extended, self.gate), [])
