@@ -556,6 +556,35 @@ Generated against hand-written triggers (focus 9) on `master` 1fc6458: showcase 
   - Exactness constraint: on SQLite and MySQL/MariaDB the representative refresh that follows must still run when the group survives.
   - Test: per-shape write-count assertions (row changes, `pg_stat_xact_user_tables`, `Handler_*`) for emptying a group, together with the existing differentials.
 
+## Adversarial hunt 2027-01-01
+
+DISTINCT, GROUP BY and HAVING (focus 1) on `master` 5e4df71: about 90 crafted shapes (NULL keys, expression, ordinal, alias and constant keys, unprojected and subquery `HAVING` terms, `FILTER`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` `DISTINCT`, engine aggregates, DISTINCT and grouping over joins, derived tables), each registered next to a plain twin view of the same definition and compared exactly (values, Python types, NULLs, multiplicity) after population and after INSERT, UPDATE of keys and primary keys, DELETE, UPSERT (`ON CONFLICT`, `MERGE`, `REPLACE`, `ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`), `INSERT .. SELECT` and rollback. Engines: SQLite 3.55.0 (Python `sqlite3`, `STRICT` tables), PostgreSQL 16.16, MariaDB 10.11.14 (`--accept-limitation MYSQL_NO_TRUNCATE_TRIGGER`). MySQL was not run (no server available).
+
+### P0
+
+- [ ] **H27-01 DIVERGENCE, MariaDB 10.11.14: multi-argument `COUNT(DISTINCT a, b)` is maintained as `COUNT(DISTINCT a)`.**
+  - Repro: `CREATE TABLE t (id INT PRIMARY KEY, g INT, a INT, b INT)`, rows `(1,1,1,1), (2,1,1,2)`, register `SELECT g, COUNT(DISTINCT a, b) AS d FROM t GROUP BY g` (`algebraic_delta`, no diagnostic), then `INSERT INTO t VALUES (3,1,1,3)`.
+  - Observed: the view shows `(1, 1)` from population on and after the insert; the live view `(1, 2)`, then `(1, 3)`. With a row `(1,1,1,NULL)` alone the view shows `1` against the live `0` (a row with any NULL argument is not counted). The ungrouped `SELECT COUNT(DISTINCT a, b) AS d FROM t` and the same aggregate next to a `HAVING COUNT(DISTINCT a) > 0` diverge the same way.
+  - Likely cause (not verified): the aggregate's argument is taken as `Distinct.expressions[0]` (the pattern at `matview/planner.py:1579`), so the second argument is dropped in population and maintenance alike.
+  - Expected: maintain the distinct tuple (refcount keyed on all arguments, skipping rows where any argument is NULL), or refuse it with a remedy; MySQL 8.4/9.7 accept the same syntax and need the same check (not run).
+  - Test: native MariaDB and MySQL differential of grouped and ungrouped `COUNT(DISTINCT a, b)` with NULLs in either argument, after population, INSERT, UPDATE of either argument and DELETE.
+
+### P1
+
+- [ ] **H27-02 INEFFICIENCY, SQLite 3.55.0, PostgreSQL 16.16, MariaDB 10.11.14: aggregate-free grouped views and `SELECT DISTINCT` over a join take the full refresh where an algebraic delta with a hidden count is exact.**
+  - Repro (SQLite, `STRICT`): `CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, h INTEGER, v INTEGER)`, rows `(i, i % 1000, i % 7, i)`; register `SELECT g, h FROM t GROUP BY g, h`, `SELECT g FROM t GROUP BY g HAVING COUNT(*) > 1` or `SELECT g FROM t GROUP BY g HAVING g IS NOT NULL`; with `CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER, w INTEGER)` (1000 rows, indexes on `t(g)`, `u(g)`) register `SELECT DISTINCT t.h, u.w FROM t JOIN u ON u.g = t.g` or `SELECT t.h, u.w FROM t JOIN u ON u.g = t.g GROUP BY t.h, u.w`. Each is announced `exact result required: falling back to strategy full refresh of the original query. Why: No algebraic or group-scoped strategy applies to this query shape` (`atomic_query_sync`) on all three engines. Then single-row `INSERT INTO t`.
+  - Observed (SQLite, per single-row insert, view exact throughout): `GROUP BY g, h` 4,956 us and 14,001 row writes at 10k rows, 27,381 us at 100k, against 14 us and 2 writes for the twin `SELECT DISTINCT g, h FROM t` (`algebraic_delta`); `HAVING COUNT(*) > 1` without a projected aggregate 1,298 / 15,129 us and 2,001 writes against 11 / 13 us and 2 writes for `SELECT g, COUNT(*) AS n .. HAVING COUNT(*) > 1`; the join `DISTINCT` 2,442 / 24,070 us and 71 writes, the join `GROUP BY` without aggregates 3,855 / 51,396 us, against 24 / 28 us and 2 writes for the twin `SELECT t.h, u.w, COUNT(*) AS n .. GROUP BY t.h, u.w` (`algebraic_delta`).
+  - Expected: plan a grouped `SELECT` without a projected aggregate as the `DISTINCT` of its keys with the `HAVING` aggregates as hidden columns, and `SELECT DISTINCT` over a join like the grouped join with a hidden `COUNT(*)` (both paths exist and are exact for the twins), so the cost is O(1) per written row.
+  - Test: strategy assertions for the five shapes per engine, with the live-view differential after INSERT, UPDATE of keys and join columns, and DELETE.
+
+### P2
+
+- [ ] **H27-03 PostgreSQL 16.16: valid grouping-set spellings fail registration with raw errors.** `SELECT COUNT(*) AS n FROM t GROUP BY ()` fails with the raw `SyntaxError: syntax error at or near ")"` (the generated SQL projects `() AS __mv_k0`); `SELECT g, COUNT(*) AS n FROM t GROUP BY DISTINCT g` with the raw `ValueError: Non-aggregated column 'g' must appear in GROUP BY clause` (compare the `GROUP BY (id)` item of the `fix/b2` review above). Both are valid PostgreSQL views (`GROUP BY ()` returns no row on an empty table, unlike the ungrouped aggregate). Expected: `GROUP BY ()` planned like the constant key SQLite and MariaDB already maintain exactly (`GROUP BY 'x'`, tested empty and non-empty), `GROUP BY DISTINCT k` like `GROUP BY k`, or a typed refusal with a remedy.
+
+### P3
+
+- [ ] **H27-04 MariaDB 10.11.14: `GROUP_CONCAT(.. LIMIT n)` is refused with a wrong remedy.** `SELECT g, GROUP_CONCAT(h ORDER BY h LIMIT 1) AS s FROM t GROUP BY g` (valid on MariaDB) is refused with `the view cannot bind (catalog_incomplete): MariaDB reports no view dependencies and the canonical text could not be parsed. Remedy: grant the registering role read access to the catalog of the view's sources`, for a role with `ALL` on `*.*`. Expected: the full refresh that `GROUP_CONCAT(DISTINCT h ORDER BY h)` already gets, or a refusal that names the unparsed `LIMIT` and a remedy.
+
 ## Merge train 4 residuals (2026-12-18)
 
 Found by the independent reviews of `fix/b2` (PostgreSQL identifier case, primary-key grouping), `fix/b3` (MySQL/MariaDB HAVING on a collation-merged key, registration raw errors), `fix/b10` (SQLite over-refusals and plain-view inlining) and by the CI-cost round (`ci/cost-r2`). Repros as reported by the reviewers (not re-run by the assembler); each is pre-existing on `master` unless it says otherwise. Not natively exercised by this train: MySQL/MariaDB for the `fix/b2` changes, the PostgreSQL fuzz suite 12, and the `union_all_agg.py` / `tier2.py` helper sites (covered only by the reviewer's 25-shape probe: 21 exact on PG 18).
